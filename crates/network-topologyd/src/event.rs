@@ -233,8 +233,8 @@ impl TimerFd {
 }
 
 fn ms_to_timespec(ms: u64) -> libc::timespec {
-    let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
-    let nsecs = i64::try_from((ms % 1000) * 1_000_000).unwrap_or(0);
+    let secs = libc::time_t::try_from(ms / 1000).unwrap_or(libc::time_t::MAX);
+    let nsecs = libc::c_long::try_from((ms % 1000) * 1_000_000).unwrap_or(0);
     libc::timespec {
         tv_sec: secs,
         tv_nsec: nsecs,
