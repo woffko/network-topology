@@ -577,6 +577,7 @@ fn open_netlink_socket(groups: u32, nonblock: bool) -> io::Result<OwnedFd> {
         )
     };
 
+    // SAFETY: `libc::sockaddr_nl` is a C POD struct; all-zero initialization is valid.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = u16::try_from(libc::AF_NETLINK).unwrap_or(16);
     addr.nl_pid = 0; // Let kernel assign unique port ID.
@@ -625,6 +626,7 @@ fn dump_request(
     req[12..16].copy_from_slice(&0u32.to_ne_bytes());
     req[16] = family;
 
+    // SAFETY: `libc::sockaddr_nl` is a C POD struct; all-zero initialization is valid.
     let mut dst: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     dst.nl_family = u16::try_from(libc::AF_NETLINK).unwrap_or(16);
 

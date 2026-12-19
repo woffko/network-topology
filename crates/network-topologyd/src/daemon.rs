@@ -993,13 +993,17 @@ impl Daemon {
             return;
         }
 
-        let (reply_opt, status) = match method.as_str() {
-            "status" => (Some(self.rpc_status()), UBUS_STATUS_OK),
-            "get" => (Some(self.rpc_get(&data)), UBUS_STATUS_OK),
-            "refresh" => (Some(self.rpc_refresh()), UBUS_STATUS_OK),
-            "set_alias" => self.rpc_set_alias(&data),
-            "ack" => self.rpc_ack(&data),
-            _ => (None, UBUS_STATUS_METHOD_NOT_FOUND),
+        let (reply_opt, status) = if data.is_null() {
+            (None, UBUS_STATUS_INVALID_ARGUMENT)
+        } else {
+            match method.as_str() {
+                "status" => (Some(self.rpc_status()), UBUS_STATUS_OK),
+                "get" => (Some(self.rpc_get(&data)), UBUS_STATUS_OK),
+                "refresh" => (Some(self.rpc_refresh()), UBUS_STATUS_OK),
+                "set_alias" => self.rpc_set_alias(&data),
+                "ack" => self.rpc_ack(&data),
+                _ => (None, UBUS_STATUS_METHOD_NOT_FOUND),
+            }
         };
 
         if !no_reply {

@@ -16,6 +16,8 @@ pub const DEFAULT_UBUS_SOCKETS: [&str; 2] = ["/var/run/ubus/ubus.sock", "/var/ru
 
 /// Hard cap matching `OpenWrt`'s `UBUS_MAX_MSGLEN` (1 MiB).
 pub const UBUS_MAX_MSGLEN: usize = 1024 * 1024;
+/// Hard cap on inbound method invocation argument payloads (16 KiB).
+pub const MAX_INVOKE_DATA_LEN: usize = 16 * 1024;
 const UBUS_HDR_LEN: usize = 8;
 const BLOB_HDR_LEN: usize = 4;
 const MAX_NESTING_DEPTH: usize = 16;
@@ -937,8 +939,11 @@ fn find_u32_attr(body: &[u8], attr_id: u8) -> Option<u32> {
 fn decode_invoke(frame: &UbusFrame) -> Option<UbusIncoming> {
     let objid = find_u32_attr(&frame.body, UBUS_ATTR_OBJID)?;
     let method = find_raw_attr(&frame.body, UBUS_ATTR_METHOD).and_then(decode_cstr)?;
-    let data = find_raw_attr(&frame.body, UBUS_ATTR_DATA)
-        .map_or_else(|| Value::Object(Map::new()), |d| decode_blobmsg_table(d, 0));
+    let data = match find_raw_attr(&frame.body, UBUS_ATTR_DATA) {
+        Some(d) if d.len() <= MAX_INVOKE_DATA_LEN => decode_blobmsg_table(d, 0),
+        Some(_) => Value::Null, // Oversized args rejected by method handlers as invalid argument.
+        None => Value::Object(Map::new()),
+    };
     let no_reply = find_raw_attr(&frame.body, UBUS_ATTR_NO_REPLY)
         .and_then(|d| d.first().copied())
         .is_some_and(|v| v != 0);

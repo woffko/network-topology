@@ -482,6 +482,7 @@ impl ArpSocket {
         // SAFETY: `raw >= 0` is a freshly created owned fd.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
+        // SAFETY: `libc::sockaddr_ll` is a C POD struct; all-zero initialization is valid.
         let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         sll.sll_family = u16::try_from(libc::AF_PACKET).unwrap_or(17);
         sll.sll_protocol = ETH_P_ARP.to_be();
@@ -509,6 +510,7 @@ impl ArpSocket {
     /// Transmit one ARP Request frame out of `task.ifindex`.
     pub fn send_request(&self, task: &ProbeTask) -> io::Result<()> {
         let frame = build_arp_request(task.src_mac, task.src_ip, task.target_ip);
+        // SAFETY: `libc::sockaddr_ll` is a C POD struct; all-zero initialization is valid.
         let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         sll.sll_family = u16::try_from(libc::AF_PACKET).unwrap_or(17);
         sll.sll_protocol = ETH_P_ARP.to_be();
@@ -623,6 +625,7 @@ impl Icmpv4Socket {
         self.seq = self.seq.wrapping_add(1);
         let pkt = build_icmpv4_echo(self.ident, seq);
 
+        // SAFETY: `libc::sockaddr_in` is a C POD struct; all-zero initialization is valid.
         let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         dst.sin_family = u16::try_from(libc::AF_INET).unwrap_or(2);
         dst.sin_addr = libc::in_addr {
@@ -637,10 +640,12 @@ impl Icmpv4Socket {
         // Specify `IP_PKTINFO` with `ipi_spec_dst = src_ip` and `ipi_ifindex = ifindex`
         // so Linux strictly transmits from the verified non-VIP primary address.
         let pktinfo_size = u32::try_from(std::mem::size_of::<libc::in_pktinfo>()).unwrap_or(12);
+        // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure size arithmetic over `u32`.
         let cmsg_space_u32 = unsafe { libc::CMSG_SPACE(pktinfo_size) };
         let cmsg_len_u32 = unsafe { libc::CMSG_LEN(pktinfo_size) };
         let mut cmsg_buf = vec![0u8; (cmsg_space_u32 as usize).max(64)];
 
+        // SAFETY: `libc::msghdr` is a C POD struct; all-zero initialization is valid.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = (&raw mut dst).cast::<libc::c_void>();
         msg.msg_namelen = u32::try_from(std::mem::size_of::<libc::sockaddr_in>()).unwrap_or(16);
@@ -807,6 +812,7 @@ pub fn send_ipv6_all_nodes_echo(ifindex: u32) -> io::Result<()> {
     };
 
     let all_nodes: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    // SAFETY: `libc::sockaddr_in6` is a C POD struct; all-zero initialization is valid.
     let mut dst: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     dst.sin6_family = u16::try_from(libc::AF_INET6).unwrap_or(10);
     dst.sin6_addr = libc::in6_addr {

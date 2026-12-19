@@ -455,14 +455,32 @@ pub fn atomic_write_bytes(parent: &Path, target: &Path, bytes: &[u8], mode: u32)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)?;
+    let mut opened = None;
+    let mut tmp_path = PathBuf::new();
+    for attempt in 0..8u32 {
+        tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}.{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                opened = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = opened.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temp file",
+        )
+    })?;
 
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
