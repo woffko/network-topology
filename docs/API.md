@@ -97,7 +97,12 @@ caller already holds the latest version.
       "up": true,
       "metric": 10,
       "gateway_v4": "203.0.113.1",
-      "gateway_v6": null
+      "gateway_v6": null,
+      "mwan3_status": "online",
+      "mwan3_tracking": "active",
+      "mwan3_score": 5,
+      "mwan3_uptime": 7200,
+      "mwan3_online_sec": 7190
     }
   ],
   "nodes": [
@@ -176,7 +181,62 @@ caller already holds the latest version.
           "arp_seen": true,
           "ping_ok": null
         }
+      ],
+      "wifi": null,
+      "lldp": null,
+      "fingerprint": null
+    }
+  ],
+  "access_points": [
+    {
+      "id": "apcontroller:ap1",
+      "name": "ap-lab-1",
+      "source": "apcontroller",
+      "interface": null,
+      "ip": "192.0.2.87",
+      "mac": "02:00:00:00:00:87",
+      "model": "OpenWrt Test AP",
+      "software": "OpenWrt 25.12.6",
+      "online": true,
+      "ssid": null,
+      "band": null,
+      "channel": null,
+      "channels_2g": "6",
+      "channels_5g": "36",
+      "client_count": 2,
+      "uptime_sec": 86400
+    }
+  ],
+  "wireguard": [
+    {
+      "interface": "wg0",
+      "listen_port": 51820,
+      "peers": [
+        {
+          "public_key_prefix": "AAAAAAAA",
+          "description": "Lab Phone",
+          "allowed_ips": ["198.18.0.2/32"],
+          "last_handshake_epoch": 1797650000,
+          "rx_bytes": 1024,
+          "tx_bytes": 2048,
+          "active": true
+        }
       ]
+    }
+  ],
+  "lldp_neighbors": [
+    {
+      "local_interface": "eth1",
+      "chassis_id": "02:00:00:00:00:21",
+      "chassis_mac": "02:00:00:00:00:21",
+      "port_id": "ge1/0/1",
+      "port_desc": "Uplink Port 1",
+      "sys_name": "core-switch-lab",
+      "sys_desc": "Managed Switch",
+      "mgmt_ip": "192.0.2.21",
+      "capabilities": ["bridge"],
+      "ttl_sec": 120,
+      "last_seen": 1797650025
     }
   ],
   "findings": [
@@ -332,6 +392,12 @@ config global 'main'
 	option ipv6_probe '1'
 	option fingerprint '0'
 	option load_limit '0'
+	option source_hostapd '1'
+	option source_apcontroller '1'
+	option source_mwan3 '1'
+	option source_wireguard '1'
+	option source_lldp '1'
+	option source_oui '1'
 	# list exclude 'guest'
 	# list exclude '198.51.100.0/24'
 
@@ -352,8 +418,14 @@ config device 'd_020000000010'
 | `total_rate` | integer (pps) | `20` | Global ARP rate across all interfaces; clamped to `1..=50`. |
 | `exclude` | list of string | empty | Firewall zone names, logical/Linux interface names, or IPv4/IPv6 CIDRs excluded from active probing. |
 | `ipv6_probe` | bool (`0`/`1`) | `1` | Send one link-local ICMPv6 echo to `ff02::1` per eligible interface per cycle. |
-| `fingerprint` | bool (`0`/`1`) | `0` | Reserved for Stage 2 SSH/HTTP/PTR identification; disabled by default. |
+| `fingerprint` | bool (`0`/`1`) | `0` | Opt-in local PTR (`127.0.0.1:53`), SSH banner, HTTP `<title>`/`Server`, and HTTPS cert CN identification (disabled by default; alive hosts only, 24 h cache, max 2 concurrent, 1 s timeout, 4 KiB read cap). |
 | `load_limit` | float | `0` | 1-minute loadavg ceiling above which active cycles are deferred; `0` means automatic `2.0 * nproc`. |
+| `source_hostapd` | bool (`0`/`1`) | `1` | Auto-discover and subscribe to local `hostapd.*` ubus objects when present. |
+| `source_apcontroller` | bool (`0`/`1`) | `1` | Poll `apcontroller status` (at most once per 120 s) when present; credentials and keyfile paths are never stored. |
+| `source_mwan3` | bool (`0`/`1`) | `1` | Poll `mwan3 status` (`section: interfaces`, at most once per 60 s) when present. |
+| `source_wireguard` | bool (`0`/`1`) | `1` | Collect public-only WireGuard peer metadata (no private/preshared keys, no external endpoints). |
+| `source_lldp` | bool (`0`/`1`) | `1` | Passively receive IEEE 802.1AB LLDP (`0x88cc`) frames and optional `lldpd` ubus status. |
+| `source_oui` | bool (`0`/`1`) | `1` | Look up IEEE vendor names from `/usr/share/arp-scan/ieee-oui.txt` for non-random MACs when installed. |
 
 ### Device Override Sections (`config device '<section>'`)
 

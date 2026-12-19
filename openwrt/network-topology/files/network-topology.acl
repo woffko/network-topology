@@ -10,7 +10,20 @@
 		},
 		"ha-cluster": {
 			"methods": [ "status" ]
+		},
+		"hostapd.*": {
+			"methods": [ "get_status", "get_clients" ]
+		},
+		"apcontroller": {
+			"methods": [ "status" ]
+		},
+		"mwan3": {
+			"methods": [ "status" ]
+		},
+		"lldpd": {
+			"methods": [ "status" ]
 		}
 	},
-	"listen": [ "network.interface*" ]
+	"listen": [ "network.interface*" ],
+	"subscribe": [ "hostapd.*" ]
 }

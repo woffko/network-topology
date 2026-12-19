@@ -242,9 +242,14 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
 |---|---|---|
 | ARP / NDP / netlink neighbor entries | Untrusted (LAN hosts) | Strict length/type parsing, zero `unwrap()`, bounded table sizes, MAC canonicalization. |
 | DHCP hostnames (dnsmasq, Kea CSV, odhcpd) | Untrusted (LAN clients) | Stripped of control characters (`< 0x20`, `0x7f`), capped at 63 bytes, treated strictly as opaque UTF-8 text (never interpreted by shell or HTML). |
-| `ubus` client arguments (`set_alias`, `ack`, `get`) | Semi-trusted (ACL-gated callers) | `mac` strictly parsed as 6 hex octets; `name` max 40 Unicode scalar chars, no control chars, no UCI quote/newline injection; `kind` validated against fixed allowlist; `ack` list capped at 256 MACs; `since` bounded `u64`. |
-| `/tmp/network-topology/state.json` | Local tmpfs (owned by `ntopo:ntopo`, dir `0750`) | Loaded with 1 MiB cap; malformed JSON safely ignored (cold start); `O_NOFOLLOW` used on reads/writes to prevent symlink attacks. |
-| `/etc/config/network-topology` | Local UCI config | Atomic write via temp file in `/etc/config/.network-topology.tmp.<pid>` (or dedicated writable group-owned file) + `fsync` + `rename` with sanitized UCI single-quoted escaping. |
+| Optional `ubus` sources (`hostapd.*`, `apcontroller`, `mwan3`, `lldpd`) | Semi-trusted (local daemons returning LAN-derived strings) | Allowlisted fields only (`apcontroller` `keyfile`, `username`, `authmode`, `usekeyfile` are explicitly ignored), bounded array/map iteration, control chars stripped and lengths capped. |
+| Passive LLDP (`AF_PACKET` `0x88cc`) | Untrusted (L2 neighbors) | Pure receive-only socket, bounds-checked IEEE 802.1AB TLV parser, TTL expiry, max 256 neighbors, sanitized UTF-8 strings. |
+| `WireGuard` (`NETLINK_GENERIC` + staged UCI `network-wg`) | Local kernel + secret-stripped UCI | `stage_ro_wg()` extracts ONLY `description`, `public_key`, and `allowed_ips` from `/etc/config/network`; `private_key`, `preshared_key`, and `endpoint` are never stored or exposed, and raw netlink buffers are zeroed immediately after parsing. `CAP_NET_ADMIN` is NOT granted to `ntopo`; `WG_CMD_GET_DEVICE` gracefully degrades to `NETLINK_ROUTE` + UCI metadata on `EPERM`. |
+| OUI database (`/usr/share/arp-scan/ieee-oui.txt`) | Local read-only package file | Bounded 4 MiB streaming lookup caching only queried non-random OUIs (max 2048 entries); locally administered MACs are never mapped to a vendor. |
+| Opt-in fingerprinting (`fingerprint '1'`, OFF by default) | Untrusted (LAN TCP/DNS replies) | Local UDP PTR strictly to `127.0.0.1:53` (compression pointer loop guarded); TCP 22/80/443 bound to primary non-VIP source IP, max 2 concurrent, 1 s timeout, 4 KiB read cap, 24 h cache; port 22 passive read only, port 80 minimal `GET / HTTP/1.0`, port 443 minimal TLS 1.2 `ClientHello` -> leaf cert Subject CN without cert validation. |
+| `ubus` client arguments (`set_alias`, `ack`, `get`) | Semi-trusted (ACL-gated callers) | `mac` strictly parsed as 6 hex octets; `name` max 40 Unicode scalar chars, no control chars, no UCI quote/newline injection; `kind` validated against fixed allowlist; `ack` list capped at 256 MACs; `since` bounded `u64`; inbound invoke args capped at 16 KiB. |
+| `/tmp/network-topology/state.json` | Local tmpfs (owned by `ntopo:ntopo`, dir `0750`) | Loaded with 1 MiB cap; malformed JSON safely ignored (cold start); `O_NOFOLLOW` used on writes to prevent symlink attacks. |
+| `/etc/config/network-topology` | Local UCI config (symlink to `/etc/network-topology/network-topology`) | Atomic write via `O_NOFOLLOW` temp file + `fsync` + `rename` inside `ntopo`-owned `/etc/network-topology/` with sanitized UCI single-quoted escaping. |
 
 ### OS Privilege Model
 
@@ -281,9 +286,10 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
   Grants user `ntopo` ONLY:
   - `publish`: `["network-topology"]`
   - `access`: `network.interface` (`dump`), `dhcp` (`ipv6leases`), `ha-cluster`
-    (`status`)
+    (`status`), `hostapd.*` (`get_status`, `get_clients`), `apcontroller`
+    (`status`), `mwan3` (`status`), `lldpd` (`status`)
   - `listen`: `["network.interface*"]`
-  - `subscribe`: `[]` (expanded in Stage 2 for `hostapd.*`)
+  - `subscribe`: `["hostapd.*"]`
 
 - **`ujail` and seccomp (verified on OpenWrt 25.12.6 `x86_64`):**
   - `procd_add_jail network-topologyd requirejail ronly ubus log procfs` with
@@ -317,6 +323,13 @@ only inside tightly scoped Linux syscall wrappers:
 - `probe.rs`: `socket(AF_PACKET, ...)`, `bind`, `sendto`, `recvfrom`,
   `socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6)` for optional `ff02::1` probe.
   Packet construction and parsing use safe byte arrays/slices.
+- `wireguard.rs`: `socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC)`, `bind`,
+  `setsockopt`, `sendto`, `recv` (public attributes only; raw receive buffer
+  zeroed immediately).
+- `lldp.rs`: passive receive-only `socket(AF_PACKET, SOCK_DGRAM, ETH_P_LLDP)`,
+  `bind`, `recvfrom`.
+- `fingerprint.rs`: non-blocking `socket`/`bind`/`connect`/`send`/`recv` for
+  opt-in local PTR (`127.0.0.1:53`) and bounded TCP 22/80/443 probes.
 - `syslog.rs`: `openlog`, `syslog`, `closelog` with NUL-terminated `CString`s
   and fixed `"%s"` format string (never passing untrusted strings as format
   arguments).

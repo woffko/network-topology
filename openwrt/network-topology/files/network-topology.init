@@ -48,6 +48,25 @@ stage_ro_uci() {
 	stage_ro_file /etc/config/firewall firewall 0
 	stage_ro_file /etc/config/dhcp dhcp 0
 	stage_ro_file /etc/config/ha-cluster ha-cluster 1
+	stage_ro_wg
+}
+
+stage_ro_wg() {
+	local tmp="$RO_DIR/.network-wg.tmp.$$"
+	if [ ! -f /etc/config/network ]; then
+		rm -f "$RO_DIR/network-wg"
+		return
+	fi
+	# Extract ONLY public WireGuard peer metadata (description, public_key, allowed_ips).
+	# Never copy private_key, preshared_key, endpoint_host, or PPPoE/interface credentials.
+	awk '
+		/^[[:space:]]*config[[:space:]]+wireguard_/ { in_wg = 1; print; next }
+		/^[[:space:]]*config[[:space:]]+/ { in_wg = 0; next }
+		in_wg && /^[[:space:]]*(option|list)[[:space:]]+(description|public_key|allowed_ips)[[:space:]]+/ { print }
+	' /etc/config/network > "$tmp" 2>/dev/null || : > "$tmp"
+	chown root:ntopo "$tmp"
+	chmod 0640 "$tmp"
+	mv -f "$tmp" "$RO_DIR/network-wg"
 }
 
 prepare_storage() {
@@ -84,18 +103,21 @@ start_service() {
 		--config "$CFG_REAL" \
 		--firewall "$RO_DIR/firewall" \
 		--dhcp "$RO_DIR/dhcp" \
-		--ha-config "$RO_DIR/ha-cluster"
+		--ha-config "$RO_DIR/ha-cluster" \
+		--wg-config "$RO_DIR/network-wg" \
+		--oui-file /usr/share/arp-scan/ieee-oui.txt
 	procd_set_param user ntopo
 	procd_set_param group ntopo
 	procd_add_jail network-topologyd requirejail ronly ubus log procfs
 	procd_add_jail_mount "$RO_DIR"
 	[ -e /tmp/dhcp.leases ] && procd_add_jail_mount /tmp/dhcp.leases
 	[ -d /var/lib/kea ] && procd_add_jail_mount /var/lib/kea
+	[ -d /usr/share/arp-scan ] && procd_add_jail_mount /usr/share/arp-scan
 	[ -d /var/run/network-topology ] && procd_add_jail_mount /var/run/network-topology
 	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR"
 	procd_set_param capabilities "$CAPS"
 	procd_set_param no_new_privs 1
-	procd_set_param file /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster
+	procd_set_param file /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster /etc/config/network
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 0
 	procd_set_param stderr 1
@@ -109,5 +131,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "network-topology" "firewall" "dhcp" "ha-cluster"
+	procd_add_reload_trigger "network-topology" "firewall" "dhcp" "ha-cluster" "network"
 }
