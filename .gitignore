@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+*.apk
+*.ipk
+
+# Local build logs and lab runtime artifacts
+/logs/
+/tests/lab/work/
+/tests/lab/*.img
+/tests/lab/*.qcow2
+/tests/lab/*.log
+/tests/lab/*.pid
+/tests/lab/*.sock
+/tests/lab/*.pcap
+
+# Editor and OS files
+*.swp
+*.swo
+*~
+.DS_Store

@@ -1,0 +1,17 @@
+[package]
+name = "network-topologyd"
+description = "Lightweight OpenWrt network topology discovery daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "=0.2.189"
+serde = { version = "=1.0.228", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "=1.0.149", default-features = false, features = ["std"] }
