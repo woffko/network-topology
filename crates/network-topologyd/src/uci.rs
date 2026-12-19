@@ -217,6 +217,7 @@ fn tokenize_uci_line(line: &str) -> Vec<String> {
 
 /// Parsed `/etc/config/network-topology` global settings + per-device overrides.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DaemonConfig {
     pub enabled: bool,
     pub interval_sec: u64,
@@ -227,6 +228,12 @@ pub struct DaemonConfig {
     pub fingerprint: bool,
     /// `0.0` means automatic `2.0 * cpu_count()`.
     pub load_limit: f64,
+    pub source_hostapd: bool,
+    pub source_apcontroller: bool,
+    pub source_mwan3: bool,
+    pub source_wireguard: bool,
+    pub source_lldp: bool,
+    pub source_oui: bool,
     pub devices: BTreeMap<MacAddr, DeviceOverride>,
 }
 
@@ -249,6 +256,12 @@ impl Default for DaemonConfig {
             ipv6_probe: true,
             fingerprint: false,
             load_limit: 0.0,
+            source_hostapd: true,
+            source_apcontroller: true,
+            source_mwan3: true,
+            source_wireguard: true,
+            source_lldp: true,
+            source_oui: true,
             devices: BTreeMap::new(),
         }
     }
@@ -305,6 +318,12 @@ impl DaemonConfig {
                 "ipv6_probe",
                 "fingerprint",
                 "load_limit",
+                "source_hostapd",
+                "source_apcontroller",
+                "source_mwan3",
+                "source_wireguard",
+                "source_lldp",
+                "source_oui",
                 "mac",
                 "name",
                 "kind",
@@ -313,66 +332,9 @@ impl DaemonConfig {
         );
         for sec in sections {
             if sec.stype == "global" {
-                if let Some(v) = sec.options.get("enabled") {
-                    cfg.enabled = parse_uci_bool(v, true);
-                }
-                if let Some(v) = sec
-                    .options
-                    .get("interval")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    cfg.interval_sec = v.clamp(600, 86_400);
-                }
-                if let Some(v) = sec.options.get("rate").and_then(|s| s.parse::<u32>().ok()) {
-                    cfg.rate_per_iface = v.clamp(1, 50);
-                }
-                if let Some(v) = sec
-                    .options
-                    .get("total_rate")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    cfg.total_rate = v.clamp(1, 50);
-                }
-                cfg.exclude = sec.multi_values("exclude", true);
-                if let Some(v) = sec.options.get("ipv6_probe") {
-                    cfg.ipv6_probe = parse_uci_bool(v, true);
-                }
-                if let Some(v) = sec.options.get("fingerprint") {
-                    cfg.fingerprint = parse_uci_bool(v, false);
-                }
-                if let Some(v) = sec
-                    .options
-                    .get("load_limit")
-                    .and_then(|s| s.parse::<f64>().ok())
-                {
-                    if v.is_finite() && v >= 0.0 {
-                        cfg.load_limit = v;
-                    }
-                }
+                cfg.apply_global_section(&sec);
             } else if sec.stype == "device" {
-                let Some(mac) = sec.options.get("mac").and_then(|s| MacAddr::parse(s)) else {
-                    continue;
-                };
-                if !mac.is_usable_unicast() {
-                    continue;
-                }
-                let name = sec
-                    .options
-                    .get("name")
-                    .map(|s| sanitize_label(s, MAX_ALIAS_CHARS))
-                    .unwrap_or_default();
-                let kind = sec
-                    .options
-                    .get("kind")
-                    .filter(|s| is_valid_device_kind(s))
-                    .cloned()
-                    .unwrap_or_default();
-                let known = sec
-                    .options
-                    .get("known")
-                    .is_some_and(|s| parse_uci_bool(s, false));
-                cfg.devices
-                    .insert(mac, DeviceOverride { name, kind, known });
+                cfg.apply_device_section(&sec);
             }
         }
         // Ensure `total_rate >= rate_per_iface` up to hard 50 pps cap.
@@ -380,6 +342,89 @@ impl DaemonConfig {
             cfg.total_rate = cfg.rate_per_iface.min(50);
         }
         cfg
+    }
+
+    fn apply_global_section(&mut self, sec: &UciSection) {
+        if let Some(v) = sec.options.get("enabled") {
+            self.enabled = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec
+            .options
+            .get("interval")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.interval_sec = v.clamp(600, 86_400);
+        }
+        if let Some(v) = sec.options.get("rate").and_then(|s| s.parse::<u32>().ok()) {
+            self.rate_per_iface = v.clamp(1, 50);
+        }
+        if let Some(v) = sec
+            .options
+            .get("total_rate")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.total_rate = v.clamp(1, 50);
+        }
+        self.exclude = sec.multi_values("exclude", true);
+        if let Some(v) = sec.options.get("ipv6_probe") {
+            self.ipv6_probe = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("fingerprint") {
+            self.fingerprint = parse_uci_bool(v, false);
+        }
+        if let Some(v) = sec
+            .options
+            .get("load_limit")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            if v.is_finite() && v >= 0.0 {
+                self.load_limit = v;
+            }
+        }
+        if let Some(v) = sec.options.get("source_hostapd") {
+            self.source_hostapd = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("source_apcontroller") {
+            self.source_apcontroller = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("source_mwan3") {
+            self.source_mwan3 = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("source_wireguard") {
+            self.source_wireguard = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("source_lldp") {
+            self.source_lldp = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec.options.get("source_oui") {
+            self.source_oui = parse_uci_bool(v, true);
+        }
+    }
+
+    fn apply_device_section(&mut self, sec: &UciSection) {
+        let Some(mac) = sec.options.get("mac").and_then(|s| MacAddr::parse(s)) else {
+            return;
+        };
+        if !mac.is_usable_unicast() {
+            return;
+        }
+        let name = sec
+            .options
+            .get("name")
+            .map(|s| sanitize_label(s, MAX_ALIAS_CHARS))
+            .unwrap_or_default();
+        let kind = sec
+            .options
+            .get("kind")
+            .filter(|s| is_valid_device_kind(s))
+            .cloned()
+            .unwrap_or_default();
+        let known = sec
+            .options
+            .get("known")
+            .is_some_and(|s| parse_uci_bool(s, false));
+        self.devices
+            .insert(mac, DeviceOverride { name, kind, known });
     }
 
     /// Render canonical UCI representation of `/etc/config/network-topology`.
@@ -398,6 +443,28 @@ impl DaemonConfig {
         } else {
             let _ = writeln!(out, "\toption load_limit '{:.2}'", self.load_limit);
         }
+        let _ = writeln!(
+            out,
+            "\toption source_hostapd '{}'",
+            u8::from(self.source_hostapd)
+        );
+        let _ = writeln!(
+            out,
+            "\toption source_apcontroller '{}'",
+            u8::from(self.source_apcontroller)
+        );
+        let _ = writeln!(
+            out,
+            "\toption source_mwan3 '{}'",
+            u8::from(self.source_mwan3)
+        );
+        let _ = writeln!(
+            out,
+            "\toption source_wireguard '{}'",
+            u8::from(self.source_wireguard)
+        );
+        let _ = writeln!(out, "\toption source_lldp '{}'", u8::from(self.source_lldp));
+        let _ = writeln!(out, "\toption source_oui '{}'", u8::from(self.source_oui));
         for ex in &self.exclude {
             if !ex.is_empty() && !ex.chars().any(char::is_control) {
                 let _ = writeln!(out, "\tlist exclude '{}'", escape_uci_single(ex));
@@ -660,6 +727,104 @@ fn parse_ip_or_cidr_host(s: &str) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok()
 }
 
+/// Public-only `WireGuard` peer metadata parsed from `/etc/config/network` (or its secret-stripped copy).
+/// Never reads `private_key`, `preshared_key`, or external `endpoint_host`/`endpoint_port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireguardPeerUci {
+    pub interface: String,
+    pub public_key: String,
+    pub description: String,
+    pub allowed_ips: Vec<String>,
+}
+
+/// Parse `config wireguard_<iface>` sections strictly allowlisting ONLY `description`,
+/// `public_key`, and `allowed_ips`. Secrets and external endpoints are never stored.
+#[must_use]
+pub fn parse_wireguard_uci(text: &str) -> Vec<WireguardPeerUci> {
+    let mut peers = Vec::new();
+    let mut cur_iface: Option<String> = None;
+    let mut cur_pubkey = String::new();
+    let mut cur_desc = String::new();
+    let mut cur_allowed: Vec<String> = Vec::new();
+
+    let flush = |peers: &mut Vec<WireguardPeerUci>,
+                 iface: &mut Option<String>,
+                 pubkey: &mut String,
+                 desc: &mut String,
+                 allowed: &mut Vec<String>| {
+        if let Some(ifname) = iface.take() {
+            if !pubkey.is_empty() || !allowed.is_empty() {
+                peers.push(WireguardPeerUci {
+                    interface: ifname,
+                    public_key: std::mem::take(pubkey),
+                    description: std::mem::take(desc),
+                    allowed_ips: std::mem::take(allowed),
+                });
+            } else {
+                pubkey.clear();
+                desc.clear();
+                allowed.clear();
+            }
+        }
+    };
+
+    for raw_line in text.lines() {
+        let tokens = tokenize_uci_line(raw_line);
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "config" if tokens.len() >= 2 => {
+                flush(
+                    &mut peers,
+                    &mut cur_iface,
+                    &mut cur_pubkey,
+                    &mut cur_desc,
+                    &mut cur_allowed,
+                );
+                if let Some(ifname) = tokens[1].strip_prefix("wireguard_") {
+                    if !ifname.is_empty() && ifname.len() <= 32 && peers.len() < 256 {
+                        cur_iface = Some(sanitize_label(ifname, 32));
+                    }
+                }
+            }
+            "option" | "list" if tokens.len() >= 3 => {
+                if cur_iface.is_none() {
+                    continue;
+                }
+                match tokens[1].as_str() {
+                    "public_key" => {
+                        let k = tokens[2].trim();
+                        if k.len() <= 64 && !k.chars().any(char::is_control) {
+                            k.clone_into(&mut cur_pubkey);
+                        }
+                    }
+                    "description" => {
+                        cur_desc = sanitize_label(&tokens[2], 64);
+                    }
+                    "allowed_ips" => {
+                        for tok in tokens[2].split_ascii_whitespace() {
+                            if cur_allowed.len() < 32 && IpCidr::parse(tok).is_some() {
+                                cur_allowed.push(tok.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(
+        &mut peers,
+        &mut cur_iface,
+        &mut cur_pubkey,
+        &mut cur_desc,
+        &mut cur_allowed,
+    );
+    peers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,6 +952,33 @@ config vrrp 'lan'
         assert!(parsed
             .vips
             .contains(&"192.0.2.5".parse::<IpAddr>().expect("vip")));
+    }
+
+    #[test]
+    fn wireguard_uci_strips_secrets_and_endpoints() {
+        let net = r"
+config interface 'wg0'
+	option proto 'wireguard'
+	option private_key 'NEVER_STORE_PRIVATE_KEY'
+
+config wireguard_wg0
+	option description 'Lab Phone'
+	option public_key 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+	option preshared_key 'NEVER_STORE_PSK'
+	option endpoint_host '203.0.113.99'
+	option endpoint_port '51820'
+	list allowed_ips '198.18.0.2/32'
+	list allowed_ips 'not-a-cidr'
+";
+        let peers = parse_wireguard_uci(net);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].interface, "wg0");
+        assert_eq!(peers[0].description, "Lab Phone");
+        assert_eq!(
+            peers[0].public_key,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
+        assert_eq!(peers[0].allowed_ips, vec!["198.18.0.2/32"]);
     }
 
     #[test]

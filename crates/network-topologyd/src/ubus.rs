@@ -48,6 +48,7 @@ const UBUS_ATTR_OBJID: u8 = 3;
 const UBUS_ATTR_METHOD: u8 = 4;
 const UBUS_ATTR_SIGNATURE: u8 = 6;
 const UBUS_ATTR_DATA: u8 = 7;
+const UBUS_ATTR_TARGET: u8 = 8;
 const UBUS_ATTR_NO_REPLY: u8 = 10;
 const UBUS_ATTR_USER: u8 = 12;
 const UBUS_ATTR_GROUP: u8 = 13;
@@ -765,6 +766,39 @@ impl UbusConn {
         }
     }
 
+    /// Look up all ubus object paths matching a wildcard prefix (e.g., `"hostapd.*"`).
+    pub fn lookup_prefix(
+        &mut self,
+        pattern: &str,
+        timeout_ms: i32,
+    ) -> Result<Vec<(String, u32)>, UbusError> {
+        let seq = self.alloc_seq();
+        let mut b = BlobBuilder::new();
+        b.put_string_attr(UBUS_ATTR_OBJPATH, pattern);
+        self.send_frame_async(UBUS_MSG_LOOKUP, seq, 0, &b.into_bytes())?;
+        let (frames, status) = self.wait_rpc_reply(seq, timeout_ms)?;
+        if status == UBUS_STATUS_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if status != UBUS_STATUS_OK {
+            return Err(UbusError::Status(status));
+        }
+        let mut out = Vec::new();
+        for frame in frames {
+            if out.len() >= 64 {
+                break;
+            }
+            if let (Some(path), Some(id)) = (
+                find_raw_attr(&frame.body, UBUS_ATTR_OBJPATH).and_then(decode_cstr),
+                find_u32_attr(&frame.body, UBUS_ATTR_OBJID),
+            ) {
+                out.push((path, id));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// Look up a ubus object path (e.g., `"network.interface"`) and return its numeric ID.
     pub fn lookup(&mut self, objpath: &str, timeout_ms: i32) -> Result<u32, UbusError> {
         let seq = self.alloc_seq();
@@ -863,27 +897,48 @@ impl UbusConn {
         Err(UbusError::Protocol("ubusd did not return object ID"))
     }
 
-    /// Register an anonymous event listener object and subscribe to `pattern` (e.g. `"network.interface*"`).
-    pub fn register_event_listener(
-        &mut self,
-        pattern: &str,
-        timeout_ms: i32,
-    ) -> Result<u32, UbusError> {
+    /// Register an anonymous local object (used as a subscriber or event listener) and return its ID.
+    pub fn add_anonymous_object(&mut self, timeout_ms: i32) -> Result<u32, UbusError> {
         let seq = self.alloc_seq();
         self.send_frame_async(UBUS_MSG_ADD_OBJECT, seq, 0, &[])?;
         let (frames, status) = self.wait_rpc_reply(seq, timeout_ms)?;
         if status != UBUS_STATUS_OK {
             return Err(UbusError::Status(status));
         }
-        let mut objid = None;
         for frame in frames {
             if let Some(id) = find_u32_attr(&frame.body, UBUS_ATTR_OBJID) {
-                objid = Some(id);
-                break;
+                return Ok(id);
             }
         }
-        let objid = objid.ok_or(UbusError::Protocol("missing event listener objid"))?;
+        Err(UbusError::Protocol("missing anonymous object objid"))
+    }
 
+    /// Subscribe a local anonymous object (`subscriber_objid`) to notifications from `target_objid`.
+    pub fn subscribe(
+        &mut self,
+        subscriber_objid: u32,
+        target_objid: u32,
+        timeout_ms: i32,
+    ) -> Result<(), UbusError> {
+        let seq = self.alloc_seq();
+        let mut b = BlobBuilder::new();
+        b.put_u32_attr(UBUS_ATTR_OBJID, subscriber_objid);
+        b.put_u32_attr(UBUS_ATTR_TARGET, target_objid);
+        self.send_frame_async(UBUS_MSG_SUBSCRIBE, seq, 0, &b.into_bytes())?;
+        let (_frames, status) = self.wait_rpc_reply(seq, timeout_ms)?;
+        if status != UBUS_STATUS_OK {
+            return Err(UbusError::Status(status));
+        }
+        Ok(())
+    }
+
+    /// Register an anonymous event listener object and subscribe to `pattern` (e.g. `"network.interface*"`).
+    pub fn register_event_listener(
+        &mut self,
+        pattern: &str,
+        timeout_ms: i32,
+    ) -> Result<u32, UbusError> {
+        let objid = self.add_anonymous_object(timeout_ms)?;
         let mut args = Map::new();
         args.insert("object".to_owned(), Value::Number(Number::from(objid)));
         args.insert("pattern".to_owned(), Value::String(pattern.to_owned()));
