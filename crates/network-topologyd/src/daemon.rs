@@ -1295,18 +1295,35 @@ impl Daemon {
     fn load_daemon_config(&mut self) {
         match read_bounded_file(&self.paths.config) {
             Ok(text) => self.cfg = DaemonConfig::parse_uci(&text),
-            Err(_) => self.cfg = DaemonConfig::default(),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.warn(&format!(
+                        "failed to read config {}: {e}",
+                        self.paths.config.display()
+                    ));
+                }
+                self.cfg = DaemonConfig::default();
+            }
         }
     }
 
     fn load_firewall_zones(&mut self) {
-        if let Ok(text) = read_bounded_file(&self.paths.firewall) {
-            let zones = parse_firewall_zones(&text);
-            self.has_firewall_zones = !zones.is_empty();
-            self.zone_map = map_interfaces_to_zones(&zones);
-        } else {
-            self.has_firewall_zones = false;
-            self.zone_map.clear();
+        match read_bounded_file(&self.paths.firewall) {
+            Ok(text) => {
+                let zones = parse_firewall_zones(&text);
+                self.has_firewall_zones = !zones.is_empty();
+                self.zone_map = map_interfaces_to_zones(&zones);
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.warn(&format!(
+                        "failed to read firewall {}: {e}",
+                        self.paths.firewall.display()
+                    ));
+                }
+                self.has_firewall_zones = false;
+                self.zone_map.clear();
+            }
         }
     }
 
@@ -1319,16 +1336,31 @@ impl Daemon {
                     self.dnsmasq_leasefile = lf;
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.warn(&format!(
+                        "failed to read dhcp UCI {}: {e}",
+                        self.paths.dhcp.display()
+                    ));
+                }
                 self.leases.static_hosts.clear();
             }
         }
     }
 
     fn load_ha_uci(&mut self) {
-        self.ha_uci = read_bounded_file(&self.paths.ha_config)
-            .ok()
-            .map(|text| parse_ha_cluster_uci(&text));
+        match read_bounded_file(&self.paths.ha_config) {
+            Ok(text) => self.ha_uci = Some(parse_ha_cluster_uci(&text)),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.warn(&format!(
+                        "failed to read ha-cluster UCI {}: {e}",
+                        self.paths.ha_config.display()
+                    ));
+                }
+                self.ha_uci = None;
+            }
+        }
     }
 
     fn setup_inotify_watches(&mut self) {
