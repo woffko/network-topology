@@ -493,13 +493,20 @@ def main() -> int:
 
         print("Scan status:", json.dumps(scan_status, indent=2))
 
-        # Fetch full topology snapshot via ubus get
+        # Fetch full topology snapshot via ubus get and verify `get {since: ver}` returns compact unchanged response.
+        # Retry up to 3 times in case Linux kernel transitions a fresh NDP neighbor REACHABLE->STALE between calls.
         full_snap = extract_json(vm1.run("ubus call network-topology get"))
-        ver = full_snap["version"]
-
-        # Verify `get {since: ver}` returns compact unchanged response
-        unchanged = extract_json(vm1.run(f"ubus call network-topology get '{{\"since\":{ver}}}'"))
-        assert unchanged.get("unchanged") is True, f"Expected unchanged:true, got {unchanged}"
+        unchanged = None
+        for _ in range(3):
+            ver = full_snap["version"]
+            resp = extract_json(vm1.run(f"ubus call network-topology get '{{\"since\":{ver}}}'"))
+            if resp.get("unchanged") is True:
+                unchanged = resp
+                break
+            full_snap = resp
+        assert unchanged is not None and unchanged.get("unchanged") is True, (
+            f"Expected unchanged:true, got {full_snap}"
+        )
 
         # Verify firewall zones and WAN exclusion in segments
         segs_by_id = {s["id"]: s for s in full_snap["segments"]}
