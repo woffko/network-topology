@@ -9,6 +9,7 @@ pub mod model;
 pub mod netifd;
 pub mod netlink;
 pub mod probe;
+pub mod sources;
 pub mod syslog;
 pub mod types;
 pub mod ubus;
