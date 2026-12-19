@@ -27,7 +27,9 @@ function nodeInfo(n, age) {
 		return facts([
 			[_('Interface'), d.interface], [_('Device'), d.device], [_('Zone'), d.zone],
 			[_('Status'), up(d.up)], [_('Protocol'), d.proto], [_('Metric'), d.metric],
-			[_('Gateway'), [d.gateway_v4, d.gateway_v6].filter(Boolean)], [_('WAN neighbours'), n.addresses],
+			[_('Gateway'), [d.gateway_v4, d.gateway_v6].filter(Boolean)],
+			...n.subnets.map(s => [s.cidr, [s.router_ip, s.device, ...(s.bridge_ports || [])].filter(Boolean)]),
+			[_('WAN neighbours'), n.addresses],
 			['mwan3', d.mwan3_status], [_('Tracking'), d.mwan3_tracking], [_('Score'), d.mwan3_score],
 			[_('Uptime (s)'), d.mwan3_uptime], [_('Online (s)'), d.mwan3_online_sec]
 		]);

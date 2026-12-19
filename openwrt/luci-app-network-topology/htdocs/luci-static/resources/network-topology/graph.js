@@ -39,7 +39,7 @@ function radios(ap, clients) {
 			bands.set(band, channels);
 	const counts = new Map();
 	for (const dev of clients) {
-		const band = dev.wifi.band || '?';
+		const band = dev.wifi.band && dev.wifi.band !== 'unknown' ? dev.wifi.band : '?';
 		if (!bands.has(band))
 			bands.set(band, null);
 		counts.set(band, (counts.get(band) || 0) + 1);
@@ -102,17 +102,22 @@ function build(snap) {
 			edges.push([key('router', local.id), node.key, false]);
 	}
 
-	for (const r of snap.nodes)
-		add(0, 'router', r.id, r, r.hostname || _('Router'), [
+	for (const r of snap.nodes) {
+		const node = add(0, 'router', r.id, r, r.hostname || _('Router'), [
 			join([r.role === 'unknown' ? _('Unknown') : (r.role || '').toUpperCase(), status(r.online)]),
 			...(r.vips || []).map(ip => 'VIP: ' + ip)
 		], null, r.online);
+		if (!r.is_local) connectLocal(node);
+	}
 
 	for (const u of snap.uplinks) {
+		const subnets = snap.segments.filter(s => s.is_wan && s.interface === u.interface);
 		const node = add(0, 'uplink', u.interface, u, u.interface, [
 			join([u.proto, status(u.up), u.device]),
-			u.mwan3_status && 'mwan3: ' + u.mwan3_status
+			u.mwan3_status && 'mwan3: ' + u.mwan3_status,
+			...subnets.map(s => join([s.cidr, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]))
 		], null, u.up);
+		node.subnets = subnets;
 		node.addresses = Array.from(wanAddresses.get(u.interface) || []);
 		connectLocal(node);
 	}

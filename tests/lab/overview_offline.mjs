@@ -72,9 +72,14 @@ try {
 				wifi: i<13 ? {ap:ap.name, ap_id:ap.id, band:i%2 ? '2.4':'5', signal_dbm:-55} : null
 			};
 		});
+		for (let i=0; i<3; i++)
+			segments.push({id:'wan'+i, cidr:'2001:db8:ff'+i+'::/64', interface:'uplink', device:'wan-lab', is_wan:true});
 		window.snap = { generated_at:1780300800, schema_version:1, version:3, unchanged:false, devices, segments, access_points:aps,
 			uplinks:[{interface:'uplink',mwan3_status:'online',up:true}], nodes:[{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true}],
-			wireguard:[{interface:'wg-lab',peers:[]}], lldp_neighbors:[],
+			wireguard:[{interface:'wg-lab',runtime_available:false,peers:[{
+				description:'Lab tunnel',allowed_ips:['198.51.100.0/24']
+			}]}],
+			lldp_neighbors:[{local_interface:'lab-port',chassis_id:'Lab switch',port_id:'ge1',port_desc:'Trunk'}],
 			findings: devices.map(d=>({kind:'new_device',mac:d.mac})) };
 		window.calls = [];
 		window.failFirst = true;
@@ -117,6 +122,14 @@ try {
 	await page.locator('.alert-message').evaluate(el=>el.remove());
 	const rows = page.locator('.ntopo-dev');
 	const aps = page.locator('[data-type=access_point]');
+	for (const [type, field] of [['uplink', '2001:db8:ff2::/64'],['wireguard','198.51.100.0/24'],
+		['lldp','Trunk'],['router','MASTER']]) {
+		const node = page.locator('[data-type='+type+']').first();
+		await node.click();
+		const panel = await page.locator('#nt-details').textContent();
+		assert.ok(panel.includes(field), type+' '+panel);
+		await node.press('Escape');
+	}
 	assert.equal(await aps.count(),3);
 	assert.equal(await page.locator('[data-type=segment]').count(),15);
 	assert.equal(await rows.count(),53);
@@ -219,7 +232,12 @@ try {
 		assert.equal(await page.getByText('Точки доступа', {exact:true}).count(),1);
 		await page.evaluate(()=> {
 			if (innerWidth > 800) { app.diagram.scrollTop = 0; window.scrollTo(0,0); }
-			else app.diagram.scrollIntoView({block:'start'});
+			else {
+				const heading = app.diagram.querySelector('[data-type=access_point]').previousElementSibling;
+				heading.scrollIntoView({block:'start'});
+				app.diagram.scrollIntoView({block:'start'});
+				window.scrollBy(0,-12);
+			}
 			document.activeElement.blur();
 		});
 		if (process.env.NTOPO_SCREENSHOTS)
