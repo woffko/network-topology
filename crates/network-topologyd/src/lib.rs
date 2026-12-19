@@ -4,6 +4,7 @@
 pub mod event;
 pub mod ha;
 pub mod leases;
+pub mod model;
 pub mod netifd;
 pub mod netlink;
 pub mod probe;

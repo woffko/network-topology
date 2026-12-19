@@ -1,0 +1,1296 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Topology data model, multi-source MAC merging, findings engine,
+//! monotonic versioning, and throttled `/tmp/network-topology/state.json` warm-start cache.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::IpAddr;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::ha::{HaRole, HaState};
+use crate::leases::LeaseTable;
+use crate::netifd::{is_interface_wan, NetifdInterface, ZoneAssignment};
+use crate::netlink::{LinkKind, NeighState, NetlinkState};
+use crate::probe::{evaluate_ipv4_segment, ProbeContext, SegmentEligibility};
+use crate::types::{IpCidr, MacAddr};
+use crate::uci::{atomic_write_bytes, read_bounded_file, DaemonConfig};
+
+/// Current API schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Maximum devices kept in memory (protects RSS budget on hostile LANs).
+pub const MAX_DEVICES: usize = 4096;
+
+/// Maximum addresses stored per device.
+const MAX_ADDRS_PER_DEVICE: usize = 32;
+
+/// Minimum interval between `/tmp/network-topology/state.json` snapshot writes (seconds).
+pub const SNAPSHOT_MIN_INTERVAL_SEC: u64 = 60;
+
+/// Hard size limit for `/tmp/network-topology/state.json` (1 MiB).
+const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+/// Current active scan state reported in `status` and `get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanState {
+    Idle,
+    Probing,
+    DeferredLoad,
+    StandbyBackup,
+    Disabled,
+}
+
+impl ScanState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Probing => "probing",
+            Self::DeferredLoad => "deferred_load",
+            Self::StandbyBackup => "standby_backup",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// Uplink view (WAN interface).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UplinkView {
+    pub interface: String,
+    pub device: Option<String>,
+    pub proto: String,
+    pub zone: String,
+    pub up: bool,
+    pub metric: Option<u32>,
+    pub gateway_v4: Option<String>,
+    pub gateway_v6: Option<String>,
+}
+
+/// Router or HA peer infrastructure node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeView {
+    pub id: String,
+    pub hostname: String,
+    pub role: HaRole,
+    pub is_local: bool,
+    pub online: bool,
+    pub addresses: Vec<String>,
+    pub vips: Vec<String>,
+}
+
+/// Logical L2/L3 network segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentView {
+    pub id: String,
+    pub interface: String,
+    pub device: String,
+    pub zone: Option<String>,
+    pub is_wan: bool,
+    pub link_kind: String,
+    pub vlan_id: Option<u16>,
+    pub parent_device: Option<String>,
+    pub bridge_ports: Vec<String>,
+    pub bond_slaves: Vec<String>,
+    pub oper_up: bool,
+    pub family: String,
+    pub cidr: String,
+    pub router_ip: String,
+    pub probe_eligible: bool,
+    pub probe_skip_reason: Option<String>,
+}
+
+/// Single IP address entry attached to a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAddressView {
+    pub ip: String,
+    pub family: String,
+    pub segment_id: Option<String>,
+    pub device: Option<String>,
+    pub neigh_state: NeighState,
+    pub last_seen: u64,
+    pub static_lease: bool,
+    pub arp_seen: bool,
+    pub ping_ok: Option<bool>,
+}
+
+/// Unique L2 endpoint merged by canonical MAC address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceView {
+    pub mac: MacAddr,
+    pub locally_administered: bool,
+    pub vendor: Option<String>,
+    pub alias: String,
+    pub hostname: String,
+    pub kind: String,
+    pub known: bool,
+    pub bridge_port: Option<String>,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub sources: Vec<String>,
+    pub addresses: Vec<DeviceAddressView>,
+}
+
+/// Actionable discrepancy or notable host condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingView {
+    pub kind: String,
+    pub severity: String,
+    pub mac: Option<MacAddr>,
+    pub expected_mac: Option<MacAddr>,
+    pub ip: Option<String>,
+    pub expected_ip: Option<String>,
+    pub hostname: Option<String>,
+    pub segment_id: Option<String>,
+    pub locally_administered: bool,
+    pub detail: String,
+}
+
+/// Summary status embedded in `get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotStatus {
+    pub enabled: bool,
+    pub ha_role: HaRole,
+    pub scan_state: ScanState,
+    pub last_scan_start: Option<u64>,
+    pub last_scan_end: Option<u64>,
+}
+
+/// Core comparable topology payload (excluding `generated_at` so unchanged rebuilds keep `version`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyContent {
+    pub uplinks: Vec<UplinkView>,
+    pub nodes: Vec<NodeView>,
+    pub segments: Vec<SegmentView>,
+    pub devices: Vec<DeviceView>,
+    pub findings: Vec<FindingView>,
+}
+
+/// Recorded active ARP observation for an IP address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpObservation {
+    pub mac: MacAddr,
+    pub ifindex: u32,
+    pub last_seen_epoch: u64,
+}
+
+/// Recorded `ICMPv4` reachability check for an ARP-confirmed IP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingObservation {
+    pub ok: bool,
+    pub updated_epoch: u64,
+}
+
+/// Persisted warm-start timestamps per MAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTimestamps {
+    pub first_seen: u64,
+    pub last_seen: u64,
+}
+
+/// Serialized `/tmp/network-topology/state.json` warm-start payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WarmStartFile {
+    pub schema_version: u32,
+    pub version: u64,
+    pub saved_at: u64,
+    pub history: BTreeMap<MacAddr, DeviceTimestamps>,
+    pub content: TopologyContent,
+}
+
+/// Inputs required to rebuild the topology snapshot.
+pub struct BuildInputs<'a> {
+    pub local_hostname: &'a str,
+    pub cfg: &'a DaemonConfig,
+    pub netlink: &'a NetlinkState,
+    pub netifd: &'a [NetifdInterface],
+    pub zone_map: &'a BTreeMap<String, ZoneAssignment>,
+    pub has_firewall_zones: bool,
+    pub leases: &'a LeaseTable,
+    pub ha: &'a HaState,
+    pub arp_seen: &'a BTreeMap<IpAddr, ArpObservation>,
+    pub ping_results: &'a BTreeMap<IpAddr, PingObservation>,
+    pub now_epoch: u64,
+}
+
+/// Versioned topology cache with warm-start persistence throttling.
+pub struct ModelCache {
+    version: u64,
+    generated_at: u64,
+    history: BTreeMap<MacAddr, DeviceTimestamps>,
+    content: TopologyContent,
+    last_flushed_version: u64,
+    last_flush_mono_sec: u64,
+}
+
+impl Default for ModelCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            version: 1,
+            generated_at: 0,
+            history: BTreeMap::new(),
+            content: TopologyContent::default(),
+            last_flushed_version: 0,
+            last_flush_mono_sec: 0,
+        }
+    }
+
+    /// Load warm-start state from `/tmp/network-topology/state.json` if valid.
+    pub fn load_warm_start(&mut self, path: &Path) -> bool {
+        let Ok(text) = read_bounded_file(path) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<WarmStartFile>(&text) else {
+            return false;
+        };
+        if parsed.schema_version != SCHEMA_VERSION {
+            return false;
+        }
+        self.version = parsed.version.max(1);
+        self.generated_at = parsed.saved_at;
+        self.history = parsed.history;
+        self.content = parsed.content;
+        self.last_flushed_version = self.version;
+        true
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn content(&self) -> &TopologyContent {
+        &self.content
+    }
+
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.version > self.last_flushed_version
+    }
+
+    /// Rebuild topology model from all current sources. Increments `version` if content changed.
+    /// Returns `true` if `version` changed.
+    pub fn rebuild(&mut self, inputs: &BuildInputs<'_>) -> bool {
+        let new_content = build_topology_content(inputs, &mut self.history);
+        self.generated_at = inputs.now_epoch;
+        if new_content == self.content {
+            false
+        } else {
+            self.content = new_content;
+            self.version = self.version.saturating_add(1);
+            true
+        }
+    }
+
+    /// Inject pre-built devices (used in benchmarks / self-tests to test 500-device RSS and `get`).
+    pub fn replace_content_for_test(&mut self, content: TopologyContent, now_epoch: u64) {
+        self.content = content;
+        self.generated_at = now_epoch;
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Build the `ubus` response map for `get { since }`.
+    /// When `since == Some(self.version)` and `self.version > 0`, returns the tiny `unchanged` payload.
+    #[must_use]
+    pub fn render_get_response(
+        &self,
+        since: Option<u64>,
+        status: &SnapshotStatus,
+    ) -> Map<String, Value> {
+        let mut map = Map::new();
+        if let Some(s) = since {
+            if s > 0 && s == self.version {
+                map.insert("unchanged".to_owned(), Value::Bool(true));
+                map.insert("version".to_owned(), Value::from(self.version));
+                return map;
+            }
+        }
+
+        map.insert("unchanged".to_owned(), Value::Bool(false));
+        map.insert("schema_version".to_owned(), Value::from(SCHEMA_VERSION));
+        map.insert("version".to_owned(), Value::from(self.version));
+        map.insert("generated_at".to_owned(), Value::from(self.generated_at));
+        map.insert(
+            "status".to_owned(),
+            serde_json::to_value(status).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "uplinks".to_owned(),
+            serde_json::to_value(&self.content.uplinks).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "nodes".to_owned(),
+            serde_json::to_value(&self.content.nodes).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "segments".to_owned(),
+            serde_json::to_value(&self.content.segments).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "devices".to_owned(),
+            serde_json::to_value(&self.content.devices).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "findings".to_owned(),
+            serde_json::to_value(&self.content.findings).unwrap_or(Value::Array(Vec::new())),
+        );
+        map
+    }
+
+    /// Flush warm-start snapshot to `path` (e.g. `/tmp/network-topology/state.json`)
+    /// ONLY if dirty AND at least `SNAPSHOT_MIN_INTERVAL_SEC` elapsed (or `force` on clean shutdown).
+    pub fn maybe_flush_snapshot(
+        &mut self,
+        path: &Path,
+        now_mono_sec: u64,
+        now_epoch: u64,
+        force: bool,
+    ) -> io::Result<bool> {
+        if !self.is_dirty() {
+            return Ok(false);
+        }
+        if !force
+            && self.last_flush_mono_sec > 0
+            && now_mono_sec.saturating_sub(self.last_flush_mono_sec) < SNAPSHOT_MIN_INTERVAL_SEC
+        {
+            return Ok(false);
+        }
+
+        let payload = WarmStartFile {
+            schema_version: SCHEMA_VERSION,
+            version: self.version,
+            saved_at: now_epoch,
+            history: self.history.clone(),
+            content: self.content.clone(),
+        };
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "state.json exceeds 1 MiB budget",
+            ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "snapshot path has no parent")
+        })?;
+        std::fs::create_dir_all(parent)?;
+        atomic_write_bytes(parent, path, &bytes, 0o640)?;
+        self.last_flushed_version = self.version;
+        self.last_flush_mono_sec = now_mono_sec;
+        Ok(true)
+    }
+
+    /// Remaining seconds until the next snapshot flush is allowed (`0` if ready now).
+    #[must_use]
+    pub const fn next_flush_delay_sec(&self, now_mono_sec: u64) -> u64 {
+        if !self.is_dirty() {
+            return 0;
+        }
+        if self.last_flush_mono_sec == 0 {
+            return SNAPSHOT_MIN_INTERVAL_SEC;
+        }
+        let elapsed = now_mono_sec.saturating_sub(self.last_flush_mono_sec);
+        SNAPSHOT_MIN_INTERVAL_SEC.saturating_sub(elapsed)
+    }
+}
+
+struct SegmentLookup {
+    id: String,
+    device: String,
+    cidr: IpCidr,
+}
+
+#[derive(Default)]
+struct DeviceAccum {
+    hostname: String,
+    hostname_prio: u8,
+    sources: BTreeSet<String>,
+    addresses: BTreeMap<IpAddr, DeviceAddressAccum>,
+}
+
+struct DeviceAddressAccum {
+    ip: IpAddr,
+    device: Option<String>,
+    neigh_state: NeighState,
+    last_seen: u64,
+    static_lease: bool,
+    arp_seen: bool,
+    ping_ok: Option<bool>,
+}
+
+fn build_topology_content(
+    inputs: &BuildInputs<'_>,
+    history: &mut BTreeMap<MacAddr, DeviceTimestamps>,
+) -> TopologyContent {
+    let local_ips = inputs.netlink.local_non_loopback_ips();
+    let uplinks = build_uplinks(inputs);
+    let nodes = build_nodes(inputs, &local_ips);
+    let (segments, seg_lookups) = build_segments(inputs);
+
+    let mut accums: BTreeMap<MacAddr, DeviceAccum> = BTreeMap::new();
+    let mut active_ip_to_mac: BTreeMap<IpAddr, MacAddr> = BTreeMap::new();
+    let mut ip_to_lease_host: BTreeMap<IpAddr, String> = BTreeMap::new();
+    let static_ip_set = build_static_ip_set(inputs);
+
+    fold_netlink_neighbors(
+        inputs,
+        &local_ips,
+        &static_ip_set,
+        &mut accums,
+        &mut active_ip_to_mac,
+    );
+    fold_arp_observations(
+        inputs,
+        &local_ips,
+        &static_ip_set,
+        &mut accums,
+        &mut active_ip_to_mac,
+    );
+    fold_leases(
+        inputs,
+        &local_ips,
+        &static_ip_set,
+        &active_ip_to_mac,
+        &mut accums,
+        &mut ip_to_lease_host,
+    );
+    attach_pings_and_fallback_hostnames(inputs, &ip_to_lease_host, &mut accums);
+
+    let devices = finalize_devices(inputs, accums, &seg_lookups, history);
+    let findings = build_findings(inputs, &devices, &active_ip_to_mac, &seg_lookups);
+
+    TopologyContent {
+        uplinks,
+        nodes,
+        segments,
+        devices,
+        findings,
+    }
+}
+
+fn build_static_ip_set(inputs: &BuildInputs<'_>) -> BTreeSet<(MacAddr, IpAddr)> {
+    let mut static_ip_set = BTreeSet::new();
+    for sh in &inputs.leases.static_hosts {
+        if let Some(ip) = sh.ip {
+            for &mac in &sh.macs {
+                static_ip_set.insert((mac, ip));
+            }
+        }
+    }
+    static_ip_set
+}
+
+fn fold_netlink_neighbors(
+    inputs: &BuildInputs<'_>,
+    local_ips: &[IpAddr],
+    static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+    active_ip_to_mac: &mut BTreeMap<IpAddr, MacAddr>,
+) {
+    for neigh in inputs.netlink.neighbors.values() {
+        if !neigh.state.is_active() || inputs.ha.is_infrastructure_ip(neigh.ip, local_ips) {
+            continue;
+        }
+        let Some(mac) = neigh.mac.filter(|m| m.is_usable_unicast()) else {
+            continue;
+        };
+        active_ip_to_mac.insert(neigh.ip, mac);
+        let dev_name = inputs.netlink.link_name(neigh.ifindex).map(str::to_owned);
+        let entry = accums.entry(mac).or_default();
+        entry.sources.insert("netlink".to_owned());
+        let addr = entry
+            .addresses
+            .entry(neigh.ip)
+            .or_insert_with(|| DeviceAddressAccum {
+                ip: neigh.ip,
+                device: dev_name.clone(),
+                neigh_state: neigh.state,
+                last_seen: inputs.now_epoch,
+                static_lease: static_ip_set.contains(&(mac, neigh.ip)),
+                arp_seen: false,
+                ping_ok: None,
+            });
+        addr.neigh_state = neigh.state;
+        if addr.device.is_none() {
+            addr.device = dev_name;
+        }
+    }
+}
+
+fn fold_arp_observations(
+    inputs: &BuildInputs<'_>,
+    local_ips: &[IpAddr],
+    static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+    active_ip_to_mac: &mut BTreeMap<IpAddr, MacAddr>,
+) {
+    for (&ip, obs) in inputs.arp_seen {
+        if inputs.ha.is_infrastructure_ip(ip, local_ips) || !obs.mac.is_usable_unicast() {
+            continue;
+        }
+        active_ip_to_mac.insert(ip, obs.mac);
+        let dev_name = inputs.netlink.link_name(obs.ifindex).map(str::to_owned);
+        let entry = accums.entry(obs.mac).or_default();
+        entry.sources.insert("arp".to_owned());
+        let addr = entry
+            .addresses
+            .entry(ip)
+            .or_insert_with(|| DeviceAddressAccum {
+                ip,
+                device: dev_name.clone(),
+                neigh_state: NeighState::Reachable,
+                last_seen: obs.last_seen_epoch,
+                static_lease: static_ip_set.contains(&(obs.mac, ip)),
+                arp_seen: true,
+                ping_ok: None,
+            });
+        addr.arp_seen = true;
+        addr.last_seen = addr.last_seen.max(obs.last_seen_epoch);
+        if addr.device.is_none() {
+            addr.device = dev_name;
+        }
+    }
+}
+
+fn fold_leases(
+    inputs: &BuildInputs<'_>,
+    local_ips: &[IpAddr],
+    static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    active_ip_to_mac: &BTreeMap<IpAddr, MacAddr>,
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+    ip_to_lease_host: &mut BTreeMap<IpAddr, String>,
+) {
+    for lease in inputs.leases.all_dynamic() {
+        if inputs.ha.is_infrastructure_ip(lease.ip, local_ips) {
+            continue;
+        }
+        if !lease.hostname.is_empty() {
+            ip_to_lease_host
+                .entry(lease.ip)
+                .or_insert_with(|| lease.hostname.clone());
+        }
+        let mac_opt = lease
+            .mac
+            .filter(|m| m.is_usable_unicast())
+            .or_else(|| active_ip_to_mac.get(&lease.ip).copied());
+        let Some(mac) = mac_opt else {
+            continue;
+        };
+        let entry = accums.entry(mac).or_default();
+        entry.sources.insert(lease.source.as_str().to_owned());
+        set_hostname_with_prio(entry, &lease.hostname, 2);
+        entry
+            .addresses
+            .entry(lease.ip)
+            .or_insert_with(|| DeviceAddressAccum {
+                ip: lease.ip,
+                device: None,
+                neigh_state: NeighState::None,
+                last_seen: inputs.now_epoch,
+                static_lease: static_ip_set.contains(&(mac, lease.ip)),
+                arp_seen: false,
+                ping_ok: None,
+            });
+    }
+
+    for sh in &inputs.leases.static_hosts {
+        for &mac in &sh.macs {
+            if let Some(entry) = accums.get_mut(&mac) {
+                entry.sources.insert("uci_static".to_owned());
+                set_hostname_with_prio(entry, &sh.name, 3);
+                if let Some(ip) = sh.ip {
+                    if let Some(addr) = entry.addresses.get_mut(&ip) {
+                        addr.static_lease = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn attach_pings_and_fallback_hostnames(
+    inputs: &BuildInputs<'_>,
+    ip_to_lease_host: &BTreeMap<IpAddr, String>,
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+) {
+    for entry in accums.values_mut() {
+        let mut fallback_host: Option<String> = None;
+        for (&ip, addr) in &mut entry.addresses {
+            if let Some(ping) = inputs.ping_results.get(&ip) {
+                addr.ping_ok = Some(ping.ok);
+            }
+            if entry.hostname.is_empty() && fallback_host.is_none() {
+                if let Some(lh) = ip_to_lease_host.get(&ip) {
+                    fallback_host = Some(lh.clone());
+                }
+            }
+        }
+        if let Some(lh) = fallback_host {
+            set_hostname_with_prio(entry, &lh, 1);
+        }
+    }
+}
+
+fn finalize_devices(
+    inputs: &BuildInputs<'_>,
+    accums: BTreeMap<MacAddr, DeviceAccum>,
+    seg_lookups: &[SegmentLookup],
+    history: &mut BTreeMap<MacAddr, DeviceTimestamps>,
+) -> Vec<DeviceView> {
+    let mut devices = Vec::with_capacity(accums.len().min(MAX_DEVICES));
+    for (mac, accum) in accums {
+        let ts = history.entry(mac).or_insert(DeviceTimestamps {
+            first_seen: inputs.now_epoch,
+            last_seen: inputs.now_epoch,
+        });
+        let latest = accum
+            .addresses
+            .values()
+            .map(|a| a.last_seen)
+            .max()
+            .unwrap_or(inputs.now_epoch);
+        ts.last_seen = ts.last_seen.max(latest);
+        if ts.first_seen == 0 {
+            ts.first_seen = ts.last_seen;
+        }
+
+        let uci_dev = inputs.cfg.devices.get(&mac);
+        let alias = uci_dev.map(|d| d.name.clone()).unwrap_or_default();
+        let kind = uci_dev.map(|d| d.kind.clone()).unwrap_or_default();
+        let known = uci_dev.is_some_and(|d| d.known);
+
+        let mut addresses: Vec<DeviceAddressView> = accum
+            .addresses
+            .into_values()
+            .take(MAX_ADDRS_PER_DEVICE)
+            .map(|a| DeviceAddressView {
+                ip: a.ip.to_string(),
+                family: if a.ip.is_ipv4() { "ipv4" } else { "ipv6" }.to_owned(),
+                segment_id: match_segment_id(a.ip, a.device.as_deref(), seg_lookups),
+                device: a.device,
+                neigh_state: a.neigh_state,
+                last_seen: a.last_seen,
+                static_lease: a.static_lease,
+                arp_seen: a.arp_seen,
+                ping_ok: a.ping_ok,
+            })
+            .collect();
+        addresses.sort_by(|a, b| a.ip.cmp(&b.ip));
+
+        devices.push(DeviceView {
+            mac,
+            locally_administered: mac.is_locally_administered(),
+            vendor: None,
+            alias,
+            hostname: accum.hostname,
+            kind,
+            known,
+            bridge_port: inputs.netlink.bridge_port_for_mac(mac, None),
+            first_seen: ts.first_seen,
+            last_seen: ts.last_seen,
+            sources: accum.sources.into_iter().collect(),
+            addresses,
+        });
+    }
+
+    if devices.len() > MAX_DEVICES {
+        devices.sort_by(|a, b| {
+            b.last_seen
+                .cmp(&a.last_seen)
+                .then_with(|| a.mac.cmp(&b.mac))
+        });
+        devices.truncate(MAX_DEVICES);
+    }
+    devices.sort_by_key(|d| d.mac);
+
+    if history.len() > MAX_DEVICES * 2 {
+        let mut by_age: Vec<(u64, MacAddr)> =
+            history.iter().map(|(&m, t)| (t.last_seen, m)).collect();
+        by_age.sort_unstable();
+        let remove_count = history.len() - MAX_DEVICES;
+        for (_, m) in by_age.into_iter().take(remove_count) {
+            history.remove(&m);
+        }
+    }
+    devices
+}
+
+fn set_hostname_with_prio(accum: &mut DeviceAccum, name: &str, prio: u8) {
+    if !name.is_empty() && prio >= accum.hostname_prio {
+        name.clone_into(&mut accum.hostname);
+        accum.hostname_prio = prio;
+    }
+}
+
+fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
+    let mut out = Vec::new();
+    for iface in inputs.netifd {
+        if !is_interface_wan(&iface.name, inputs.zone_map) {
+            continue;
+        }
+        let zone = inputs
+            .zone_map
+            .get(&iface.name)
+            .map_or_else(|| "wan".to_owned(), |z| z.zone_name.clone());
+        out.push(UplinkView {
+            interface: iface.name.clone(),
+            device: iface.effective_device().map(str::to_owned),
+            proto: iface.proto.clone(),
+            zone,
+            up: iface.up,
+            metric: iface.metric,
+            gateway_v4: iface.gateway_v4.map(|g| g.to_string()),
+            gateway_v6: iface.gateway_v6.map(|g| g.to_string()),
+        });
+    }
+    out
+}
+
+fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> {
+    let mut nodes = Vec::new();
+    let vips: Vec<String> = inputs.ha.vips.iter().map(ToString::to_string).collect();
+    let non_vip_local: Vec<String> = local_ips
+        .iter()
+        .filter(|ip| !inputs.ha.vips.contains(ip) && !ip.is_loopback())
+        .map(ToString::to_string)
+        .collect();
+
+    nodes.push(NodeView {
+        id: "self".to_owned(),
+        hostname: inputs.local_hostname.to_owned(),
+        role: inputs.ha.role,
+        is_local: true,
+        online: true,
+        addresses: non_vip_local,
+        vips,
+    });
+
+    for peer in &inputs.ha.peers {
+        let peer_role = match inputs.ha.role {
+            HaRole::Master => HaRole::Backup,
+            HaRole::Backup => HaRole::Master,
+            _ => HaRole::Unknown,
+        };
+        nodes.push(NodeView {
+            id: format!("peer:{}", peer.address),
+            hostname: peer.name.clone(),
+            role: peer_role,
+            is_local: false,
+            online: peer.online,
+            addresses: vec![peer.address.to_string()],
+            vips: Vec::new(),
+        });
+    }
+    nodes
+}
+
+fn build_segments(inputs: &BuildInputs<'_>) -> (Vec<SegmentView>, Vec<SegmentLookup>) {
+    let mut segments = Vec::new();
+    let mut lookups = Vec::new();
+    let ctx = ProbeContext {
+        zone_map: inputs.zone_map,
+        has_firewall_zones: inputs.has_firewall_zones,
+        cfg: inputs.cfg,
+        netlink: inputs.netlink,
+        ha: inputs.ha,
+    };
+    for iface in inputs.netifd {
+        append_interface_segments(inputs, iface, &ctx, &mut segments, &mut lookups);
+    }
+    segments.sort_by(|a, b| a.id.cmp(&b.id));
+    (segments, lookups)
+}
+
+fn append_interface_segments(
+    inputs: &BuildInputs<'_>,
+    iface: &NetifdInterface,
+    ctx: &ProbeContext<'_>,
+    segments: &mut Vec<SegmentView>,
+    lookups: &mut Vec<SegmentLookup>,
+) {
+    let Some(dev_name) = iface.effective_device() else {
+        return;
+    };
+    let is_wan = is_interface_wan(&iface.name, inputs.zone_map);
+    let zone = inputs
+        .zone_map
+        .get(&iface.name)
+        .map(|z| z.zone_name.clone());
+    let link = inputs.netlink.link_by_name(dev_name);
+
+    let link_kind = link.map_or("other", |l| l.kind.as_str()).to_owned();
+    let vlan_id = link.and_then(|l| l.vlan_id);
+    let parent_device = link
+        .and_then(|l| l.parent_ifindex)
+        .and_then(|p| inputs.netlink.link_name(p))
+        .map(str::to_owned);
+    let (bridge_ports, bond_slaves) = match link {
+        Some(l) if l.kind == LinkKind::Bridge => (inputs.netlink.slaves_of(l.ifindex), Vec::new()),
+        Some(l) if l.kind == LinkKind::Bond => (Vec::new(), inputs.netlink.slaves_of(l.ifindex)),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let oper_up = iface.up && link.is_some_and(crate::netlink::LinkInfo::is_oper_up);
+
+    for v4 in &iface.ipv4_addrs {
+        let id = format!("{}:{}", iface.name, v4.cidr);
+        let (probe_eligible, probe_skip_reason) =
+            match evaluate_ipv4_segment(iface, v4.cidr, v4.address, ctx) {
+                SegmentEligibility::Eligible { .. } => (true, None),
+                SegmentEligibility::Skip(reason) => (false, Some(reason.as_str().to_owned())),
+            };
+        lookups.push(SegmentLookup {
+            id: id.clone(),
+            device: dev_name.to_owned(),
+            cidr: IpCidr::V4(v4.cidr),
+        });
+        segments.push(SegmentView {
+            id,
+            interface: iface.name.clone(),
+            device: dev_name.to_owned(),
+            zone: zone.clone(),
+            is_wan,
+            link_kind: link_kind.clone(),
+            vlan_id,
+            parent_device: parent_device.clone(),
+            bridge_ports: bridge_ports.clone(),
+            bond_slaves: bond_slaves.clone(),
+            oper_up,
+            family: "ipv4".to_owned(),
+            cidr: v4.cidr.to_string(),
+            router_ip: v4.address.to_string(),
+            probe_eligible,
+            probe_skip_reason,
+        });
+    }
+
+    for v6 in &iface.ipv6_addrs {
+        let id = format!("{}:{}", iface.name, v6.cidr);
+        lookups.push(SegmentLookup {
+            id: id.clone(),
+            device: dev_name.to_owned(),
+            cidr: IpCidr::V6(v6.cidr),
+        });
+        segments.push(SegmentView {
+            id,
+            interface: iface.name.clone(),
+            device: dev_name.to_owned(),
+            zone: zone.clone(),
+            is_wan,
+            link_kind: link_kind.clone(),
+            vlan_id,
+            parent_device: parent_device.clone(),
+            bridge_ports: bridge_ports.clone(),
+            bond_slaves: bond_slaves.clone(),
+            oper_up,
+            family: "ipv6".to_owned(),
+            cidr: v6.cidr.to_string(),
+            router_ip: v6.address.to_string(),
+            probe_eligible: !is_wan && inputs.cfg.ipv6_probe,
+            probe_skip_reason: if is_wan {
+                Some("wan_zone".to_owned())
+            } else if !inputs.cfg.ipv6_probe {
+                Some("ipv6_probe_disabled".to_owned())
+            } else {
+                None
+            },
+        });
+    }
+}
+
+fn match_segment_id(ip: IpAddr, device: Option<&str>, lookups: &[SegmentLookup]) -> Option<String> {
+    // Prefer matching both CIDR and Linux device, then fall back to CIDR-only.
+    if let Some(dev) = device {
+        if let Some(s) = lookups
+            .iter()
+            .find(|s| s.device == dev && s.cidr.contains(ip))
+        {
+            return Some(s.id.clone());
+        }
+    }
+    lookups
+        .iter()
+        .find(|s| s.cidr.contains(ip))
+        .map(|s| s.id.clone())
+}
+
+fn build_findings(
+    inputs: &BuildInputs<'_>,
+    devices: &[DeviceView],
+    active_ip_to_mac: &BTreeMap<IpAddr, MacAddr>,
+    lookups: &[SegmentLookup],
+) -> Vec<FindingView> {
+    let mut findings = Vec::new();
+    append_static_mismatch_findings(inputs, active_ip_to_mac, lookups, &mut findings);
+    append_device_findings(devices, &mut findings);
+    findings
+}
+
+fn append_static_mismatch_findings(
+    inputs: &BuildInputs<'_>,
+    active_ip_to_mac: &BTreeMap<IpAddr, MacAddr>,
+    lookups: &[SegmentLookup],
+    findings: &mut Vec<FindingView>,
+) {
+    let mut active_mac_to_ips: BTreeMap<MacAddr, Vec<IpAddr>> = BTreeMap::new();
+    for (&ip, &mac) in active_ip_to_mac {
+        active_mac_to_ips.entry(mac).or_default().push(ip);
+    }
+
+    for sh in &inputs.leases.static_hosts {
+        let Some(expected_ip) = sh.ip else {
+            continue;
+        };
+        let seg_id = match_segment_id(expected_ip, None, lookups);
+        let label = if sh.name.is_empty() {
+            expected_ip.to_string()
+        } else {
+            sh.name.clone()
+        };
+
+        if let Some(&actual_mac) = active_ip_to_mac.get(&expected_ip) {
+            if !sh.macs.is_empty() && !sh.macs.contains(&actual_mac) {
+                let expected_mac = sh.macs[0];
+                findings.push(FindingView {
+                    kind: "static_mismatch_mac".to_owned(),
+                    severity: "warn".to_owned(),
+                    mac: Some(actual_mac),
+                    expected_mac: Some(expected_mac),
+                    ip: Some(expected_ip.to_string()),
+                    expected_ip: None,
+                    hostname: (!sh.name.is_empty()).then(|| sh.name.clone()),
+                    segment_id: seg_id.clone(),
+                    locally_administered: actual_mac.is_locally_administered(),
+                    detail: format!(
+                        "Static host '{label}' expects {expected_mac} on {expected_ip}, but {actual_mac} answered"
+                    ),
+                });
+            }
+        }
+
+        for &mac in &sh.macs {
+            if let Some(ips) = active_mac_to_ips.get(&mac) {
+                let same_family: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv4() == expected_ip.is_ipv4())
+                    .collect();
+                if !same_family.is_empty() && !same_family.contains(&expected_ip) {
+                    let actual_ip = same_family[0];
+                    findings.push(FindingView {
+                        kind: "static_mismatch_ip".to_owned(),
+                        severity: "warn".to_owned(),
+                        mac: Some(mac),
+                        expected_mac: None,
+                        ip: Some(actual_ip.to_string()),
+                        expected_ip: Some(expected_ip.to_string()),
+                        hostname: (!sh.name.is_empty()).then(|| sh.name.clone()),
+                        segment_id: match_segment_id(actual_ip, None, lookups),
+                        locally_administered: mac.is_locally_administered(),
+                        detail: format!(
+                            "Static host '{label}' ({mac}) is configured for {expected_ip}, but answered on {actual_ip}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn append_device_findings(devices: &[DeviceView], findings: &mut Vec<FindingView>) {
+    for dev in devices {
+        let primary_addr = dev.addresses.first();
+        let primary_ip = primary_addr.map(|a| a.ip.clone());
+        let primary_seg = primary_addr.and_then(|a| a.segment_id.clone());
+
+        for addr in &dev.addresses {
+            if addr.arp_seen && addr.ping_ok == Some(false) {
+                findings.push(FindingView {
+                    kind: "silent_icmp".to_owned(),
+                    severity: "info".to_owned(),
+                    mac: Some(dev.mac),
+                    expected_mac: None,
+                    ip: Some(addr.ip.clone()),
+                    expected_ip: None,
+                    hostname: (!dev.hostname.is_empty()).then(|| dev.hostname.clone()),
+                    segment_id: addr.segment_id.clone(),
+                    locally_administered: dev.locally_administered,
+                    detail: format!(
+                        "{} ({}) answered ARP but did not reply to ICMP echo",
+                        addr.ip, dev.mac
+                    ),
+                });
+            }
+        }
+
+        if dev.alias.is_empty() && dev.hostname.is_empty() {
+            findings.push(FindingView {
+                kind: "unnamed".to_owned(),
+                severity: "info".to_owned(),
+                mac: Some(dev.mac),
+                expected_mac: None,
+                ip: primary_ip.clone(),
+                expected_ip: None,
+                hostname: None,
+                segment_id: primary_seg.clone(),
+                locally_administered: dev.locally_administered,
+                detail: format!("Device {} has no DHCP hostname or user alias", dev.mac),
+            });
+        }
+
+        if !dev.known {
+            findings.push(FindingView {
+                kind: "new_device".to_owned(),
+                severity: "info".to_owned(),
+                mac: Some(dev.mac),
+                expected_mac: None,
+                ip: primary_ip,
+                expected_ip: None,
+                hostname: (!dev.hostname.is_empty()).then(|| dev.hostname.clone()),
+                segment_id: primary_seg,
+                locally_administered: dev.locally_administered,
+                detail: if dev.locally_administered {
+                    format!(
+                        "Unacknowledged device {} (locally administered/random MAC)",
+                        dev.mac
+                    )
+                } else {
+                    format!("Unacknowledged device {}", dev.mac)
+                },
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netifd::NetifdIpv4;
+    use crate::netlink::{LinkInfo, NeighEntry};
+    use crate::types::Ipv4Cidr;
+    use crate::uci::StaticHost;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn merges_multi_ip_mac_detects_mismatches_and_silent_icmp_and_caches_unchanged() {
+        let mut nl = NetlinkState::default();
+        nl.links.insert(
+            10,
+            LinkInfo {
+                ifindex: 10,
+                name: "br-lan".to_owned(),
+                mac: Some(MacAddr::new([0x02, 0, 0, 0, 0, 1])),
+                mtu: 1500,
+                flags: 0x1 | 0x40,
+                operstate: 6,
+                master_ifindex: None,
+                parent_ifindex: None,
+                kind: LinkKind::Bridge,
+                slave_kind: None,
+                vlan_id: None,
+            },
+        );
+        // Same MAC on two IPs (multi-IP NAS).
+        let nas_mac = MacAddr::new([0x02, 0, 0, 0, 0, 0x10]);
+        nl.neighbors.insert(
+            (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            NeighEntry {
+                ifindex: 10,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                mac: Some(nas_mac),
+                state: NeighState::Reachable,
+                updated_mono_sec: 10,
+            },
+        );
+        nl.neighbors.insert(
+            (10, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+            NeighEntry {
+                ifindex: 10,
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                mac: Some(nas_mac),
+                state: NeighState::Stale,
+                updated_mono_sec: 10,
+            },
+        );
+
+        // Silent ICMP host seen only via ARP.
+        let silent_mac = MacAddr::new([0x02, 0, 0, 0, 0, 0x22]);
+        let mut arp_seen = BTreeMap::new();
+        arp_seen.insert(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)),
+            ArpObservation {
+                mac: silent_mac,
+                ifindex: 10,
+                last_seen_epoch: 1000,
+            },
+        );
+        // Moved host answering at .35 instead of static .30
+        let moved_mac = MacAddr::new([0x02, 0, 0, 0, 0, 0x30]);
+        arp_seen.insert(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 35)),
+            ArpObservation {
+                mac: moved_mac,
+                ifindex: 10,
+                last_seen_epoch: 1000,
+            },
+        );
+
+        let mut ping_results = BTreeMap::new();
+        ping_results.insert(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)),
+            PingObservation {
+                ok: false,
+                updated_epoch: 1000,
+            },
+        );
+
+        let leases = LeaseTable {
+            static_hosts: vec![
+                StaticHost {
+                    name: "nas-lab".to_owned(),
+                    macs: vec![nas_mac],
+                    ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+                    dns: true,
+                },
+                StaticHost {
+                    name: "wrong-mac-host".to_owned(),
+                    macs: vec![MacAddr::new([0x02, 0, 0, 0, 0, 0x21])],
+                    ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21))),
+                    dns: true,
+                },
+                StaticHost {
+                    name: "moved-host".to_owned(),
+                    macs: vec![moved_mac],
+                    ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))),
+                    dns: true,
+                },
+            ],
+            ..LeaseTable::default()
+        };
+
+        let netifd = vec![NetifdInterface {
+            name: "lan".to_owned(),
+            up: true,
+            proto: "static".to_owned(),
+            l3_device: Some("br-lan".to_owned()),
+            device: None,
+            metric: None,
+            ipv4_addrs: vec![
+                NetifdIpv4 {
+                    address: Ipv4Addr::new(192, 0, 2, 1),
+                    mask: 24,
+                    cidr: Ipv4Cidr::parse("192.0.2.0/24").expect("cidr"),
+                },
+                NetifdIpv4 {
+                    address: Ipv4Addr::new(198, 51, 100, 1),
+                    mask: 24,
+                    cidr: Ipv4Cidr::parse("198.51.100.0/24").expect("cidr"),
+                },
+            ],
+            ipv6_addrs: Vec::new(),
+            gateway_v4: None,
+            gateway_v6: None,
+        }];
+        let mut zones = BTreeMap::new();
+        zones.insert(
+            "lan".to_owned(),
+            ZoneAssignment {
+                zone_name: "lan".to_owned(),
+                is_wan: false,
+            },
+        );
+
+        let cfg = DaemonConfig::default();
+        let ha = HaState::default();
+        let mut cache = ModelCache::new();
+        let inputs = BuildInputs {
+            local_hostname: "router-lab",
+            cfg: &cfg,
+            netlink: &nl,
+            netifd: &netifd,
+            zone_map: &zones,
+            has_firewall_zones: true,
+            leases: &leases,
+            ha: &ha,
+            arp_seen: &arp_seen,
+            ping_results: &ping_results,
+            now_epoch: 1000,
+        };
+
+        assert!(cache.rebuild(&inputs));
+        let v = cache.version();
+        // Second identical rebuild must NOT bump version!
+        assert!(!cache.rebuild(&inputs));
+        assert_eq!(cache.version(), v);
+
+        // Multi-IP NAS merged under one device with 2 addresses.
+        let nas = cache
+            .content()
+            .devices
+            .iter()
+            .find(|d| d.mac == nas_mac)
+            .expect("nas present");
+        assert_eq!(nas.addresses.len(), 2);
+        assert_eq!(nas.hostname, "nas-lab");
+
+        // Findings check: static_mismatch_mac, static_mismatch_ip, silent_icmp, unnamed, new_device.
+        let kinds: BTreeSet<&str> = cache
+            .content()
+            .findings
+            .iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+        assert!(kinds.contains("static_mismatch_mac"));
+        assert!(kinds.contains("static_mismatch_ip"));
+        assert!(kinds.contains("silent_icmp"));
+        assert!(kinds.contains("unnamed"));
+        assert!(kinds.contains("new_device"));
+
+        // `get { since: v }` returns compact unchanged payload.
+        let status = SnapshotStatus {
+            enabled: true,
+            ha_role: HaRole::Standalone,
+            scan_state: ScanState::Idle,
+            last_scan_start: None,
+            last_scan_end: None,
+        };
+        let unchanged = cache.render_get_response(Some(v), &status);
+        assert_eq!(unchanged.get("unchanged"), Some(&Value::Bool(true)));
+        assert_eq!(unchanged.len(), 2);
+
+        // Snapshot throttling & warm-start reload test.
+        let dir = std::env::temp_dir().join(format!("ntopo-snap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("state.json");
+        assert!(cache
+            .maybe_flush_snapshot(&snap_path, 100, 1000, false)
+            .expect("flush"));
+        // Modify version & check 60s throttle refuses write at 120s.
+        cache.replace_content_for_test(cache.content().clone(), 1020);
+        assert!(!cache
+            .maybe_flush_snapshot(&snap_path, 120, 1020, false)
+            .expect("throttled"));
+        // Allowed at 161s.
+        assert!(cache
+            .maybe_flush_snapshot(&snap_path, 161, 1061, false)
+            .expect("flushed"));
+
+        let mut loaded = ModelCache::new();
+        assert!(loaded.load_warm_start(&snap_path));
+        assert_eq!(loaded.version(), cache.version());
+        assert_eq!(loaded.content().devices.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
