@@ -2,6 +2,7 @@
 //! Core library for `network-topologyd`.
 
 pub mod event;
+pub mod ha;
 pub mod leases;
 pub mod netifd;
 pub mod netlink;
