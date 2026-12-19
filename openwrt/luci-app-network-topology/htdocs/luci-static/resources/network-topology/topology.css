@@ -2,14 +2,14 @@
 /* Network topology LuCI stylesheet (light & dark LuCI themes, responsive >= 360px). */
 
 .ntopo-root {
-	--nt-bg: var(--background-color-medium, #f4f6fa);
+	--nt-bg: var(--background-color-low, #f4f6fa);
 	--nt-panel: var(--background-color-high, #ffffff);
 	--nt-ink: var(--text-color-high, #172033);
 	--nt-mute: var(--text-color-medium, #55627a);
 	--nt-line: var(--border-color-medium, #ccd5e3);
 	--nt-accent: var(--primary-color-high, #0069d6);
-	--nt-ok: var(--success-color-high, #157347);
-	--nt-warn: var(--warn-color-high, #c92a2a);
+	--nt-ok: var(--success-color-low, #157347);
+	--nt-warn: var(--error-color-medium, #c92a2a);
 	--nt-warn-bg: rgba(201, 42, 42, 0.08);
 	--nt-ok-bg: rgba(21, 115, 71, 0.09);
 	color: var(--nt-ink);
@@ -19,14 +19,14 @@
 
 @media (prefers-color-scheme: dark) {
 	.ntopo-root {
-		--nt-bg: var(--background-color-medium, #161b26);
+		--nt-bg: var(--background-color-low, #161b26);
 		--nt-panel: var(--background-color-high, #1f2635);
 		--nt-ink: var(--text-color-high, #e7edf8);
 		--nt-mute: var(--text-color-medium, #9aa8c2);
 		--nt-line: var(--border-color-medium, #33405c);
 		--nt-accent: var(--primary-color-high, #58a6ff);
 		--nt-ok: var(--success-color-high, #3fb950);
-		--nt-warn: var(--warn-color-high, #ff6b6b);
+		--nt-warn: var(--error-color-high, #ff6b6b);
 		--nt-warn-bg: rgba(255, 107, 107, 0.14);
 		--nt-ok-bg: rgba(63, 185, 80, 0.14);
 	}
@@ -34,14 +34,14 @@
 
 :root[data-darkmode="true"] .ntopo-root,
 body.dark .ntopo-root {
-	--nt-bg: var(--background-color-medium, #161b26);
+	--nt-bg: var(--background-color-low, #161b26);
 	--nt-panel: var(--background-color-high, #1f2635);
 	--nt-ink: var(--text-color-high, #e7edf8);
 	--nt-mute: var(--text-color-medium, #9aa8c2);
 	--nt-line: var(--border-color-medium, #33405c);
 	--nt-accent: var(--primary-color-high, #58a6ff);
 	--nt-ok: var(--success-color-high, #3fb950);
-	--nt-warn: var(--warn-color-high, #ff6b6b);
+	--nt-warn: var(--error-color-high, #ff6b6b);
 	--nt-warn-bg: rgba(255, 107, 107, 0.14);
 	--nt-ok-bg: rgba(63, 185, 80, 0.14);
 }
