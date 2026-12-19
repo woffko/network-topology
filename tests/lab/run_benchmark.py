@@ -25,9 +25,28 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from run_lab import BASE_IMG_GZ, WORK_DIR, QemuVm, extract_json, make_payload_tar
 
 
-def generate_500_kea_leases_script() -> str:
-    # Generate 500 anonymized leases in RFC 2544 benchmark space (198.18.0.0/16)
-    # with locally administered MACs 02:00:01:xx:yy.
+def generate_500_kea_leases_script(mixed_oui: bool = False) -> str:
+    # Generate 500 anonymized leases in RFC 2544 benchmark space (198.18.0.0/16).
+    # When mixed_oui=True, half use non-locally-administered benchmark MACs (00:xx:yy:...)
+    # to exercise OUI vendor cache alongside locally-administered random MACs (02:00:01:...).
+    if mixed_oui:
+        return r"""
+mkdir -p /var/lib/kea
+awk 'BEGIN {
+  print "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id"
+  for (i = 0; i < 500; i++) {
+    o3 = int(i / 250)
+    o4 = (i % 250) + 2
+    if (i < 250) {
+      printf "198.18.%d.%d,00:00:%02x:00:%02x:%02x,,3600,4102444800,1,0,0,bench-host-%03d,0,,0\n",
+        o3, o4, (i % 64) + 1, int(i / 256), i % 256, i
+    } else {
+      printf "198.18.%d.%d,02:00:01:%02x:%02x:%02x,,3600,4102444800,1,0,0,bench-host-%03d,0,,0\n",
+        o3, o4, int(i / 256), i % 256, (i * 7) % 256, i
+    }
+  }
+}' > /var/lib/kea/kea-leases4.csv
+"""
     return r"""
 mkdir -p /var/lib/kea
 awk 'BEGIN {
@@ -39,6 +58,91 @@ awk 'BEGIN {
       o3, o4, int(i / 256), i % 256, (i * 7) % 256, i
   }
 }' > /var/lib/kea/kea-leases4.csv
+"""
+
+
+def setup_goal2_sources_script() -> str:
+    return r"""
+# Generate a full-scale 36,000-entry OUI database (~1.4 MiB) to verify streaming OuiCache RSS.
+mkdir -p /usr/share/arp-scan
+awk 'BEGIN {
+  for (i = 0; i < 36000; i++) {
+    printf "%06X\tSynthetic Benchmark Vendor %05d\n", i, i
+  }
+}' > /usr/share/arp-scan/ieee-oui.txt
+
+cat <<'EOF' >> /etc/config/network
+
+config wireguard_wg0
+	option description 'bench-peer-1'
+	option public_key 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+	list allowed_ips '198.18.200.0/24'
+EOF
+
+cat <<'EOF' > /tmp/bench_sources.uc
+import * as ubus from 'ubus';
+import * as uloop from 'uloop';
+
+uloop.init();
+let conn = ubus.connect();
+if (!conn) exit(1);
+
+let ap_clients = [];
+for (let i = 0; i < 30; i++) {
+    push(ap_clients, {
+        ssid: 'BenchNet-5G',
+        mac: sprintf('02:00:01:01:%02x:%02x', i, (i * 7) % 256),
+        signal: -55 - (i % 20),
+        ipaddr: sprintf('198.18.1.%d', i + 2),
+        name: sprintf('bench-host-%03d', 250 + i)
+    });
+}
+
+conn.publish('mwan3', {
+    status: {
+        args: { section: '' },
+        call: function() { return { interfaces: { wan: { status: 'online', enabled: true, up: true } } }; }
+    }
+});
+
+conn.publish('apcontroller', {
+    status: {
+        args: {},
+        call: function() {
+            return {
+                hosts: [
+                    { section: 'ap1', enabled: 1, name: 'ap-bench-1', ipaddr: '192.0.2.20', status: 'online', model: 'BenchAP', clientslist5g: ap_clients, clientslist2g: [] },
+                    { section: 'ap2', enabled: 1, name: 'ap-bench-2', ipaddr: '192.0.2.21', status: 'online', model: 'BenchAP', clientslist5g: [], clientslist2g: [] }
+                ]
+            };
+        }
+    }
+});
+
+conn.publish('hostapd.phy0-ap0', {
+    get_status: { args: {}, call: function() { return { status: 'ENABLED', ssid: 'BenchLocal', freq: 5180, channel: 36 }; } },
+    get_clients: { args: {}, call: function() { return { freq: 5180, clients: { '02:00:01:00:fa:00': { signal: -60, authorized: true } } }; } }
+});
+
+conn.publish('lldpd', {
+    status: {
+        args: {},
+        call: function() {
+            return {
+                neighbors: [
+                    { local_interface: 'br-lan', chassis_id: '00:00:5e:00:53:01', port_id: 'Gi1/0/1', sys_name: 'bench-sw-01', ttl: 120 }
+                ]
+            };
+        }
+    }
+});
+
+uloop.run();
+EOF
+
+ucode /tmp/bench_sources.uc >/tmp/bench_sources.log 2>&1 &
+sleep 1
+echo GOAL2_SOURCES_READY
 """
 
 
@@ -96,6 +200,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apk", required=True, help="Path to network-topology-*.apk")
     parser.add_argument("--idle-seconds", type=int, default=3600, help="Idle measurement duration (default 3600)")
+    parser.add_argument("--with-goal2-sources", action="store_true", help="Enable all Goal 2 optional sources + 36k OUI table")
+    parser.add_argument("--fingerprint", action="store_true", help="Enable opt-in host fingerprinting (fingerprint=1)")
     parser.add_argument("--report-json", required=True, help="Path to write benchmark results JSON")
     args = parser.parse_args()
 
@@ -192,8 +298,14 @@ echo BENCH_SETUP_OK
         cycle_duration_sec = cycle_status["last_scan_end"] - cycle_status["last_scan_start"]
         print(f"Full /24 cycle completed in {cycle_duration_sec} s")
 
-        # 3. Generate 500 devices via Kea leases and reload so ujail mounts /var/lib/kea
-        vm1.run(generate_500_kea_leases_script())
+        # 3. Generate 500 devices via Kea leases (and optional Goal 2 sources) and reload
+        if args.with_goal2_sources:
+            g2_out = vm1.run(setup_goal2_sources_script(), timeout=60)
+            if "GOAL2_SOURCES_READY" not in g2_out:
+                raise RuntimeError(f"Goal 2 sources setup failed:\n{g2_out}")
+        if args.fingerprint:
+            vm1.run("uci set network-topology.main.fingerprint='1' && uci commit network-topology")
+        vm1.run(generate_500_kea_leases_script(mixed_oui=args.with_goal2_sources))
         vm1.run("/etc/init.d/network-topology reload && sleep 2")
         st_500 = extract_json(vm1.run("ubus call network-topology status"))
         dev_count = st_500["device_count"]
@@ -324,6 +436,8 @@ printf("RPC_TOTAL_US=%d\\n", us);
         cpu_pct = (cpu_sec / idle_elapsed) * 100.0 if idle_elapsed > 0 else 0.0
 
         report = {
+            "with_goal2_sources": args.with_goal2_sources,
+            "fingerprint_enabled": args.fingerprint,
             "binary_bytes": bin_bytes,
             "device_count": dev_count,
             "full_get_bytes": full_get_bytes,
