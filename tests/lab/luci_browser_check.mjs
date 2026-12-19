@@ -237,7 +237,7 @@ async function navigateAndLogin(cdp, baseUrl, subPath, password) {
 async function waitOverviewReady(cdp) {
 	await waitFor(async () => {
 		return await cdp.evalJson(`
-			return !!document.querySelector('.ntopo-svg') &&
+			return !!document.querySelector('.ntopo-svg, .nt-branches') &&
 				document.querySelectorAll('.ntopo-dev').length > 0;
 		`);
 	}, 20000);
@@ -331,7 +331,7 @@ async function main() {
 
 			const domState = await cdp.evalJson(`
 				const root = document.querySelector('.ntopo-root');
-				const svg = root.querySelector('.ntopo-svg');
+				const svg = root.querySelector('.ntopo-svg, .nt-branches');
 				const devs = Array.from(root.querySelectorAll('.ntopo-dev')).map((el) => ({
 					mac: el.getAttribute('data-mac'),
 					name: (el.querySelector('.ntopo-dev-name') || {}).textContent || '',
@@ -339,7 +339,8 @@ async function main() {
 					text: el.textContent || ''
 				}));
 				return {
-					deviceCount: devs.length,
+					deviceCount: new Set(devs.map(d => d.mac)).size,
+					apKeys: Array.from(svg.querySelectorAll('[data-type=access_point]'), el => JSON.parse(el.dataset.ntKey)[1]),
 					devs,
 					svgRects: svg.querySelectorAll('rect').length,
 					svgPaths: svg.querySelectorAll('path').length,
@@ -378,19 +379,33 @@ async function main() {
 
 			// Verify parity with `ubus call network-topology get`
 			if (expectedSnap) {
-				const expectedMacs = (expectedSnap.devices || []).map((d) => d.mac).sort();
-				const renderedMacs = domState.devs.map((d) => d.mac).sort();
+				const wan = new Set(expectedSnap.segments.filter(s => s.is_wan).map(s => s.id));
+				const lan = new Set(expectedSnap.segments.filter(s => !s.is_wan).map(s => s.id));
+				const expectedMacs = expectedSnap.devices.filter(d => d.wifi || !d.addresses.some(a => wan.has(a.segment_id)) ||
+					d.addresses.some(a => lan.has(a.segment_id))).map(d => d.mac).sort();
+				const renderedMacs = Array.from(new Set(domState.devs.map(d => d.mac))).sort();
+				const expectedAPs = (expectedSnap.access_points || []).map(a => a.id).sort();
+				if (JSON.stringify(expectedAPs) !== JSON.stringify(domState.apKeys.sort()))
+					throw new Error('Access point nodes differ from ubus');
 				if (JSON.stringify(expectedMacs) !== JSON.stringify(renderedMacs)) {
 					throw new Error(`Device MAC mismatch between ubus get (${JSON.stringify(expectedMacs)}) and LuCI DOM (${JSON.stringify(renderedMacs)})`);
 				}
 			}
 
 			// Verify Goal 2 sources appear in SVG / DOM
-			for (const marker of ['IANA Documentation Lab', 'ap-floor1', 'mwan3: online', 'branch-office', 'core-sw-01', 'VIP: 192.0.2.254', 'MASTER']) {
+			for (const marker of ['IANA Documentation Lab', 'ap-floor1', 'mwan3: online', 'core-sw-01', 'VIP: 192.0.2.254', 'MASTER']) {
 				if (!domState.rootText.includes(marker)) {
 					throw new Error(`Expected marker '${marker}' in LuCI Overview DOM`);
 				}
 			}
+
+			await cdp.evalJson(`
+				const wg = document.querySelector('[data-type="wireguard"]');
+				wg.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+				if (!document.getElementById('nt-details').textContent.includes('branch-office'))
+					throw new Error('Missing WireGuard peer in selected node');
+				wg.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+			`);
 
 			// Interactive test 1: Rename device 02:00:00:00:00:16 via UI modal -> 'nas-lab' (kind: 'nas')
 			await cdp.evalJson(`

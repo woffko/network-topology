@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Run with LUCI_RESOURCES pointing to luci-base/htdocs/luci-static/resources.
+// No router, network requests, credentials or browser downloads.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const resources = process.env.LUCI_RESOURCES;
+const app = fileURLToPath(new URL('../../openwrt/luci-app-network-topology/htdocs/luci-static/resources/', import.meta.url));
+const read = file => fs.readFileSync(file, 'utf8');
+const translations = Object.fromEntries(Array.from(
+	read(path.resolve(app,'../../../po/ru/network-topology.po')).matchAll(/^msgid (".+")\nmsgstr (".+")/gm),
+	m => [JSON.parse(m[1]), JSON.parse(m[2])]
+));
+const sources = {
+	luci: read(path.join(resources, 'luci.js')).replace('window.LuCI = LuCI;', 'window.LuCI = LuCI; window.baseclass = Class; window.dom = DOM;'),
+	form:read(path.join(resources, 'form.js')),
+	ui:read(path.join(resources, 'ui.js')),
+	settings:read(path.join(app,'view/network-topology/settings.js')),
+	graph: read(path.join(app, 'network-topology/graph.js')),
+	details: read(path.join(app, 'network-topology/details.js')),
+	overview: read(path.join(app, 'view/network-topology/overview.js')),
+	css: read(path.join(app, 'network-topology/topology.css')),
+	notification: read(path.join(resources, 'ui.js')).match(/addNotification\(title, children, \.\.\.classes\) \{[\s\S]*?\n\s*return msg;\s*\},/)[0],
+	modal: read(path.join(resources, 'ui.js')).match(/showModal\(title, children, \.\.\.classes\) \{[\s\S]*?\n\s*hideModal\(\) \{[\s\S]*?\n\s*\},/)[0]
+};
+
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true });
+try {
+	const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale:'ru-RU', timezoneId:'UTC', offline: true });
+	page.setDefaultTimeout(8000);
+	const errors = [];
+	page.on('pageerror', e => { console.error(e); errors.push(e.message); });
+	page.on('request', r => errors.push(r.url()));
+	await page.evaluate(async src => {
+		document.body.style.cssText = 'font: 15px sans-serif; margin: 18px';
+		const css = document.createElement('style');
+		css.textContent = src.css + ' #modal { display:none } body.modal-overlay-active #modal { display:block;position:fixed;inset:5%;background:white;overflow:auto }';
+		document.head.appendChild(css);
+		window._ = v => v;
+		String.prototype.format = function (...args) { return this.replace(/%[ds]/g, () => args.shift()); };
+		new Function(src.luci)();
+		window.E = dom.create.bind(dom);
+		window.L = { resource: () => 'data:text/css,', hasViewPermission: () => true };
+		window.modalDiv = E('div', { id: 'modal', tabindex: -1 }, [E('div')]);
+		document.body.appendChild(modalDiv);
+		const writes = [];
+		const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+		Object.defineProperty(Element.prototype, 'innerHTML', { ...html, set(value) {
+			writes.push([this.tagName, value, new Error().stack.slice(0,480)]);
+			html.set.call(this, value);
+		}});
+		window.writes = writes;
+		const ui = new Function('return ({' + src.modal + src.notification + '})')();
+		const module = code => new (new Function('baseclass', code)(baseclass))();
+		const graph = module(src.graph), details = module(src.details);
+		const counts = [2,1,10];
+		const aps = counts.map((client_count,i) => ({ id: 'ap-'+i, name:'Studio '+(i+1), source:'apcontroller',
+			model:'Lab AP', online:true, client_count, channels_2g:'6', channels_5g:'36', ip:'192.0.2.'+(i+1) }));
+		const segments = Array.from({length:15}, (_,i) => ({
+			id:'s'+i, cidr:i ? '2001:db8:'+i+'::/64' : '192.0.2.0/24', device:i ? 'br-lab' : 'br-studio', interface:'lab'+i, oper_up:true
+		}));
+		const devices = Array.from({length:52}, (_,i) => {
+			const ap = aps[i<2 ? 0 : i===2 ? 1 : 2];
+			return {
+				mac: '02:00:00:00:00:'+i.toString(16).padStart(2,'0'), alias:'', kind:'', known:false,
+				hostname:i ? 'Lab '+i : '<img src=x onerror=alert(1)>',
+				addresses:[{ip:'192.0.2.'+(i+1),segment_id:'s0'},...(i ? [] : [{ip:'2001:db8:1::1', segment_id:'s1'}])],
+				wifi: i<13 ? {ap:ap.name, ap_id:ap.id, band:i%2 ? '2.4':'5', signal_dbm:-55} : null
+			};
+		});
+		window.snap = { generated_at:1780300800, schema_version:1, version:3, unchanged:false, devices, segments, access_points:aps,
+			uplinks:[{interface:'uplink',mwan3_status:'online',up:true}], nodes:[{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true}],
+			wireguard:[{interface:'wg-lab',peers:[]}], lldp_neighbors:[],
+			findings: devices.map(d=>({kind:'new_device',mac:d.mac})) };
+		window.calls = [];
+		window.failFirst = true;
+		window.batches = [];
+		const rpc = { declare: ({method}) => async (...args) => {
+			if (method==='refresh') throw new Error('<img src=x onerror=alert(1)>');
+			if (method==='status') return { version:snap.version, scan_state:'idle', uptime_sec:15 };
+			if (method==='ack') {
+				batches.push(args[0].length);
+				return {ok:true,acknowledged:args[0].length};
+			}
+			if (method==='set_alias') {
+				if (window.failSave) throw new Error('Rejected');
+				const d=devices.find(d=>d.mac===args[0]);
+				d.alias=args[1]; d.kind=args[2]; snap.version++;
+				return {ok:true,mac:d.mac};
+			}
+			calls.push(args[0]);
+			if (window.failFirst) { window.failFirst=false; throw new Error('Timeout'); }
+			if (args[0]===snap.version) return {version:snap.version,unchanged:true};
+			if (args[1] && window.restartOnce) {
+				window.restartOnce = false;
+				snap.version++;
+				return {restart:true};
+			}
+			if (args[1]) return {version:snap.version,devices:devices.slice(25),segments:[],nodes:[],uplinks:[],access_points:[],findings:[],wireguard:[],lldp_neighbors:[]};
+			return {...structuredClone(snap),devices:structuredClone(devices.slice(0,25)),next_cursor:25};
+		}};
+		const poll = { add: fn => {window.tick = fn;},remove(){} };
+		const pageClass = new Function('view','rpc','poll','ui','graph','details',src.overview)(baseclass,rpc,poll,ui,graph,details);
+		window.PageClass = pageClass;
+		window.app = new pageClass();
+		document.body.appendChild(app.render(await app.load()));
+		await tick();
+	}, sources);
+	await page.waitForSelector('.ntopo-svg');
+	assert.deepEqual(await page.evaluate(()=>calls.slice(0,2)),[0,0]);
+	await page.evaluate(()=>app.triggerRefresh());
+	assert.match(await page.locator('.alert-message').innerText(), /<img src=x/);
+	await page.locator('.alert-message').evaluate(el=>el.remove());
+	const rows = page.locator('.ntopo-dev');
+	const aps = page.locator('[data-type=access_point]');
+	assert.equal(await aps.count(),3);
+	assert.equal(await page.locator('[data-type=segment]').count(),15);
+	assert.equal(await rows.count(),53);
+	assert.equal(await page.locator('.ntopo-finding-list li').count(),52);
+	await page.evaluate(async () => { window.restartOnce = true; snap.version++; await tick(); });
+	assert.equal(await page.evaluate(()=>app.snapshot.version === snap.version),true);
+	assert.equal(await rows.count(),53);
+	await aps.nth(2).click();
+	assert.equal(await rows.count(),10);
+	assert.equal(await aps.nth(2).getAttribute('aria-pressed'),'true');
+	await aps.nth(2).press('Space');
+	assert.equal(await rows.count(),53);
+	await aps.nth(2).press('Enter');
+	assert.equal(await rows.count(),10);
+	await aps.nth(2).press('Escape');
+	await page.locator('[data-type=segment]').nth(1).click();
+	assert.equal(await rows.count(),1);
+	assert.equal(await rows.locator('.ntopo-dev-ip').innerText(),'2001:db8:1::1');
+	await page.locator('[data-type=segment]').nth(1).click();
+	const search = page.locator('.ntopo-search');
+	await search.fill('LaB 4');
+	await page.evaluate(async()=>{snap.version++;await tick();});
+	assert.equal(await search.inputValue(),'LaB 4');
+	assert.equal(await search.evaluate(el=>el===document.activeElement),true);
+	await search.fill('');
+	await rows.first().getByText('Edit',{exact:true}).focus();
+	await page.evaluate(async () => { snap.devices[0].vendor='Lab'; snap.version++; await tick(); });
+	assert.equal(await rows.first().getByText('Edit',{exact:true}).evaluate(el=>el===document.activeElement),true);
+	await rows.first().getByText('Edit',{exact:true}).click();
+	await page.locator('#nt-name').fill('Printer');
+	await page.evaluate(async()=>{snap.version++;await tick();window.failSave=true;});
+	await page.locator('.modal').getByText('Save',{exact:true}).click();
+	assert.equal(await page.locator('#nt-name').inputValue(),'Printer');
+	await page.evaluate(()=>{window.failSave=false;});
+	await page.locator('.modal').getByText('Save',{exact:true}).click();
+	await page.waitForFunction(()=>document.querySelectorAll('.ntopo-dev-name')[0].textContent==='Printer');
+	assert.equal(await rows.getByText('Printer',{exact:true}).count(),2);
+	await page.evaluate(()=>app.ackDevices(Array.from({length:500},(_,i)=>String(i))));
+	assert.deepEqual(await page.evaluate(()=>batches),[256,244]);
+	for (const width of [360,390,400,768,1280]) {
+		await page.setViewportSize({width,height:820});
+		await page.waitForFunction(w=>app.width === app.diagram.clientWidth && !!app.diagram.querySelector(w <= 768 ? '.nt-branches' : 'svg'),width);
+		assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+		assert.equal(await aps.count(),3);
+		await aps.nth(2).click();
+		assert.equal(await rows.count(),10);
+		await page.evaluate(async () => {
+			const scroll = app.diagram.scrollTop;
+			snap.version++;
+			await tick();
+			if (app.diagram.scrollTop !== scroll) throw new Error('map scroll changed');
+		});
+		assert.equal(await aps.nth(2).getAttribute('aria-pressed'),'true');
+		await aps.nth(2).click();
+	}
+	assert.equal(await page.locator('img').count(),0);
+	await page.evaluate(async src => {
+		const uci = {
+			loadPackage:async()=>{}, load:async()=>{}, get:(config,sid,opt) => {
+				if (!opt) return { '.type':'global', '.name':'main' };
+				if (opt==='exclude') return ['<img src=x onerror=alert(1)>'];
+				return null;
+			}
+		};
+		const rpc = { declare:()=>async()=>true };
+		Object.setPrototypeOf(L, LuCI.prototype);
+		window.findParent=(node,sel)=>node.closest(sel);
+		const UI = new Function('rpc','uci','validation','session','request','fs','poll',src.ui)(rpc,uci,{}, {}, {}, {}, {});
+		const ui = new UI();
+		UI.prototype.addValidator=()=>{};
+		const form = new (new Function('ui','uci','rpc',src.form)(ui,uci,rpc))();
+		const Settings = new Function('form','view',src.settings)(form,baseclass);
+		const settings = new Settings();
+		document.body.appendChild(await settings.render());
+	}, sources);
+	assert.equal(await page.locator('.cbi-map .cbi-value').count(),14);
+	await page.locator('.cbi-map').getByText('Optional passive sources',{exact:true}).click();
+	assert.equal(await page.locator('.cbi-map [data-name="source_oui"]').isVisible(),true);
+	assert.equal(await page.locator('img').count(),0);
+	// Render the translated view with read-only permissions. Exercise both colour schemes.
+	await page.evaluate(async ru => {
+		app.rootEl.remove();
+		await tick();
+		window._ = key => Object.hasOwn(ru, key) ? ru[key] : key;
+		L.hasViewPermission = () => false;
+		document.querySelector('.cbi-map').remove();
+		app = new PageClass();
+		document.body.appendChild(app.render(await app.load()));
+	}, translations);
+	for (const width of [1280,360]) {
+		await page.setViewportSize({width,height:890});
+		await page.emulateMedia({ colorScheme:width===360?'dark':'light' });
+		await page.evaluate(()=>{ document.body.style.background = innerWidth===360 ? '#161b26' : '#f4f6fa'; });
+		await page.waitForFunction(w=>app.width === app.diagram.clientWidth && !!app.diagram.querySelector(w===360 ? '.nt-branches' : 'svg'),width);
+		assert.equal(await page.locator('#ntopo-refresh-btn').count(),0);
+		assert.equal(await page.locator('.ntopo-dev .cbi-button-positive').count(),0);
+		assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
+		await aps.nth(2).click();
+		assert.equal(await rows.count(),10);
+		assert.equal(await page.getByText('Точки доступа', {exact:true}).count(),1);
+		await page.evaluate(()=> {
+			if (innerWidth > 800) { app.diagram.scrollTop = 0; window.scrollTo(0,0); }
+			else app.diagram.scrollIntoView({block:'start'});
+			document.activeElement.blur();
+		});
+		if (process.env.NTOPO_SCREENSHOTS)
+			await page.screenshot({path:path.join(process.env.NTOPO_SCREENSHOTS,'overview-'+width+'.png')});
+		await aps.nth(2).click();
+	}
+	assert.deepEqual(await page.evaluate(()=>writes),[]);
+	assert.deepEqual(errors,[]);
+	console.log('PASS offline LuCI topology, paging, AP selection, multi-IP, poll, editing, batch ACK, XSS and viewport checks');
+} finally {
+	await browser.close();
+}
