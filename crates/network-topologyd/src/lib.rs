@@ -3,6 +3,7 @@
 
 pub mod daemon;
 pub mod event;
+pub mod fingerprint;
 pub mod ha;
 pub mod leases;
 pub mod lldp;
