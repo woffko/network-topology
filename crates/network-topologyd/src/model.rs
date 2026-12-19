@@ -282,11 +282,19 @@ impl ModelCache {
     /// Rebuild topology model from all current sources. Increments `version` if content changed.
     /// Returns `true` if `version` changed.
     pub fn rebuild(&mut self, inputs: &BuildInputs<'_>) -> bool {
-        let new_content = build_topology_content(inputs, &mut self.history);
-        self.generated_at = inputs.now_epoch;
+        let mut prev_addr_seen: BTreeMap<(MacAddr, IpAddr), u64> = BTreeMap::new();
+        for dev in &self.content.devices {
+            for addr in &dev.addresses {
+                if let Ok(ip) = addr.ip.parse::<IpAddr>() {
+                    prev_addr_seen.insert((dev.mac, ip), addr.last_seen);
+                }
+            }
+        }
+        let new_content = build_topology_content(inputs, &prev_addr_seen, &mut self.history);
         if new_content == self.content {
             false
         } else {
+            self.generated_at = inputs.now_epoch;
             self.content = new_content;
             self.version = self.version.saturating_add(1);
             true
@@ -432,6 +440,7 @@ struct DeviceAddressAccum {
 
 fn build_topology_content(
     inputs: &BuildInputs<'_>,
+    prev_addr_seen: &BTreeMap<(MacAddr, IpAddr), u64>,
     history: &mut BTreeMap<MacAddr, DeviceTimestamps>,
 ) -> TopologyContent {
     let local_ips = inputs.netlink.local_non_loopback_ips();
@@ -448,6 +457,7 @@ fn build_topology_content(
         inputs,
         &local_ips,
         &static_ip_set,
+        prev_addr_seen,
         &mut accums,
         &mut active_ip_to_mac,
     );
@@ -463,6 +473,7 @@ fn build_topology_content(
         &local_ips,
         &static_ip_set,
         &active_ip_to_mac,
+        prev_addr_seen,
         &mut accums,
         &mut ip_to_lease_host,
     );
@@ -496,6 +507,7 @@ fn fold_netlink_neighbors(
     inputs: &BuildInputs<'_>,
     local_ips: &[IpAddr],
     static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    prev_addr_seen: &BTreeMap<(MacAddr, IpAddr), u64>,
     accums: &mut BTreeMap<MacAddr, DeviceAccum>,
     active_ip_to_mac: &mut BTreeMap<IpAddr, MacAddr>,
 ) {
@@ -510,6 +522,10 @@ fn fold_netlink_neighbors(
         let dev_name = inputs.netlink.link_name(neigh.ifindex).map(str::to_owned);
         let entry = accums.entry(mac).or_default();
         entry.sources.insert("netlink".to_owned());
+        let seen = prev_addr_seen
+            .get(&(mac, neigh.ip))
+            .copied()
+            .unwrap_or(inputs.now_epoch);
         let addr = entry
             .addresses
             .entry(neigh.ip)
@@ -517,7 +533,7 @@ fn fold_netlink_neighbors(
                 ip: neigh.ip,
                 device: dev_name.clone(),
                 neigh_state: neigh.state,
-                last_seen: inputs.now_epoch,
+                last_seen: seen,
                 static_lease: static_ip_set.contains(&(mac, neigh.ip)),
                 arp_seen: false,
                 ping_ok: None,
@@ -569,6 +585,7 @@ fn fold_leases(
     local_ips: &[IpAddr],
     static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
     active_ip_to_mac: &BTreeMap<IpAddr, MacAddr>,
+    prev_addr_seen: &BTreeMap<(MacAddr, IpAddr), u64>,
     accums: &mut BTreeMap<MacAddr, DeviceAccum>,
     ip_to_lease_host: &mut BTreeMap<IpAddr, String>,
 ) {
@@ -591,6 +608,10 @@ fn fold_leases(
         let entry = accums.entry(mac).or_default();
         entry.sources.insert(lease.source.as_str().to_owned());
         set_hostname_with_prio(entry, &lease.hostname, 2);
+        let seen = prev_addr_seen
+            .get(&(mac, lease.ip))
+            .copied()
+            .unwrap_or(inputs.now_epoch);
         entry
             .addresses
             .entry(lease.ip)
@@ -598,7 +619,7 @@ fn fold_leases(
                 ip: lease.ip,
                 device: None,
                 neigh_state: NeighState::None,
-                last_seen: inputs.now_epoch,
+                last_seen: seen,
                 static_lease: static_ip_set.contains(&(mac, lease.ip)),
                 arp_seen: false,
                 ping_ok: None,
@@ -1257,6 +1278,14 @@ mod tests {
         assert!(kinds.contains("silent_icmp"));
         assert!(kinds.contains("unnamed"));
         assert!(kinds.contains("new_device"));
+
+        let mut inputs_later = inputs;
+        inputs_later.now_epoch = 1_700_000_060;
+        assert!(
+            !cache.rebuild(&inputs_later),
+            "rebuilding with later now_epoch and unchanged sources must not bump version"
+        );
+        assert_eq!(cache.version(), v);
 
         // `get { since: v }` returns compact unchanged payload.
         let status = SnapshotStatus {

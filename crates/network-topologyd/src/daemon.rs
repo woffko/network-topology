@@ -16,7 +16,7 @@ use crate::ha::{parse_ha_cluster_status, HaState, HaStatusPayload};
 use crate::leases::{load_dnsmasq_file, load_kea_files, parse_odhcpd_ipv6leases, LeaseTable};
 use crate::model::{
     ArpObservation, BuildInputs, ModelCache, PingObservation, ScanState, SnapshotStatus,
-    SCHEMA_VERSION, SNAPSHOT_MIN_INTERVAL_SEC,
+    SCHEMA_VERSION,
 };
 use crate::netifd::{map_interfaces_to_zones, parse_netifd_dump, NetifdInterface, ZoneAssignment};
 use crate::netlink::{dump_all, DrainStatus, NetlinkEvent, NetlinkMonitor, NetlinkState};
@@ -193,6 +193,7 @@ pub struct Daemon {
     probe_timer: TimerFd,
     source_timer: TimerFd,
     snapshot_timer: TimerFd,
+    snapshot_timer_armed: bool,
     ubus_reconnect_timer: TimerFd,
     running: bool,
 }
@@ -330,6 +331,7 @@ impl Daemon {
             probe_timer,
             source_timer,
             snapshot_timer,
+            snapshot_timer_armed: false,
             ubus_reconnect_timer,
             running: true,
         };
@@ -405,6 +407,7 @@ impl Daemon {
             TOKEN_SNAPSHOT_TIMER => {
                 let _ = self.snapshot_timer.drain();
                 let _ = self.snapshot_timer.disarm();
+                self.snapshot_timer_armed = false;
                 if let Err(e) = self.cache.maybe_flush_snapshot(
                     &self.paths.state_file,
                     monotonic_secs(),
@@ -983,8 +986,9 @@ impl Daemon {
                     let _ = conn.send_status(peer, seq, objid, UBUS_STATUS_OK);
                 }
             }
-            self.poll_netifd();
-            self.rebuild_model();
+            if self.poll_netifd() {
+                self.rebuild_model();
+            }
             return;
         }
 
@@ -1198,68 +1202,107 @@ impl Daemon {
     }
 
     fn poll_ubus_sources(&mut self) {
-        self.poll_netifd();
-        self.poll_odhcpd();
-        self.poll_ha_cluster();
-        self.refresh_ha_state();
-        self.rebuild_model();
+        let mut changed = false;
+        if self.poll_netifd() {
+            changed = true;
+        }
+        if self.poll_odhcpd() {
+            changed = true;
+        }
+        if self.poll_ha_cluster() {
+            changed = true;
+        }
+        if self.refresh_ha_state() {
+            changed = true;
+        }
+        if changed {
+            self.rebuild_model();
+        }
     }
 
-    fn poll_netifd(&mut self) {
+    fn poll_netifd(&mut self) -> bool {
         let Some(conn) = self.ubus.as_mut() else {
-            return;
+            return false;
         };
         match conn.call("network.interface", "dump", &Map::new(), UBUS_TIMEOUT_MS) {
             Ok(val) => {
-                self.netifd_ifaces = parse_netifd_dump(&val);
+                let parsed = parse_netifd_dump(&val);
+                if parsed == self.netifd_ifaces {
+                    false
+                } else {
+                    self.netifd_ifaces = parsed;
+                    true
+                }
             }
-            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => {}
-            Err(e) => self
-                .logger
-                .debug(&format!("network.interface dump failed: {e}")),
+            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => false,
+            Err(e) => {
+                self.logger
+                    .debug(&format!("network.interface dump failed: {e}"));
+                false
+            }
         }
     }
 
-    fn poll_odhcpd(&mut self) {
+    fn poll_odhcpd(&mut self) -> bool {
         let Some(conn) = self.ubus.as_mut() else {
-            return;
+            return false;
         };
         match conn.call("dhcp", "ipv6leases", &Map::new(), UBUS_TIMEOUT_MS) {
             Ok(val) => {
-                self.leases.odhcpd = parse_odhcpd_ipv6leases(&val, unix_epoch_secs());
+                let parsed = parse_odhcpd_ipv6leases(&val, unix_epoch_secs());
+                let same = parsed.len() == self.leases.odhcpd.len()
+                    && parsed.iter().zip(self.leases.odhcpd.iter()).all(
+                        |((ip_a, a), (ip_b, b))| {
+                            ip_a == ip_b && a.mac == b.mac && a.hostname == b.hostname
+                        },
+                    );
+                self.leases.odhcpd = parsed;
+                !same
             }
             Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => {
-                self.leases.odhcpd.clear();
+                if self.leases.odhcpd.is_empty() {
+                    false
+                } else {
+                    self.leases.odhcpd.clear();
+                    true
+                }
             }
-            Err(e) => self.logger.debug(&format!("dhcp ipv6leases failed: {e}")),
+            Err(e) => {
+                self.logger.debug(&format!("dhcp ipv6leases failed: {e}"));
+                false
+            }
         }
     }
 
-    fn poll_ha_cluster(&mut self) {
+    fn poll_ha_cluster(&mut self) -> bool {
         let Some(conn) = self.ubus.as_mut() else {
-            self.ha_ubus_last = None;
-            return;
+            return self.ha_ubus_last.take().is_some();
         };
         let mut args = Map::new();
         if let Some(sid) = read_rpcd_session_id(&self.paths.rpcd_session) {
             args.insert("ubus_rpc_session".to_owned(), Value::String(sid));
         }
-        match conn.call("ha-cluster", "status", &args, UBUS_TIMEOUT_MS) {
-            Ok(val) => {
-                self.ha_ubus_last = parse_ha_cluster_status(&val);
-            }
-            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => {
-                self.ha_ubus_last = None;
-            }
+        let next = match conn.call("ha-cluster", "status", &args, UBUS_TIMEOUT_MS) {
+            Ok(val) => parse_ha_cluster_status(&val),
+            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => None,
             Err(e) => {
-                self.ha_ubus_last = None;
                 self.logger.debug(&format!("ha-cluster status failed: {e}"));
+                None
             }
+        };
+        if next == self.ha_ubus_last {
+            false
+        } else {
+            self.ha_ubus_last = next;
+            true
         }
     }
 
-    fn refresh_ha_state(&mut self) {
+    fn refresh_ha_state(&mut self) -> bool {
         let prev_role = self.ha_state.role;
+        let prev_vips = self.ha_state.vips.clone();
+        let prev_peers = self.ha_state.peers.clone();
+        let prev_peer_addrs = self.ha_state.peer_addresses.clone();
         self.ha_state.update(
             self.ha_uci.as_ref(),
             self.ha_ubus_last.as_ref(),
@@ -1278,6 +1321,10 @@ impl Daemon {
                 self.abort_all_probes();
             }
         }
+        prev_role != self.ha_state.role
+            || prev_vips != self.ha_state.vips
+            || prev_peers != self.ha_state.peers
+            || prev_peer_addrs != self.ha_state.peer_addresses
     }
 
     fn reload_all_files(&mut self) {
@@ -1406,14 +1453,15 @@ impl Daemon {
             ping_results: &self.ping_results,
             now_epoch: unix_epoch_secs(),
         };
-        if self.cache.rebuild(&inputs) {
-            let delay_sec = self
-                .cache
-                .next_flush_delay_sec(monotonic_secs())
-                .max(SNAPSHOT_MIN_INTERVAL_SEC);
-            let _ = self
+        if self.cache.rebuild(&inputs) && !self.snapshot_timer_armed {
+            let delay_sec = self.cache.next_flush_delay_sec(monotonic_secs()).max(1);
+            if self
                 .snapshot_timer
-                .arm_oneshot_ms(delay_sec.saturating_mul(1000));
+                .arm_oneshot_ms(delay_sec.saturating_mul(1000))
+                .is_ok()
+            {
+                self.snapshot_timer_armed = true;
+            }
         }
     }
 
