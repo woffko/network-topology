@@ -65,6 +65,14 @@ var callAck = rpc.declare({
 	expect: {}
 });
 
+function textEl(tag, attrs, text) {
+	var el = E(tag, attrs || {});
+	if (text !== undefined && text !== null) {
+		el.textContent = String(text);
+	}
+	return el;
+}
+
 function svgEl(tag, attrs, text) {
 	var el = document.createElementNS(SVG_NS, tag);
 	if (attrs) {
@@ -567,18 +575,18 @@ return view.extend({
 		var self = this;
 		return callRefresh().then(function (res) {
 			if (res && res.accepted) {
-				ui.addNotification(null, E('p', _('Active discovery cycle started.')), 'info');
+				ui.addNotification(null, textEl('p', {}, _('Active discovery cycle started.')), 'info');
 			} else {
 				var reason = (res && res.reason) ? res.reason : 'rejected';
 				var cd = (res && res.cooldown_sec) ? res.cooldown_sec : 0;
-				ui.addNotification(null, E('p', _('Refresh deferred (%s, cooldown %ds).').format(reason, cd)), 'warning');
+				ui.addNotification(null, textEl('p', {}, _('Refresh deferred (%s, cooldown %ds).').format(reason, cd)), 'warning');
 			}
 			return callStatus().then(function (st) {
 				self.statusData = st || self.statusData;
 				self.updateRefreshButton();
 			});
 		}).catch(function (err) {
-			ui.addNotification(null, E('p', _('Refresh failed: %s').format(err && err.message ? err.message : String(err))), 'error');
+			ui.addNotification(null, textEl('p', {}, _('Refresh failed: %s').format(err && err.message ? err.message : String(err))), 'error');
 		});
 	},
 
@@ -596,7 +604,7 @@ return view.extend({
 				}
 			});
 		}).catch(function (err) {
-			ui.addNotification(null, E('p', _('Acknowledge failed: %s').format(err && err.message ? err.message : String(err))), 'error');
+			ui.addNotification(null, textEl('p', {}, _('Acknowledge failed: %s').format(err && err.message ? err.message : String(err))), 'error');
 		});
 	},
 
@@ -613,32 +621,32 @@ return view.extend({
 			if ((dev.kind || '') === item[0]) {
 				attrs.selected = 'selected';
 			}
-			return E('option', attrs, item[1]);
+			return textEl('option', attrs, item[1]);
 		}));
 
 		var infoRows = [
-			E('div', { 'class': 'ntopo-dev-meta' }, _('MAC: %s').format(dev.mac) +
+			textEl('div', { 'class': 'ntopo-dev-meta' }, _('MAC: %s').format(dev.mac) +
 				(dev.locally_administered ? (' (' + _('Random / locally administered MAC') + ')') :
 					(dev.vendor ? (' \u00b7 ' + dev.vendor) : ''))),
-			E('div', { 'class': 'ntopo-dev-meta' }, _('Hostname: %s').format(dev.hostname || _('none'))),
-			E('div', { 'class': 'ntopo-dev-meta' }, _('Addresses: %s').format(
+			textEl('div', { 'class': 'ntopo-dev-meta' }, _('Hostname: %s').format(dev.hostname || _('none'))),
+			textEl('div', { 'class': 'ntopo-dev-meta' }, _('Addresses: %s').format(
 				(dev.addresses || []).map(function (a) { return a.ip; }).join(', ') || '-'
 			)),
-			E('div', { 'class': 'ntopo-dev-meta' }, _('Sources: %s').format((dev.sources || []).join(', ') || '-')),
-			E('div', { 'class': 'ntopo-dev-meta' },
+			textEl('div', { 'class': 'ntopo-dev-meta' }, _('Sources: %s').format((dev.sources || []).join(', ') || '-')),
+			textEl('div', { 'class': 'ntopo-dev-meta' },
 				_('First seen: %s').format(formatEpoch(dev.first_seen)) + ' \u00b7 ' +
 				_('Last seen: %s').format(formatEpoch(dev.last_seen)))
 		];
 
 		var buttons = [
-			E('button', {
+			textEl('button', {
 				'class': 'btn',
 				click: ui.hideModal
 			}, _('Cancel'))
 		];
 
 		if (!dev.known) {
-			buttons.push(E('button', {
+			buttons.push(textEl('button', {
 				'class': 'btn cbi-button-positive',
 				click: function () {
 					ui.hideModal();
@@ -647,7 +655,7 @@ return view.extend({
 			}, _('This is mine')));
 		}
 
-		buttons.push(E('button', {
+		buttons.push(textEl('button', {
 			'class': 'btn cbi-button-action important',
 			click: function () {
 				var aliasVal = nameInput.value.trim();
@@ -662,7 +670,7 @@ return view.extend({
 						}
 					});
 				}).catch(function (err) {
-					ui.addNotification(null, E('p', _('Save failed: %s').format(err && err.message ? err.message : String(err))), 'error');
+					ui.addNotification(null, textEl('p', {}, _('Save failed: %s').format(err && err.message ? err.message : String(err))), 'error');
 				});
 			}
 		}, _('Save')));
@@ -670,11 +678,11 @@ return view.extend({
 		ui.showModal(_('Edit device'), [
 			E('div', { 'class': 'ntopo-modal-grid' }, infoRows.concat([
 				E('div', {}, [
-					E('label', {}, _('Display alias')),
+					textEl('label', {}, _('Display alias')),
 					nameInput
 				]),
 				E('div', {}, [
-					E('label', {}, _('Device type')),
+					textEl('label', {}, _('Device type')),
 					kindSelect
 				])
 			])),
@@ -729,66 +737,69 @@ return view.extend({
 
 		var tags = [];
 		if (dev.locally_administered) {
-			tags.push(E('span', { 'class': 'ntopo-tag' }, _('Random MAC')));
+			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('Random MAC')));
 		}
 		if (dev.wifi) {
 			var wtxt = dev.wifi.ap + (dev.wifi.band ? (' \u00b7 ' + dev.wifi.band + ' GHz') : '') +
 				(dev.wifi.signal_dbm !== null && dev.wifi.signal_dbm !== undefined ? (' \u00b7 ' + dev.wifi.signal_dbm + ' dBm') : '');
-			tags.push(E('span', { 'class': 'ntopo-tag ok' }, wtxt));
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, wtxt));
 		}
 		if (addrs.some(function (a) { return a.static_lease; })) {
-			tags.push(E('span', { 'class': 'ntopo-tag' }, _('Static DHCP')));
+			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('Static DHCP')));
 		}
 		if (addrs.some(function (a) { return a.arp_seen && a.ping_ok === false; })) {
-			tags.push(E('span', { 'class': 'ntopo-tag warn' }, _('Silent on ICMP (ARP only)')));
+			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('Silent on ICMP (ARP only)')));
 		}
 		if (!dev.known) {
-			tags.push(E('span', { 'class': 'ntopo-tag warn' }, _('New')));
+			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New')));
 		}
 		if (extraIps.length > 0) {
-			tags.push(E('span', { 'class': 'ntopo-tag' }, _('Also: %s').format(extraIps.join(', '))));
+			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('Also: %s').format(extraIps.join(', '))));
 		}
 		if (dev.lldp) {
-			tags.push(E('span', { 'class': 'ntopo-tag' }, _('LLDP: %s (%s)').format(
+			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('LLDP: %s (%s)').format(
 				dev.lldp.sys_name || dev.lldp.port_id, dev.lldp.local_interface
 			)));
 		}
 		if (dev.fingerprint) {
 			if (dev.fingerprint.ssh_banner) {
-				tags.push(E('span', { 'class': 'ntopo-tag' }, 'SSH: ' + dev.fingerprint.ssh_banner));
+				tags.push(textEl('span', { 'class': 'ntopo-tag' }, 'SSH: ' + dev.fingerprint.ssh_banner));
 			}
 			if (dev.fingerprint.http_title) {
-				tags.push(E('span', { 'class': 'ntopo-tag' }, 'HTTP: ' + dev.fingerprint.http_title));
+				tags.push(textEl('span', { 'class': 'ntopo-tag' }, 'HTTP: ' + dev.fingerprint.http_title));
 			}
 			if (dev.fingerprint.https_cn) {
-				tags.push(E('span', { 'class': 'ntopo-tag' }, 'TLS: ' + dev.fingerprint.https_cn));
+				tags.push(textEl('span', { 'class': 'ntopo-tag' }, 'TLS: ' + dev.fingerprint.https_cn));
 			}
 		}
 
 		var actionBtns = [
-			E('button', {
+			textEl('button', {
 				type: 'button',
 				'class': 'btn ntopo-dev-btn',
 				click: function () { self.openDeviceModal(dev); }
 			}, _('Edit'))
 		];
 		if (!dev.known) {
-			actionBtns.push(E('button', {
+			actionBtns.push(textEl('button', {
 				type: 'button',
 				'class': 'btn cbi-button-positive ntopo-dev-btn',
 				click: function () { self.ackDevices([dev.mac]); }
 			}, _('This is mine')));
 		}
 
-		return E('div', { 'class': 'ntopo-dev', 'data-mac': dev.mac }, [
+		var rowChildren = [
 			E('div', { 'class': 'ntopo-dev-top' }, [
-				E('span', { 'class': 'ntopo-dev-name' }, displayName),
-				E('span', { 'class': 'ntopo-dev-ip' }, primaryIp)
+				textEl('span', { 'class': 'ntopo-dev-name' }, displayName),
+				textEl('span', { 'class': 'ntopo-dev-ip' }, primaryIp)
 			]),
-			E('div', { 'class': 'ntopo-dev-meta' }, metaParts.join(' \u00b7 ')),
-			tags.length > 0 ? E('div', { 'class': 'ntopo-tags' }, tags) : '',
-			E('div', { 'class': 'ntopo-dev-actions' }, actionBtns)
-		]);
+			textEl('div', { 'class': 'ntopo-dev-meta' }, metaParts.join(' \u00b7 '))
+		];
+		if (tags.length > 0) {
+			rowChildren.push(E('div', { 'class': 'ntopo-tags' }, tags));
+		}
+		rowChildren.push(E('div', { 'class': 'ntopo-dev-actions' }, actionBtns));
+		return E('div', { 'class': 'ntopo-dev', 'data-mac': dev.mac }, rowChildren);
 	},
 
 	renderDeviceList: function (container) {
@@ -851,16 +862,16 @@ return view.extend({
 			});
 			var rows = filtered.length > 0
 				? filtered.map(function (d) { return self.buildDeviceRow(d); })
-				: [E('div', { 'class': 'ntopo-empty' }, _('No matching devices'))];
+				: [textEl('div', { 'class': 'ntopo-empty' }, _('No matching devices'))];
 			return E('div', { 'class': 'ntopo-seg' }, [
 				E('div', { 'class': 'ntopo-seg-head' }, [
-					E('h4', { 'class': 'ntopo-seg-title' }, b.title),
-					E('div', { 'class': 'ntopo-seg-sub' }, b.sub + ' \u00b7 ' + _('%d devices').format(filtered.length))
+					textEl('h4', { 'class': 'ntopo-seg-title' }, b.title),
+					textEl('div', { 'class': 'ntopo-seg-sub' }, b.sub + ' \u00b7 ' + _('%d devices').format(filtered.length))
 				])
 			].concat(rows));
 		});
 
-		dom.content(container, cards.length > 0 ? cards : E('div', { 'class': 'ntopo-empty' }, _('No devices discovered yet.')));
+		dom.content(container, cards.length > 0 ? cards : [textEl('div', { 'class': 'ntopo-empty' }, _('No devices discovered yet.'))]);
 	},
 
 	buildFindingsSection: function () {
@@ -878,25 +889,25 @@ return view.extend({
 		var cards = [];
 		if (mismatches.length > 0) {
 			cards.push(E('div', { 'class': 'ntopo-finding-card hot' }, [
-				E('h4', {}, _('Static DHCP mismatches (%d)').format(mismatches.length)),
+				textEl('h4', {}, _('Static DHCP mismatches (%d)').format(mismatches.length)),
 				E('ul', { 'class': 'ntopo-finding-list' }, mismatches.map(function (f) {
-					return E('li', {}, f.detail);
+					return textEl('li', {}, f.detail);
 				}))
 			]));
 		}
 		if (silent.length > 0) {
 			cards.push(E('div', { 'class': 'ntopo-finding-card' }, [
-				E('h4', {}, _('Silent on ICMP / ARP only (%d)').format(silent.length)),
+				textEl('h4', {}, _('Silent on ICMP / ARP only (%d)').format(silent.length)),
 				E('ul', { 'class': 'ntopo-finding-list' }, silent.map(function (f) {
-					return E('li', {}, f.detail);
+					return textEl('li', {}, f.detail);
 				}))
 			]));
 		}
 		if (unnamed.length > 0) {
 			cards.push(E('div', { 'class': 'ntopo-finding-card' }, [
-				E('h4', {}, _('Unnamed devices (%d)').format(unnamed.length)),
+				textEl('h4', {}, _('Unnamed devices (%d)').format(unnamed.length)),
 				E('ul', { 'class': 'ntopo-finding-list' }, unnamed.map(function (f) {
-					return E('li', {}, (f.ip ? (f.ip + ' \u00b7 ') : '') + (f.mac || ''));
+					return textEl('li', {}, (f.ip ? (f.ip + ' \u00b7 ') : '') + (f.mac || ''));
 				}))
 			]));
 		}
@@ -904,8 +915,8 @@ return view.extend({
 			var newMacs = newDevs.map(function (f) { return f.mac; }).filter(Boolean);
 			cards.push(E('div', { 'class': 'ntopo-finding-card' }, [
 				E('div', { 'class': 'ntopo-dev-top' }, [
-					E('h4', {}, _('New / unacknowledged devices (%d)').format(newDevs.length)),
-					E('button', {
+					textEl('h4', {}, _('New / unacknowledged devices (%d)').format(newDevs.length)),
+					textEl('button', {
 						type: 'button',
 						'class': 'btn cbi-button-positive ntopo-dev-btn',
 						click: function () { self.ackDevices(newMacs); }
@@ -913,7 +924,7 @@ return view.extend({
 				]),
 				E('ul', { 'class': 'ntopo-finding-list' }, newDevs.slice(0, 30).map(function (f) {
 					return E('li', {}, [
-						E('span', {}, (f.hostname ? (f.hostname + ' \u00b7 ') : '') + (f.ip ? (f.ip + ' \u00b7 ') : '') + (f.mac || '') +
+						textEl('span', {}, (f.hostname ? (f.hostname + ' \u00b7 ') : '') + (f.ip ? (f.ip + ' \u00b7 ') : '') + (f.mac || '') +
 							(f.locally_administered ? (' (' + _('random MAC') + ')') : ''))
 					]);
 				}))
@@ -922,13 +933,13 @@ return view.extend({
 
 		if (cards.length === 0) {
 			return E('div', { 'class': 'ntopo-card' }, [
-				E('h3', {}, _('Findings')),
-				E('div', { 'class': 'ntopo-empty' }, _('No discrepancies or unacknowledged devices.'))
+				textEl('h3', {}, _('Findings')),
+				textEl('div', { 'class': 'ntopo-empty' }, _('No discrepancies or unacknowledged devices.'))
 			]);
 		}
 
 		return E('div', { 'class': 'ntopo-card' }, [
-			E('h3', {}, _('Findings')),
+			textEl('h3', {}, _('Findings')),
 			E('div', { 'class': 'ntopo-findings' }, cards)
 		]);
 	},
@@ -948,7 +959,7 @@ return view.extend({
 		var newMacs = devices.filter(function (d) { return !d.known; }).map(function (d) { return d.mac; });
 		var wifiClientsCount = devices.filter(function (d) { return !!d.wifi; }).length;
 
-		var refreshBtn = E('button', {
+		var refreshBtn = textEl('button', {
 			id: 'ntopo-refresh-btn',
 			type: 'button',
 			'class': 'btn cbi-button-action',
@@ -957,7 +968,7 @@ return view.extend({
 
 		var headerBtns = [refreshBtn];
 		if (newMacs.length > 0) {
-			headerBtns.push(E('button', {
+			headerBtns.push(textEl('button', {
 				type: 'button',
 				'class': 'btn cbi-button-positive',
 				click: function () { self.ackDevices(newMacs); }
@@ -966,14 +977,14 @@ return view.extend({
 
 		var header = E('div', { 'class': 'ntopo-header' }, [
 			E('div', {}, [
-				E('h2', {}, _('Network topology')),
+				textEl('h2', {}, _('Network topology')),
 				E('div', { 'class': 'ntopo-header-meta' }, [
-					E('span', {}, _('Snapshot: %s').format(formatEpoch(snap.generated_at))),
-					E('span', {}, ' \u00b7 '),
-					E('span', {}, _('State: ')),
-					E('strong', { id: 'ntopo-scan-state' }, scanStateLabel(st.scan_state || 'idle')),
-					E('span', {}, ' \u00b7 '),
-					E('span', {}, _('Last scan: %s').format(formatAge(st.last_scan_end)))
+					textEl('span', {}, _('Snapshot: %s').format(formatEpoch(snap.generated_at))),
+					textEl('span', {}, ' \u00b7 '),
+					textEl('span', {}, _('State: ')),
+					textEl('strong', { id: 'ntopo-scan-state' }, scanStateLabel(st.scan_state || 'idle')),
+					textEl('span', {}, ' \u00b7 '),
+					textEl('span', {}, _('Last scan: %s').format(formatAge(st.last_scan_end)))
 				])
 			]),
 			E('div', { 'class': 'ntopo-actions' }, headerBtns)
@@ -981,27 +992,27 @@ return view.extend({
 
 		var kpis = E('div', { 'class': 'ntopo-kpis' }, [
 			E('div', { 'class': 'ntopo-kpi' }, [
-				E('span', { 'class': 'ntopo-kpi-val' }, String(devices.length)),
-				E('span', { 'class': 'ntopo-kpi-lbl' }, _('Devices'))
+				textEl('span', { 'class': 'ntopo-kpi-val' }, String(devices.length)),
+				textEl('span', { 'class': 'ntopo-kpi-lbl' }, _('Devices'))
 			]),
 			E('div', { 'class': 'ntopo-kpi' }, [
-				E('span', { 'class': 'ntopo-kpi-val' }, String(segments.length)),
-				E('span', { 'class': 'ntopo-kpi-lbl' }, _('LAN segments'))
+				textEl('span', { 'class': 'ntopo-kpi-val' }, String(segments.length)),
+				textEl('span', { 'class': 'ntopo-kpi-lbl' }, _('LAN segments'))
 			]),
 			E('div', { 'class': 'ntopo-kpi' }, [
-				E('span', { 'class': 'ntopo-kpi-val' }, String(wifiClientsCount)),
-				E('span', { 'class': 'ntopo-kpi-lbl' }, _('Wi-Fi clients (%d AP)').format(aps.length))
+				textEl('span', { 'class': 'ntopo-kpi-val' }, String(wifiClientsCount)),
+				textEl('span', { 'class': 'ntopo-kpi-lbl' }, _('Wi-Fi clients (%d AP)').format(aps.length))
 			]),
 			E('div', { 'class': 'ntopo-kpi' }, [
-				E('span', { 'class': 'ntopo-kpi-val' + (mismatchCount > 0 ? ' warn' : '') }, String(findings.length)),
-				E('span', { 'class': 'ntopo-kpi-lbl' }, _('Findings (%d DHCP)').format(mismatchCount))
+				textEl('span', { 'class': 'ntopo-kpi-val' + (mismatchCount > 0 ? ' warn' : '') }, String(findings.length)),
+				textEl('span', { 'class': 'ntopo-kpi-lbl' }, _('Findings (%d DHCP)').format(mismatchCount))
 			])
 		]);
 
 		var diagramCard = E('div', { 'class': 'ntopo-card' }, [
-			E('h3', {}, _('Network map')),
+			textEl('h3', {}, _('Network map')),
 			E('div', { 'class': 'ntopo-svg-scroll' }, [buildTopologySvg(snap)]),
-			E('div', { 'class': 'ntopo-caption' },
+			textEl('div', { 'class': 'ntopo-caption' },
 				_('Solid lines indicate active links; dashed lines indicate standby or down paths. Switch physical ports require LLDP.'))
 		]);
 
@@ -1026,7 +1037,7 @@ return view.extend({
 		var chipsContainer = E('div', { 'class': 'ntopo-chips', role: 'group', 'aria-label': _('Filter by segment') });
 		var renderChips = function () {
 			dom.content(chipsContainer, chipDefs.map(function (c) {
-				return E('button', {
+				return textEl('button', {
 					type: 'button',
 					'class': 'ntopo-chip',
 					'aria-pressed': self.selectedSegment === c.id ? 'true' : 'false',
@@ -1042,39 +1053,38 @@ return view.extend({
 		this.renderDeviceList(listContainer);
 
 		var devicesSection = E('div', { 'class': 'ntopo-card' }, [
-			E('h3', {}, _('Devices by segment')),
+			textEl('h3', {}, _('Devices by segment')),
 			E('div', { 'class': 'ntopo-tools' }, [searchInput, chipsContainer]),
 			listContainer
 		]);
 
-		var wgCard = '';
+		var sections = [
+			header,
+			kpis,
+			diagramCard,
+			devicesSection,
+			this.buildFindingsSection()
+		];
 		if (wgList.length > 0) {
 			var wgItems = [];
 			wgList.forEach(function (wg) {
 				(wg.peers || []).forEach(function (p) {
 					wgItems.push(E('li', {}, [
-						E('strong', {}, wg.interface + ' \u00b7 ' + (p.description || p.public_key_prefix || 'peer')),
-						E('span', {}, ' \u2014 ' + ((p.allowed_ips || []).join(', ') || '-') +
+						textEl('strong', {}, wg.interface + ' \u00b7 ' + (p.description || p.public_key_prefix || 'peer')),
+						textEl('span', {}, ' \u2014 ' + ((p.allowed_ips || []).join(', ') || '-') +
 							' \u00b7 ' + _('Handshake: %s').format(formatAge(p.last_handshake_epoch)))
 					]));
 				});
 			});
 			if (wgItems.length > 0) {
-				wgCard = E('div', { 'class': 'ntopo-card' }, [
-					E('h3', {}, _('WireGuard peers')),
+				sections.push(E('div', { 'class': 'ntopo-card' }, [
+					textEl('h3', {}, _('WireGuard peers')),
 					E('ul', { 'class': 'ntopo-finding-list' }, wgItems)
-				]);
+				]));
 			}
 		}
 
-		dom.content(this.rootEl, [
-			header,
-			kpis,
-			diagramCard,
-			devicesSection,
-			this.buildFindingsSection(),
-			wgCard
-		]);
+		dom.content(this.rootEl, sections);
 		this.updateRefreshButton();
 	},
 
