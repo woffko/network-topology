@@ -63,6 +63,7 @@ const TOKEN_SOURCE_TIMER: u64 = 12;
 const TOKEN_SNAPSHOT_TIMER: u64 = 13;
 const TOKEN_UBUS_RECONNECT: u64 = 14;
 const TOKEN_FP_TIMER: u64 = 15;
+const TOKEN_PUBLISH: u64 = 16;
 
 const UBUS_TIMEOUT_MS: i32 = 1500;
 const INITIAL_SCAN_DELAY_MS: u64 = 5_000;
@@ -73,10 +74,20 @@ const MAX_ACK_BATCH: usize = 256;
 
 const UBUS_OBJECT_NAME: &str = "network-topology";
 
-const GET_ARGS: &[MethodArg] = &[MethodArg {
-    name: "since",
-    blob_type: BLOBMSG_TYPE_INT64,
-}];
+const GET_ARGS: &[MethodArg] = &[
+    MethodArg {
+        name: "since",
+        blob_type: BLOBMSG_TYPE_INT64,
+    },
+    MethodArg {
+        name: "cursor",
+        blob_type: BLOBMSG_TYPE_INT64,
+    },
+    MethodArg {
+        name: "snapshot_version",
+        blob_type: BLOBMSG_TYPE_INT64,
+    },
+];
 
 const SET_ALIAS_ARGS: &[MethodArg] = &[
     MethodArg {
@@ -176,6 +187,14 @@ pub struct Daemon {
     leases: LeaseTable,
     ha_uci: Option<HaClusterUci>,
     ha_ubus_last: Option<HaStatusPayload>,
+    ha_sample_sec: Option<u64>,
+    ha_rpc_valid: bool,
+    synced: bool,
+    last_mwan_sec: Option<u64>,
+    publish_timer: TimerFd,
+    batch_start: Option<u64>,
+    diagnostic_dirty: bool,
+    sent_arp: BTreeSet<(u32, Ipv4Addr)>,
     ha_state: HaState,
     arp_seen: BTreeMap<IpAddr, ArpObservation>,
     ping_results: BTreeMap<IpAddr, PingObservation>,
@@ -200,7 +219,7 @@ pub struct Daemon {
     cycle_src_subnets: Vec<(u32, Ipv4Cidr, Ipv4Addr)>,
     icmp_queue: VecDeque<PendingIcmp>,
     icmp_sent_in_cycle: BTreeSet<Ipv4Addr>,
-    pending_icmp: BTreeMap<Ipv4Addr, u64>,
+    pending_icmp: BTreeMap<Ipv4Addr, (u64, u16)>,
     next_icmp_send_ms: u64,
     last_scan_start: Option<u64>,
     last_scan_end: Option<u64>,
@@ -259,6 +278,8 @@ impl Daemon {
         )?;
         epoll.add(fp_timer.as_raw_fd(), TOKEN_FP_TIMER, EPOLL_IN)?;
 
+        let publish_timer = TimerFd::new()?;
+        epoll.add(publish_timer.as_raw_fd(), TOKEN_PUBLISH, EPOLL_IN)?;
         let netlink_mon = match NetlinkMonitor::open() {
             Ok(mon) => {
                 epoll.add(mon.as_raw_fd(), TOKEN_NETLINK, EPOLL_IN)?;
@@ -270,11 +291,11 @@ impl Daemon {
             }
         };
 
-        let netlink_state = match dump_all() {
-            Ok(st) => st,
+        let (netlink_state, synced) = match dump_all() {
+            Ok(st) => (st, netlink_mon.is_some()),
             Err(e) => {
                 logger.warn(&format!("initial netlink dump failed: {e}"));
-                NetlinkState::default()
+                (NetlinkState::default(), false)
             }
         };
 
@@ -349,6 +370,14 @@ impl Daemon {
             leases: LeaseTable::default(),
             ha_uci: None,
             ha_ubus_last: None,
+            ha_sample_sec: None,
+            ha_rpc_valid: false,
+            synced,
+            last_mwan_sec: None,
+            publish_timer,
+            batch_start: None,
+            diagnostic_dirty: false,
+            sent_arp: BTreeSet::new(),
             ha_state: HaState::default(),
             arp_seen: BTreeMap::new(),
             ping_results: BTreeMap::new(),
@@ -472,8 +501,17 @@ impl Daemon {
                 let _ = self.probe_timer.drain();
                 self.step_active_probe();
             }
+            TOKEN_PUBLISH => {
+                let _ = self.publish_timer.drain();
+                if self.batch_start.take().is_some() {
+                    self.rebuild_model();
+                }
+            }
             TOKEN_SOURCE_TIMER => {
                 let _ = self.source_timer.drain();
+                if !self.synced && self.netlink_mon.is_some() {
+                    self.resync_netlink();
+                }
                 self.poll_ubus_sources();
             }
             TOKEN_SNAPSHOT_TIMER => {
@@ -528,52 +566,110 @@ impl Daemon {
                 Ok(st) => st,
                 Err(e) => {
                     self.logger.warn(&format!("netlink recv error: {e}"));
+                    self.synced = false;
+                    self.abort_all_probes();
                     return;
                 }
             },
             None => return,
         };
 
-        let mut changed = false;
         if status == DrainStatus::OverflowNeedResync {
-            self.logger
-                .warn("netlink multicast overflow (ENOBUFS), performing full resync");
-            if let Ok(fresh) = dump_all() {
-                self.netlink_state = fresh;
+            self.resync_netlink();
+            return;
+        }
+        let mut changed = false;
+        let mut policy_changed = false;
+        for ev in events {
+            let policy = matches!(
+                &ev,
+                NetlinkEvent::NewLink(_)
+                    | NetlinkEvent::DelLink { .. }
+                    | NetlinkEvent::NewAddr(_)
+                    | NetlinkEvent::DelAddr { .. }
+            );
+            if let NetlinkEvent::NewNeigh(n) = &ev {
+                if let IpAddr::V4(ip) = n.ip {
+                    if n.state.is_active() {
+                        self.fingerprints
+                            .reconcile(&self.epoll, ip, n.ifindex, n.mac);
+                        if self
+                            .arp_seen
+                            .get(&n.ip)
+                            .is_some_and(|o| Some(o.mac) != n.mac || o.ifindex != n.ifindex)
+                        {
+                            self.arp_seen.remove(&n.ip);
+                            self.ping_results.remove(&n.ip);
+                            self.pending_icmp.remove(&ip);
+                            self.icmp_queue.retain(|q| q.target_ip != ip);
+                            changed = true;
+                        }
+                    }
+                }
+                self.diagnostic_dirty = true;
+            }
+            if self.netlink_state.apply(ev) {
+                policy_changed |= policy;
                 changed = true;
             }
-        } else {
-            for ev in events {
-                match &ev {
-                    NetlinkEvent::DelLink { ifindex } => {
-                        self.abort_interface_probe(*ifindex);
-                    }
-                    NetlinkEvent::NewLink(link) if !link.is_oper_up() => {
-                        self.abort_interface_probe(link.ifindex);
-                    }
-                    _ => {}
-                }
-                if self.netlink_state.apply(ev) {
-                    changed = true;
-                }
-            }
         }
-
+        if policy_changed {
+            self.abort_all_probes();
+            self.refresh_ha_state();
+        }
         if changed {
+            self.defer_publication();
+        }
+    }
+
+    fn resync_netlink(&mut self) {
+        self.abort_all_probes();
+        self.synced = false;
+        if let Ok(state) = dump_all() {
+            self.netlink_state = state;
+            self.synced = true;
             self.refresh_ha_state();
             self.rebuild_model();
         }
     }
 
-    fn abort_interface_probe(&mut self, ifindex: u32) {
-        if let Some(sched) = self.scheduler.as_mut() {
-            sched.abort_interface(ifindex);
+    fn defer_publication(&mut self) {
+        let now = monotonic_millis();
+        let start = *self.batch_start.get_or_insert(now);
+        let delay = 1000_u64.saturating_sub(now.saturating_sub(start)).min(250);
+        if delay == 0 || self.publish_timer.arm_oneshot_ms(delay).is_err() {
+            self.rebuild_model();
         }
-        self.icmp_queue.retain(|p| p.ifindex != ifindex);
-        self.cycle_src_subnets.retain(|&(idx, _, _)| idx != ifindex);
+    }
+
+    fn active_allowed(&self) -> bool {
+        self.cfg.enabled
+            && self.synced
+            && self.ubus.is_some()
+            && self.ha_rpc_valid
+            && self.ha_state.role.allows_active_probe()
+            && (!self.ha_state.ha_present
+                || self
+                    .ha_sample_sec
+                    .is_some_and(|ts| monotonic_secs().saturating_sub(ts) <= 90))
+    }
+
+    fn target_allowed(&self, idx: u32, src: Ipv4Addr, target: Ipv4Addr) -> bool {
+        let ip = IpAddr::V4(target);
+        self.active_allowed()
+            && !self.cfg.excludes_address(ip)
+            && !self.ha_state.vips.contains(&ip)
+            && !self.ha_state.peer_addresses.contains(&ip)
+            && !self.netlink_state.addrs.values().any(|a| a.ip == ip)
+            && !self
+                .ha_state
+                .is_forbidden_probe_source(IpAddr::V4(src), idx, &self.netlink_state)
     }
 
     fn abort_all_probes(&mut self) {
+        self.sent_arp.clear();
+        self.fingerprints.abort_all(&self.epoll);
+        let _ = self.fp_timer.disarm();
         if let Some(sched) = self.scheduler.as_mut() {
             sched.abort_all();
         }
@@ -644,6 +740,9 @@ impl Daemon {
             }
         }
 
+        if reload_cfg || reload_fw || reload_ha {
+            self.abort_all_probes();
+        }
         if reload_cfg {
             self.load_daemon_config();
             if !self.cfg.enabled {
@@ -715,8 +814,24 @@ impl Daemon {
         let mut changed = false;
         for r in replies {
             let ip = IpAddr::V4(r.sender_ip);
+            if !self.sent_arp.remove(&(r.ifindex, r.sender_ip)) {
+                continue;
+            }
+            let Some(src_ip) =
+                select_cycle_source_ip(&self.cycle_src_subnets, r.ifindex, r.sender_ip)
+            else {
+                continue;
+            };
+            if !self.target_allowed(r.ifindex, src_ip, r.sender_ip) {
+                continue;
+            }
+            self.fingerprints
+                .reconcile(&self.epoll, r.sender_ip, r.ifindex, Some(r.sender_mac));
             let prev = self.arp_seen.get(&ip).copied();
-            if self.arp_seen.len() < MAX_ARP_OBSERVATIONS || prev.is_some() {
+            if self.arp_seen.len() >= MAX_ARP_OBSERVATIONS && prev.is_none() {
+                continue;
+            }
+            {
                 self.arp_seen.insert(
                     ip,
                     ArpObservation {
@@ -726,31 +841,28 @@ impl Daemon {
                     },
                 );
                 if prev.map_or(true, |p| p.mac != r.sender_mac || p.ifindex != r.ifindex) {
+                    self.ping_results.remove(&ip);
                     changed = true;
                 }
             }
-            // Queue ONE single ICMPv4 liveness check using the matching subnet's safe non-VIP source IP.
-            if self.icmp_sock.is_some() && !self.icmp_sent_in_cycle.contains(&r.sender_ip) {
-                if let Some(src_ip) =
-                    select_cycle_source_ip(&self.cycle_src_subnets, r.ifindex, r.sender_ip)
-                {
-                    if self.icmp_queue.len() < 1024 {
-                        self.icmp_sent_in_cycle.insert(r.sender_ip);
-                        self.icmp_queue.push_back(PendingIcmp {
-                            ifindex: r.ifindex,
-                            src_ip,
-                            target_ip: r.sender_ip,
-                        });
-                        if self.scheduler.is_none() {
-                            let _ = self.probe_timer.arm_oneshot_ms(50);
-                        }
-                    }
+            if self.icmp_sock.is_some()
+                && !self.icmp_sent_in_cycle.contains(&r.sender_ip)
+                && self.icmp_queue.len() < 1024
+            {
+                self.icmp_sent_in_cycle.insert(r.sender_ip);
+                self.icmp_queue.push_back(PendingIcmp {
+                    ifindex: r.ifindex,
+                    src_ip,
+                    target_ip: r.sender_ip,
+                });
+                if self.scheduler.is_none() {
+                    let _ = self.probe_timer.arm_oneshot_ms(50);
                 }
             }
         }
 
         if changed {
-            self.rebuild_model();
+            self.defer_publication();
         }
     }
 
@@ -767,7 +879,14 @@ impl Daemon {
         }
         let now_epoch = unix_epoch_secs();
         let mut changed = false;
-        for ip_v4 in responders {
+        for (ip_v4, seq) in responders {
+            if !self
+                .pending_icmp
+                .get(&ip_v4)
+                .is_some_and(|&(_, expected)| expected == seq)
+            {
+                continue;
+            }
             let ip = IpAddr::V4(ip_v4);
             self.pending_icmp.remove(&ip_v4);
             let prev = self.ping_results.insert(
@@ -782,7 +901,7 @@ impl Daemon {
             }
         }
         if changed {
-            self.rebuild_model();
+            self.defer_publication();
         }
     }
 
@@ -812,12 +931,12 @@ impl Daemon {
             }
         }
         if changed {
-            self.rebuild_model();
+            self.defer_publication();
         }
     }
 
     fn handle_fp_socket_event(&mut self, slot: usize, revents: u32) {
-        if !self.cfg.fingerprint {
+        if !self.cfg.fingerprint || !self.active_allowed() {
             self.fingerprints.abort_all(&self.epoll);
             let _ = self.fp_timer.disarm();
             return;
@@ -834,7 +953,7 @@ impl Daemon {
     }
 
     fn step_fingerprinting(&mut self) {
-        if !self.cfg.fingerprint || !self.ha_state.role.allows_active_probe() {
+        if !self.cfg.fingerprint || !self.active_allowed() {
             self.fingerprints.abort_all(&self.epoll);
             let _ = self.fp_timer.disarm();
             return;
@@ -858,10 +977,11 @@ impl Daemon {
     }
 
     fn schedule_fingerprints_for_alive_hosts(&mut self) {
-        if !self.cfg.fingerprint || !self.ha_state.role.allows_active_probe() {
+        if !self.cfg.fingerprint || !self.active_allowed() {
             return;
         }
         let ctx = ProbeContext {
+            interfaces: &self.netifd_ifaces,
             zone_map: &self.zone_map,
             has_firewall_zones: self.has_firewall_zones,
             cfg: &self.cfg,
@@ -869,13 +989,14 @@ impl Daemon {
             ha: &self.ha_state,
         };
         // Collect verified primary non-VIP source IP for each eligible non-WAN IPv4 segment.
-        let mut eligible_subnets: Vec<(Ipv4Cidr, Ipv4Addr)> = Vec::new();
+        let mut eligible_subnets: Vec<(Ipv4Cidr, Ipv4Addr, u32)> = Vec::new();
         for iface in &self.netifd_ifaces {
             for v4 in &iface.ipv4_addrs {
-                if let SegmentEligibility::Eligible { src_ip, .. } =
-                    evaluate_ipv4_segment(iface, v4.cidr, v4.address, &ctx)
+                if let SegmentEligibility::Eligible {
+                    src_ip, ifindex, ..
+                } = evaluate_ipv4_segment(iface, v4.cidr, v4.address, &ctx)
                 {
-                    eligible_subnets.push((v4.cidr, src_ip));
+                    eligible_subnets.push((v4.cidr, src_ip, ifindex));
                 }
             }
         }
@@ -883,33 +1004,42 @@ impl Daemon {
             return;
         }
 
-        let local_ips = self.netlink_state.local_non_loopback_ips();
         let now_mono = monotonic_secs();
         let now_epoch = unix_epoch_secs();
-        let mut alive_v4 = BTreeSet::new();
-        for &ip in self.arp_seen.keys() {
-            if let IpAddr::V4(v4) = ip {
-                if !self.ha_state.is_infrastructure_ip(ip, &local_ips) {
-                    alive_v4.insert(v4);
+        let mut candidates = BTreeMap::new();
+        for n in self.netlink_state.neighbors.values() {
+            if let (IpAddr::V4(ip), Some(mac)) = (n.ip, n.mac) {
+                if n.state.is_active() && mac.is_usable_unicast() {
+                    candidates
+                        .entry(ip)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((n.ifindex, mac)));
                 }
             }
         }
-        for neigh in self.netlink_state.neighbors.values() {
-            if neigh.state.is_active() {
-                if let IpAddr::V4(v4) = neigh.ip {
-                    if !self.ha_state.is_infrastructure_ip(neigh.ip, &local_ips) {
-                        alive_v4.insert(v4);
-                    }
-                }
+        for (&ip, obs) in &self.arp_seen {
+            if let IpAddr::V4(ip) = ip {
+                let owner = Some((obs.ifindex, obs.mac));
+                candidates
+                    .entry(ip)
+                    .and_modify(|o| {
+                        if *o != owner {
+                            *o = None;
+                        }
+                    })
+                    .or_insert(owner);
             }
         }
-        for target_ip in alive_v4 {
-            if let Some(&(_, src_ip)) = eligible_subnets
+        for (ip, owner) in candidates {
+            let Some((idx, mac)) = owner else { continue };
+            let mut matching = eligible_subnets
                 .iter()
-                .find(|&&(cidr, _)| cidr.contains(target_ip))
-            {
-                self.fingerprints
-                    .schedule_host(target_ip, src_ip, now_mono, now_epoch);
+                .filter(|(cidr, _, dev)| *dev == idx && cidr.contains(ip));
+            if let Some(&(_, src, _)) = matching.next() {
+                if matching.next().is_none() && self.target_allowed(idx, src, ip) {
+                    self.fingerprints
+                        .schedule_host(ip, src, idx, mac, now_mono, now_epoch);
+                }
             }
         }
         if self.fingerprints.has_work() {
@@ -922,7 +1052,7 @@ impl Daemon {
             self.scan_state = ScanState::Disabled;
             return (false, "disabled");
         }
-        if !self.ha_state.role.allows_active_probe() {
+        if !self.active_allowed() {
             self.scan_state = ScanState::StandbyBackup;
             return (false, "standby_backup");
         }
@@ -950,12 +1080,13 @@ impl Daemon {
 
         // Refresh netifd & HA before planning so source IPs and HA role are fresh.
         self.poll_ubus_sources();
-        if !self.ha_state.role.allows_active_probe() {
+        if !self.active_allowed() {
             self.scan_state = ScanState::StandbyBackup;
             return (false, "standby_backup");
         }
 
         let ctx = ProbeContext {
+            interfaces: &self.netifd_ifaces,
             zone_map: &self.zone_map,
             has_firewall_zones: self.has_firewall_zones,
             cfg: &self.cfg,
@@ -969,6 +1100,7 @@ impl Daemon {
         }
 
         self.cycle_src_subnets.clear();
+        self.sent_arp.clear();
         self.icmp_queue.clear();
         self.icmp_sent_in_cycle.clear();
         self.pending_icmp.clear();
@@ -977,7 +1109,14 @@ impl Daemon {
         let mut v6_probed = BTreeSet::new();
         for p in &plans {
             self.cycle_src_subnets.push((p.ifindex, p.cidr, p.src_ip));
-            if self.cfg.ipv6_probe && v6_probed.insert(p.ifindex) {
+            if self.cfg.ipv6_probe
+                && !self
+                    .cfg
+                    .exclude
+                    .iter()
+                    .any(|v| crate::types::Ipv6Cidr::parse(v).is_some())
+                && v6_probed.insert(p.ifindex)
+            {
                 let _ = send_ipv6_all_nodes_echo(p.ifindex);
             }
         }
@@ -1006,28 +1145,38 @@ impl Daemon {
     }
 
     fn step_active_probe(&mut self) {
-        if !self.cfg.enabled || !self.ha_state.role.allows_active_probe() {
+        if !self.active_allowed() {
             self.abort_all_probes();
             return;
         }
         let now_ms = monotonic_millis();
 
         // 1. Send next paced ARP probe if scheduler is active.
-        if let Some(sched) = self.scheduler.as_mut() {
-            match sched.poll_next(now_ms) {
+        if let Some(next) = self.scheduler.as_mut().map(|s| s.poll_next(now_ms)) {
+            match next {
                 Ok(task) => {
+                    if !self.target_allowed(task.ifindex, task.src_ip, task.target_ip) {
+                        self.abort_all_probes();
+                        return;
+                    }
                     if let Some(sock) = self.arp_sock.as_ref() {
                         if let Err(e) = sock.send_request(&task) {
                             self.logger.debug(&format!(
                                 "ARP send on ifindex {} failed: {e}",
                                 task.ifindex
                             ));
+                        } else if self.sent_arp.len() < MAX_ARP_OBSERVATIONS {
+                            self.sent_arp.insert((task.ifindex, task.target_ip));
                         }
                     }
                     // Also respect global gap for any queued ICMP echoes.
                     let gap = u64::from(1000u32.div_ceil(self.cfg.total_rate.clamp(1, 50)));
                     self.next_icmp_send_ms = now_ms.saturating_add(gap);
-                    if let Some(next_ms) = sched.next_wake_ms() {
+                    if let Some(next_ms) = self
+                        .scheduler
+                        .as_ref()
+                        .and_then(ProbeScheduler::next_wake_ms)
+                    {
                         let delay = next_ms.saturating_sub(now_ms).max(1);
                         let _ = self.probe_timer.arm_oneshot_ms(delay);
                         return;
@@ -1057,9 +1206,13 @@ impl Daemon {
             let src_ip = pending.src_ip;
             let ifindex = pending.ifindex;
             self.icmp_queue.pop_front();
+            if !self.target_allowed(ifindex, src_ip, target_ip) {
+                self.abort_all_probes();
+                return;
+            }
             if let Some(sock) = self.icmp_sock.as_mut() {
-                if sock.send_echo(src_ip, ifindex, target_ip).is_ok() {
-                    self.pending_icmp.insert(target_ip, now_ms);
+                if let Ok(seq) = sock.send_echo(src_ip, ifindex, target_ip) {
+                    self.pending_icmp.insert(target_ip, (now_ms, seq));
                 }
             }
             let gap = u64::from(1000u32.div_ceil(self.cfg.total_rate.clamp(1, 50)));
@@ -1068,10 +1221,14 @@ impl Daemon {
             return;
         }
 
+        self.finish_pending_icmp(now_ms);
+    }
+
+    fn finish_pending_icmp(&mut self, now_ms: u64) {
         // 3. Finalize expired pending ICMP checks (marking silent_icmp hosts).
         let mut timed_out = Vec::new();
         let mut earliest_deadline = u64::MAX;
-        for (&ip, &sent_ms) in &self.pending_icmp {
+        for (&ip, &(sent_ms, _)) in &self.pending_icmp {
             let deadline = sent_ms.saturating_add(ICMP_REPLY_TIMEOUT_MS);
             if now_ms >= deadline {
                 timed_out.push(ip);
@@ -1101,6 +1258,7 @@ impl Daemon {
         } else {
             // Cycle completely finished; disarm probe timer for zero idle CPU.
             let _ = self.probe_timer.disarm();
+            self.sent_arp.clear();
             self.last_scan_end = Some(unix_epoch_secs());
             self.cycle_src_subnets.clear();
             self.update_idle_scan_state();
@@ -1151,6 +1309,10 @@ impl Daemon {
     }
 
     fn disconnect_ubus(&mut self) {
+        self.abort_all_probes();
+        self.ha_rpc_valid = false;
+        self.ha_ubus_last = None;
+        self.refresh_ha_state();
         if let Some(conn) = self.ubus.take() {
             let _ = self.epoll.delete(conn.as_raw_fd());
         }
@@ -1280,7 +1442,10 @@ impl Daemon {
         } else {
             match method.as_str() {
                 "status" => (Some(self.rpc_status()), UBUS_STATUS_OK),
-                "get" => (Some(self.rpc_get(&data)), UBUS_STATUS_OK),
+                "get" => match self.rpc_get(&data) {
+                    Some(page) => (Some(page), UBUS_STATUS_OK),
+                    None => (None, UBUS_STATUS_INVALID_ARGUMENT),
+                },
                 "refresh" => (Some(self.rpc_refresh()), UBUS_STATUS_OK),
                 "set_alias" => self.rpc_set_alias(&data),
                 "ack" => self.rpc_ack(&data),
@@ -1293,6 +1458,7 @@ impl Daemon {
                 if let Some(reply) = reply_opt {
                     if let Err(e) = conn.send_reply(peer, seq, objid, &reply) {
                         self.logger.warn(&format!("ubus send_reply failed: {e}"));
+                        let _ = conn.send_status(peer, seq, objid, UBUS_STATUS_UNKNOWN_ERROR);
                         return;
                     }
                 }
@@ -1357,8 +1523,20 @@ impl Daemon {
         map
     }
 
-    fn rpc_get(&self, args: &Value) -> Map<String, Value> {
+    fn rpc_get(&self, args: &Value) -> Option<Map<String, Value>> {
+        let cursor = match args.get("cursor") {
+            Some(value) => Some(usize::try_from(value.as_u64()?).ok()?),
+            None => None,
+        };
+        if cursor.unwrap_or_default() > 0
+            && args.get("snapshot_version").and_then(Value::as_u64) != Some(self.cache.version())
+        {
+            return Some(Map::from_iter([("restart".into(), Value::Bool(true))]));
+        }
         let since = args.get("since").and_then(Value::as_u64);
+        if cursor.unwrap_or_default() > 0 && since.unwrap_or_default() != 0 {
+            return None;
+        }
         let status = SnapshotStatus {
             enabled: self.cfg.enabled,
             ha_role: self.ha_state.role,
@@ -1366,7 +1544,7 @@ impl Daemon {
             last_scan_start: self.last_scan_start,
             last_scan_end: self.last_scan_end,
         };
-        self.cache.render_get_response(since, &status)
+        self.cache.get_page(since, &status, cursor)
     }
 
     fn rpc_refresh(&mut self) -> Map<String, Value> {
@@ -1386,14 +1564,24 @@ impl Daemon {
         let Some(mac) = MacAddr::parse(mac_str).filter(|m| m.is_usable_unicast()) else {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
         };
-        let raw_name = args.get("name").and_then(Value::as_str).unwrap_or("");
+        if ["name", "kind"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(|v| !v.is_string()))
+        {
+            return (None, UBUS_STATUS_INVALID_ARGUMENT);
+        }
+        let previous = self.cfg.devices.get(&mac).cloned().unwrap_or_default();
+        let raw_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&previous.name);
         let Some(name) = validate_alias(raw_name) else {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
         };
         let kind = args
             .get("kind")
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .unwrap_or(&previous.kind)
             .trim();
         if !is_valid_device_kind(kind) {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
@@ -1476,7 +1664,23 @@ impl Daemon {
     }
 
     fn poll_ubus_sources(&mut self) {
-        let mut changed = false;
+        let mut changed = self.diagnostic_dirty;
+        let now = unix_epoch_secs();
+        for table in [
+            &mut self.leases.dnsmasq,
+            &mut self.leases.kea,
+            &mut self.leases.odhcpd,
+        ] {
+            let n = table.len();
+            table.retain(|_, l| l.expires_at == 0 || l.expires_at > now);
+            changed |= n != table.len();
+        }
+        let before = self.arp_seen.len();
+        self.arp_seen
+            .retain(|_, o| now.saturating_sub(o.last_seen_epoch) <= self.cfg.interval_sec);
+        self.ping_results
+            .retain(|ip, _| self.arp_seen.contains_key(ip));
+        changed |= before != self.arp_seen.len();
         if self.poll_netifd() {
             changed = true;
         }
@@ -1507,7 +1711,7 @@ impl Daemon {
         if changed {
             self.rebuild_model();
         }
-        if self.cfg.fingerprint && self.ha_state.role.allows_active_probe() {
+        if self.cfg.fingerprint && self.active_allowed() {
             self.schedule_fingerprints_for_alive_hosts();
         }
     }
@@ -1616,6 +1820,14 @@ impl Daemon {
         let Some(conn) = self.ubus.as_mut() else {
             return false;
         };
+        let now = monotonic_secs();
+        if self
+            .last_mwan_sec
+            .is_some_and(|t| now.saturating_sub(t) < 60)
+        {
+            return false;
+        }
+        self.last_mwan_sec = Some(now);
         let mut args = Map::new();
         args.insert("section".to_owned(), Value::String("interfaces".to_owned()));
         if let Some(sid) = read_rpcd_session_id(&self.paths.rpcd_session) {
@@ -1657,7 +1869,7 @@ impl Daemon {
                         "WireGuard genl query denied (CAP_NET_ADMIN not granted); using UCI metadata",
                     );
                 }
-                Err(_) => {}
+                Err(_) => self.wg_kernel_devs.clear(),
             }
         } else if route_ifaces.is_empty() {
             self.wg_kernel_devs.clear();
@@ -1733,15 +1945,16 @@ impl Daemon {
                 if parsed == self.netifd_ifaces {
                     false
                 } else {
+                    self.abort_all_probes();
                     self.netifd_ifaces = parsed;
                     true
                 }
             }
-            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => false,
             Err(e) => {
                 self.logger
                     .debug(&format!("network.interface dump failed: {e}"));
-                false
+                self.abort_all_probes();
+                !std::mem::take(&mut self.netifd_ifaces).is_empty()
             }
         }
     }
@@ -1785,14 +1998,28 @@ impl Daemon {
         if let Some(sid) = read_rpcd_session_id(&self.paths.rpcd_session) {
             args.insert("ubus_rpc_session".to_owned(), Value::String(sid));
         }
+        self.ha_rpc_valid = false;
         let next = match conn.call("ha-cluster", "status", &args, UBUS_TIMEOUT_MS) {
-            Ok(val) => parse_ha_cluster_status(&val),
-            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => None,
+            Ok(val) => {
+                let result = parse_ha_cluster_status(&val);
+                if result.is_some() {
+                    self.ha_sample_sec = Some(monotonic_secs());
+                    self.ha_rpc_valid = true;
+                }
+                result
+            }
+            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => {
+                self.ha_rpc_valid = true;
+                None
+            }
             Err(e) => {
                 self.logger.debug(&format!("ha-cluster status failed: {e}"));
                 None
             }
         };
+        if !self.ha_rpc_valid {
+            self.abort_all_probes();
+        }
         if next == self.ha_ubus_last {
             false
         } else {
@@ -1810,8 +2037,15 @@ impl Daemon {
             self.ha_uci.as_ref(),
             self.ha_ubus_last.as_ref(),
             &self.netlink_state,
-            monotonic_secs(),
+            if self.ha_ubus_last.is_some() {
+                self.ha_sample_sec.unwrap_or_default()
+            } else {
+                monotonic_secs()
+            },
         );
+        if prev_vips != self.ha_state.vips || prev_peer_addrs != self.ha_state.peer_addresses {
+            self.abort_all_probes();
+        }
         if prev_role != self.ha_state.role {
             self.logger.info(&format!(
                 "HA role transition: {} -> {}",
@@ -1831,6 +2065,7 @@ impl Daemon {
     }
 
     fn reload_all_files(&mut self) {
+        self.abort_all_probes();
         self.load_daemon_config();
         self.load_firewall_zones();
         self.load_dhcp_uci();
@@ -1854,7 +2089,10 @@ impl Daemon {
                         self.paths.config.display()
                     ));
                 }
-                self.cfg = DaemonConfig::default();
+                self.cfg = DaemonConfig {
+                    enabled: false,
+                    ..DaemonConfig::default()
+                };
             }
         }
     }
@@ -1910,7 +2148,10 @@ impl Daemon {
                         self.paths.ha_config.display()
                     ));
                 }
-                self.ha_uci = None;
+                self.ha_uci = (e.kind() != io::ErrorKind::NotFound).then(|| HaClusterUci {
+                    enabled: true,
+                    ..HaClusterUci::default()
+                });
             }
         }
     }
@@ -1962,6 +2203,10 @@ impl Daemon {
     }
 
     fn rebuild_model(&mut self) {
+        self.diagnostic_dirty = false;
+        if self.batch_start.take().is_some() {
+            let _ = self.publish_timer.disarm();
+        }
         let mut access_points: Vec<AccessPointInfo> = Vec::new();
         let mut wifi_clients: BTreeMap<MacAddr, WifiClientInfo> = BTreeMap::new();
         if self.cfg.source_hostapd {

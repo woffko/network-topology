@@ -129,25 +129,20 @@ impl HaState {
                 peer_addrs.insert(p.address);
                 peers.push(p.clone());
             }
-        } else if uci_enabled {
+        } else if uci_enabled || self.last_ubus_mono_sec.is_some() {
+            // A missed RPC must never promote a former HA node to standalone.
             self.ha_present = true;
             self.ubus_available = false;
-            // Hold last confirmed ubus role briefly so a single transient timeout does not flap.
-            let held = match (self.last_ubus_mono_sec, self.last_ubus_role) {
-                (Some(ts), Some(r)) if now_mono_sec.saturating_sub(ts) <= HOLD_TIMEOUT_SEC => {
-                    Some(r)
+            vips.extend(&self.vips);
+            peer_addrs.extend(&self.peer_addresses);
+            self.role = match (self.last_ubus_mono_sec, self.last_ubus_role) {
+                (Some(ts), Some(HaRole::Backup))
+                    if now_mono_sec.saturating_sub(ts) <= HOLD_TIMEOUT_SEC =>
+                {
+                    HaRole::Backup
                 }
-                _ => None,
+                _ => HaRole::Unknown,
             };
-            self.role = held.unwrap_or(HaRole::Unknown);
-        } else if self
-            .last_ubus_mono_sec
-            .is_some_and(|ts| now_mono_sec.saturating_sub(ts) <= HOLD_TIMEOUT_SEC)
-        {
-            // `ha-cluster` was observed over ubus without local UCI file; hold briefly.
-            self.ha_present = true;
-            self.ubus_available = false;
-            self.role = self.last_ubus_role.unwrap_or(HaRole::Unknown);
         } else {
             // Standalone router without `ha-cluster`.
             self.ha_present = false;
@@ -182,6 +177,10 @@ impl HaState {
     ) -> bool {
         self.vips.contains(&ip)
             || self.peer_addresses.contains(&ip)
+            || !netlink
+                .addrs
+                .values()
+                .any(|addr| addr.ifindex == ifindex && addr.ip == ip)
             || netlink.is_secondary_addr(ifindex, ip)
     }
 
@@ -220,12 +219,19 @@ pub fn parse_ha_cluster_status(val: &Value) -> Option<HaStatusPayload> {
         }
     }
 
-    let role = obj
-        .get("role")
-        .and_then(Value::as_str)
-        .map(role_from_str)
-        .filter(|&r| r != HaRole::Unknown)
-        .unwrap_or_else(|| infer_role_from_instances(&instances));
+    let mut role = match obj.get("role") {
+        Some(val) => val.as_str().map_or(HaRole::Unknown, role_from_str),
+        None => infer_role_from_instances(&instances),
+    };
+
+    if role == HaRole::Master
+        && (instances.values().any(|st| st != "MASTER")
+            || obj
+                .get("instances")
+                .is_some_and(|v| v.as_object().map(serde_json::Map::len) != Some(instances.len())))
+    {
+        role = HaRole::Unknown;
+    }
 
     let mut peers = Vec::new();
     if let Some(arr) = obj.get("peers").and_then(Value::as_array) {
@@ -296,7 +302,7 @@ fn infer_role_from_instances(instances: &BTreeMap<String, String>) -> HaRole {
     if instances.is_empty() {
         return HaRole::Unknown;
     }
-    if instances.values().any(|s| s == "MASTER") {
+    if instances.values().all(|s| s == "MASTER") {
         return HaRole::Master;
     }
     if instances
@@ -313,6 +319,38 @@ mod tests {
     use super::*;
     use crate::netlink::AddrInfo;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn explicit_unknown_role_cannot_be_promoted_by_instance() {
+        for role in [serde_json::json!("UNKNOWN"), serde_json::Value::Null] {
+            let payload = parse_ha_cluster_status(&serde_json::json!({
+                "role": role, "instances":{"a":"MASTER"}
+            }))
+            .unwrap();
+            assert_eq!(payload.role, HaRole::Unknown);
+        }
+    }
+
+    #[test]
+    fn mixed_instances_and_lost_master_are_passive() {
+        let payload = parse_ha_cluster_status(&serde_json::json!({
+            "role":"MASTER", "instances":{"a":"MASTER","b":"BACKUP"}
+        }))
+        .unwrap();
+        assert_eq!(payload.role, HaRole::Unknown);
+        let master = parse_ha_cluster_status(&serde_json::json!({
+            "role":"MASTER","vips":["192.0.2.5"]
+        }))
+        .unwrap();
+        let mut ha = HaState::default();
+        let nl = NetlinkState::default();
+        ha.update(None, Some(&master), &nl, 1);
+        for now in [2, 1000] {
+            ha.update(None, None, &nl, now);
+            assert!(!ha.role.allows_active_probe());
+            assert_eq!(ha.vips, master.vips);
+        }
+    }
 
     #[test]
     fn standalone_router_allows_active_probe() {

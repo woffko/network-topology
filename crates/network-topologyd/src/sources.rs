@@ -43,6 +43,8 @@ pub struct AccessPointInfo {
     pub channel: Option<u32>,
     pub channels_2g: Option<String>,
     pub channels_5g: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels_6g: Option<String>,
     pub client_count: usize,
     pub uptime_sec: Option<u64>,
 }
@@ -132,10 +134,9 @@ pub fn parse_hostapd_bss(
     let status_text = status_val
         .get("status")
         .and_then(Value::as_str)
-        .unwrap_or("ENABLED");
-    let online = status_text.eq_ignore_ascii_case("ENABLED")
-        || status_text.eq_ignore_ascii_case("UP")
-        || status_text.is_empty();
+        .unwrap_or_default();
+    let online =
+        status_text.eq_ignore_ascii_case("ENABLED") || status_text.eq_ignore_ascii_case("UP");
 
     let band = freq_to_band(freq);
     let ap_id = format!("hostapd:{safe_if}");
@@ -190,6 +191,7 @@ pub fn parse_hostapd_bss(
         channel,
         channels_2g: None,
         channels_5g: None,
+        channels_6g: None,
         client_count: clients.len(),
         uptime_sec: None,
     };
@@ -217,6 +219,7 @@ pub fn parse_apcontroller_status(val: &Value) -> WifiSnapshot {
         return snap;
     };
 
+    let mut ids = BTreeSet::new();
     for host in hosts.iter().take(MAX_APS) {
         if host.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
@@ -229,13 +232,6 @@ pub fn parse_apcontroller_status(val: &Value) -> WifiSnapshot {
             .or_else(|| host.get("section").and_then(Value::as_str))
             .unwrap_or("ap");
         let name = sanitize_label(raw_name, 48);
-        let id = format!(
-            "apcontroller:{}",
-            sanitize_label(
-                host.get("section").and_then(Value::as_str).unwrap_or(&name),
-                48
-            )
-        );
         let ip = host
             .get("ipaddr")
             .and_then(Value::as_str)
@@ -246,6 +242,20 @@ pub fn parse_apcontroller_status(val: &Value) -> WifiSnapshot {
             .and_then(Value::as_str)
             .and_then(MacAddr::parse)
             .filter(|m| m.is_usable_unicast());
+        let base = host
+            .get("section")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_label(s, 48))
+            .filter(|s| !s.is_empty())
+            .or_else(|| mac.map(|addr| addr.to_string()))
+            .or_else(|| ip.clone())
+            .unwrap_or_else(|| name.clone());
+        let mut id = format!("apcontroller:{base}");
+        let mut ordinal = 1;
+        while !ids.insert(id.clone()) {
+            ordinal += 1;
+            id = format!("apcontroller:{base}#{ordinal}");
+        }
         let status_str = host.get("status").and_then(Value::as_str).unwrap_or("");
         let online = status_str.eq_ignore_ascii_case("online")
             || status_str.eq_ignore_ascii_case("up")
@@ -268,6 +278,7 @@ pub fn parse_apcontroller_status(val: &Value) -> WifiSnapshot {
             channel: None,
             channels_2g: opt_sanitized(host, "channels2g", 48),
             channels_5g: opt_sanitized(host, "channels5g", 48),
+            channels_6g: opt_sanitized(host, "channels6g", 48),
             client_count: ap_clients,
             uptime_sec: host.get("uptime").and_then(Value::as_u64),
         });
@@ -283,8 +294,12 @@ fn parse_apcontroller_clients(
     ap_name: &str,
     clients: &mut BTreeMap<MacAddr, WifiClientInfo>,
 ) -> usize {
-    let mut ap_clients = 0usize;
-    for (field, band) in [("clientslist2g", "2.4"), ("clientslist5g", "5")] {
+    let mut ap_clients = BTreeSet::new();
+    for (field, band) in [
+        ("clientslist2g", "2.4"),
+        ("clientslist5g", "5"),
+        ("clientslist6g", "6"),
+    ] {
         let Some(arr) = host.get(field).and_then(Value::as_array) else {
             continue;
         };
@@ -316,7 +331,7 @@ fn parse_apcontroller_clients(
                 .and_then(Value::as_str)
                 .map(|s| sanitize_label(s, 63))
                 .unwrap_or_default();
-            ap_clients += 1;
+            ap_clients.insert(client_mac);
             clients.insert(
                 client_mac,
                 WifiClientInfo {
@@ -333,7 +348,7 @@ fn parse_apcontroller_clients(
             );
         }
     }
-    ap_clients
+    ap_clients.len()
 }
 
 fn opt_sanitized(obj: &Value, key: &str, max_chars: usize) -> Option<String> {
@@ -468,6 +483,9 @@ impl OuiCache {
         }
         if self.entries.len().saturating_add(needed.len()) > MAX_OUI_CACHE_ENTRIES {
             self.entries.clear();
+            while needed.len() > MAX_OUI_CACHE_ENTRIES {
+                needed.pop_last();
+            }
         }
 
         let Ok(file) = File::open(&self.path) else {
@@ -481,7 +499,7 @@ impl OuiCache {
                 break;
             };
             if let Some((prefix, vendor)) = parse_oui_line(&line) {
-                if needed.contains(&prefix) {
+                if needed.remove(&prefix) {
                     self.entries.insert(prefix, Some(vendor));
                     remaining = remaining.saturating_sub(1);
                     if remaining == 0 {
@@ -515,7 +533,7 @@ fn parse_oui_line(line: &str) -> Option<([u8; 3], String)> {
         return None;
     }
     let clean_hex: String = hex_part.chars().filter(|&c| c != ':' && c != '-').collect();
-    if clean_hex.len() != 6 {
+    if clean_hex.len() != 6 || !clean_hex.is_ascii() {
         return None;
     }
     let b0 = u8::from_str_radix(&clean_hex[0..2], 16).ok()?;
@@ -567,6 +585,30 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].signal_dbm, Some(-58));
         assert_eq!(list[0].ssid, "LabWiFi-5G");
+    }
+
+    #[test]
+    fn repeated_display_names_keep_clients_on_separate_nodes() {
+        let snap = parse_apcontroller_status(&json!({"hosts":[
+            {"name":"lab", "clientslist2g":[{"mac":"02:00:00:00:00:11"}]},
+            {"name":"lab", "clientslist5g":[{"mac":"02:00:00:00:00:12"}]}
+        ]}));
+        assert_eq!(snap.aps.len(), 2);
+        let ids: BTreeSet<_> = snap.clients.values().map(|c| &c.ap_id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(snap.aps.iter().all(|ap| ids.contains(&ap.id)));
+    }
+
+    #[test]
+    fn counts_unique_clients_across_radios_and_supports_six_ghz() {
+        let c = json!({"mac":"02:00:00:00:00:01"});
+        let snap = parse_apcontroller_status(
+            &json!({"hosts":[{"section":"ap","channels6g":"37","clientslist5g":[c],"clientslist6g":[c]}]}),
+        );
+        assert_eq!(snap.aps[0].client_count, 1);
+        assert_eq!(snap.aps[0].channels_6g.as_deref(), Some("37"));
+        assert_eq!(snap.clients.values().next().unwrap().band, "6");
+        assert_eq!(parse_oui_line("Aé123 vendor"), None);
     }
 
     #[test]

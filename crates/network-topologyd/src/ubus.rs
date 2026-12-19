@@ -531,6 +531,9 @@ impl UbusConn {
         body: &[u8],
     ) -> Result<(), UbusError> {
         let frame = encode_frame(msg_type, seq, peer, body)?;
+        if self.write_queue.len().saturating_add(frame.len()) > 2 * UBUS_MAX_MSGLEN {
+            return Err(UbusError::Protocol("ubus outbound queue full"));
+        }
         self.write_queue.extend(frame);
         self.flush_writes()
     }

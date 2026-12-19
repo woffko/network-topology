@@ -21,7 +21,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Epoll, EPOLL_ERR, EPOLL_HUP, EPOLL_IN, EPOLL_OUT};
-use crate::types::sanitize_label;
+use crate::types::{sanitize_label, MacAddr};
 
 pub const MAX_CONCURRENT: usize = 2;
 pub const PROBE_TIMEOUT_MS: u64 = 1_000;
@@ -67,6 +67,7 @@ enum ProbeKind {
 struct QueuedProbe {
     ip: Ipv4Addr,
     src_ip: Ipv4Addr,
+    ifindex: u32,
     kind: ProbeKind,
 }
 
@@ -84,8 +85,8 @@ struct ActiveProbe {
 
 /// Non-blocking single-threaded fingerprinting coordinator integrated with `epoll`.
 pub struct FingerprintEngine {
-    /// Cached results keyed by IPv4 -> `(HostFingerprint, last_probed_mono_sec)`.
-    cache: BTreeMap<Ipv4Addr, (HostFingerprint, u64)>,
+    /// One current owner per IPv4. Never reuse results for a different station.
+    cache: BTreeMap<Ipv4Addr, (HostFingerprint, u64, MacAddr, u32)>,
     queue: VecDeque<QueuedProbe>,
     active: [Option<ActiveProbe>; MAX_CONCURRENT],
     next_dns_txid: u16,
@@ -112,13 +113,16 @@ impl FingerprintEngine {
 
     /// Look up cached fingerprint for `ip` (if any field was discovered).
     #[must_use]
-    pub fn get(&self, ip: IpAddr) -> Option<&HostFingerprint> {
+    pub fn get(&self, ip: IpAddr, mac: MacAddr, now_epoch: u64) -> Option<&HostFingerprint> {
         let IpAddr::V4(v4) = ip else {
             return None;
         };
         self.cache
             .get(&v4)
-            .map(|(fp, _)| fp)
+            .filter(|(fp, _, owner, _)| {
+                *owner == mac && now_epoch.saturating_sub(fp.updated_at) < CACHE_TTL_SEC
+            })
+            .map(|(fp, ..)| fp)
             .filter(|fp| !fp.is_empty())
     }
 
@@ -142,10 +146,12 @@ impl FingerprintEngine {
         &mut self,
         ip: Ipv4Addr,
         src_ip: Ipv4Addr,
+        ifindex: u32,
+        mac: MacAddr,
         now_mono_sec: u64,
         now_epoch: u64,
     ) {
-        if let Some((_, last_mono)) = self.cache.get(&ip) {
+        if let Some((_, last_mono, ..)) = self.cache.get(&ip) {
             if now_mono_sec.saturating_sub(*last_mono) < CACHE_TTL_SEC {
                 return;
             }
@@ -155,16 +161,15 @@ impl FingerprintEngine {
         }
         if self.cache.len() >= MAX_CACHE_ENTRIES && !self.cache.contains_key(&ip) {
             // Evict oldest entry.
-            if let Some((&oldest_ip, _)) = self.cache.iter().min_by_key(|(_, (_, t))| *t) {
+            if let Some((&oldest_ip, _)) = self.cache.iter().min_by_key(|(_, (_, t, ..))| *t) {
                 self.cache.remove(&oldest_ip);
             }
         }
-        let entry = self
-            .cache
-            .entry(ip)
-            .or_insert_with(|| (HostFingerprint::default(), now_mono_sec));
-        entry.1 = now_mono_sec;
-        entry.0.updated_at = now_epoch;
+        let fp = HostFingerprint {
+            updated_at: now_epoch,
+            ..HostFingerprint::default()
+        };
+        self.cache.insert(ip, (fp, now_mono_sec, mac, ifindex));
 
         for kind in [
             ProbeKind::Ptr,
@@ -172,7 +177,31 @@ impl FingerprintEngine {
             ProbeKind::Http,
             ProbeKind::Https,
         ] {
-            self.queue.push_back(QueuedProbe { ip, src_ip, kind });
+            self.queue.push_back(QueuedProbe {
+                ip,
+                src_ip,
+                ifindex,
+                kind,
+            });
+        }
+    }
+
+    /// Invalidate outstanding work on confirmed address reassignment.
+    pub fn reconcile(&mut self, epoll: &Epoll, ip: Ipv4Addr, idx: u32, mac: Option<MacAddr>) {
+        if self
+            .cache
+            .get(&ip)
+            .is_some_and(|(_, _, old, dev)| *dev != idx || mac != Some(*old))
+        {
+            self.cache.remove(&ip);
+            self.queue.retain(|job| job.ip != ip);
+            for slot in &mut self.active {
+                if slot.as_ref().is_some_and(|p| p.ip == ip) {
+                    if let Some(p) = slot.take() {
+                        let _ = epoll.delete(p.fd.as_raw_fd());
+                    }
+                }
+            }
         }
     }
 
@@ -323,7 +352,7 @@ impl FingerprintEngine {
                 })
             }
             ProbeKind::Ssh => {
-                let fd = open_tcp_nonblock(job.src_ip, job.ip, 22).ok()?;
+                let fd = open_tcp_nonblock(job.ifindex, job.src_ip, job.ip, 22).ok()?;
                 Some(ActiveProbe {
                     slot,
                     fd,
@@ -337,7 +366,7 @@ impl FingerprintEngine {
                 })
             }
             ProbeKind::Http => {
-                let fd = open_tcp_nonblock(job.src_ip, job.ip, 80).ok()?;
+                let fd = open_tcp_nonblock(job.ifindex, job.src_ip, job.ip, 80).ok()?;
                 let req = format!(
                     "GET / HTTP/1.0\r\nHost: {}\r\nUser-Agent: network-topologyd\r\nConnection: close\r\n\r\n",
                     job.ip
@@ -355,7 +384,7 @@ impl FingerprintEngine {
                 })
             }
             ProbeKind::Https => {
-                let fd = open_tcp_nonblock(job.src_ip, job.ip, 443).ok()?;
+                let fd = open_tcp_nonblock(job.ifindex, job.src_ip, job.ip, 443).ok()?;
                 let hello = build_tls12_client_hello();
                 Some(ActiveProbe {
                     slot,
@@ -376,7 +405,7 @@ impl FingerprintEngine {
         if probe.rx_buf.is_empty() {
             return false;
         }
-        let Some((fp, _)) = self.cache.get_mut(&probe.ip) else {
+        let Some((fp, ..)) = self.cache.get_mut(&probe.ip) else {
             return false;
         };
         let mut changed = false;
@@ -466,7 +495,12 @@ fn open_udp_connected(server: Ipv4Addr, port: u16) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn open_tcp_nonblock(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, port: u16) -> io::Result<OwnedFd> {
+fn open_tcp_nonblock(
+    ifindex: u32,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    port: u16,
+) -> io::Result<OwnedFd> {
     // SAFETY: `socket` with `AF_INET`/`SOCK_STREAM` has no pointer preconditions.
     let raw = unsafe {
         libc::socket(
@@ -480,6 +514,25 @@ fn open_tcp_nonblock(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, port: u16) -> io::Resul
     }
     // SAFETY: `raw >= 0` is a freshly created owned file descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let index = i32::try_from(ifindex)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // SAFETY: fd is an open Linux socket. index is a live c_int with the exact
+    // length required by SO_BINDTOIFINDEX. Never connect if the kernel refuses.
+    if unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTOIFINDEX,
+            (&raw const index).cast(),
+            u32::try_from(std::mem::size_of_val(&index)).unwrap_or(4),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
 
     // Bind explicitly to the verified primary non-VIP source IP of the segment.
     let local = make_sockaddr_in(src_ip, 0);
@@ -938,13 +991,34 @@ mod tests {
         let mut eng = FingerprintEngine::default();
         let ip = Ipv4Addr::new(192, 0, 2, 10);
         let src = Ipv4Addr::new(192, 0, 2, 1);
-        eng.schedule_host(ip, src, 1000, 1_700_000_000);
+        eng.schedule_host(
+            ip,
+            src,
+            2,
+            MacAddr::new([2, 0, 0, 0, 0, 1]),
+            1000,
+            1_700_000_000,
+        );
         assert_eq!(eng.queue.len(), 4);
         // Repeat within 24h must NOT enqueue again.
-        eng.schedule_host(ip, src, 1000 + 3600, 1_700_003_600);
+        eng.schedule_host(
+            ip,
+            src,
+            2,
+            MacAddr::new([2, 0, 0, 0, 0, 1]),
+            1000 + 3600,
+            1_700_003_600,
+        );
         assert_eq!(eng.queue.len(), 4);
         // After 24h it may re-probe.
-        eng.schedule_host(ip, src, 1000 + CACHE_TTL_SEC, 1_700_086_400);
+        eng.schedule_host(
+            ip,
+            src,
+            2,
+            MacAddr::new([2, 0, 0, 0, 0, 1]),
+            1000 + CACHE_TTL_SEC,
+            1_700_086_400,
+        );
         assert_eq!(eng.queue.len(), 8);
     }
 }

@@ -106,7 +106,14 @@ impl UciSection {
 pub fn read_bounded_file(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;
     let mut text = String::new();
-    file.take(MAX_UCI_FILE_BYTES).read_to_string(&mut text)?;
+    file.take(MAX_UCI_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_UCI_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized configuration",
+        ));
+    }
     Ok(text)
 }
 
@@ -205,6 +212,11 @@ fn tokenize_uci_line(line: &str) -> Vec<String> {
                         tok.push(dc);
                     }
                 }
+            } else if c == '\\' {
+                chars.next();
+                if let Some(ch) = chars.next() {
+                    tok.push(ch);
+                }
             } else {
                 chars.next();
                 tok.push(c);
@@ -300,6 +312,13 @@ impl DaemonConfig {
             }
         }
         false
+    }
+
+    #[must_use]
+    pub fn excludes_address(&self, ip: IpAddr) -> bool {
+        self.exclude
+            .iter()
+            .any(|entry| IpCidr::parse(entry).is_some_and(|cidr| cidr.contains(ip)))
     }
 
     /// Parse `/etc/config/network-topology` text with safe defaults and hard clamping.
@@ -441,7 +460,7 @@ impl DaemonConfig {
         if self.load_limit <= 0.0 {
             out.push_str("\toption load_limit '0'\n");
         } else {
-            let _ = writeln!(out, "\toption load_limit '{:.2}'", self.load_limit);
+            let _ = writeln!(out, "\toption load_limit '{}'", self.load_limit);
         }
         let _ = writeln!(
             out,
@@ -500,6 +519,12 @@ impl DaemonConfig {
             io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent dir")
         })?;
         let rendered = self.render_uci();
+        if rendered.len() as u64 > MAX_UCI_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "oversized configuration",
+            ));
+        }
         atomic_write_bytes(parent, &target, rendered.as_bytes(), 0o640)
     }
 }
@@ -991,5 +1016,18 @@ config wireguard_wg0
         assert!(validate_alias("bad\x00name").is_none());
         assert!(validate_alias(&"a".repeat(41)).is_none());
         assert!(validate_alias(&"a".repeat(40)).is_some());
+    }
+
+    #[test]
+    fn quoted_alias_and_fractional_limit_round_trip() {
+        let mut cfg = DaemonConfig {
+            load_limit: 0.125,
+            ..DaemonConfig::default()
+        };
+        let mac = MacAddr::parse("02:00:00:00:00:01").unwrap();
+        cfg.devices.entry(mac).or_default().name = "O'Neil \\ дом".into();
+        let parsed = DaemonConfig::parse_uci(&cfg.render_uci());
+        assert_eq!(parsed.devices[&mac].name, cfg.devices[&mac].name);
+        assert_eq!(parsed.load_limit.to_bits(), cfg.load_limit.to_bits());
     }
 }

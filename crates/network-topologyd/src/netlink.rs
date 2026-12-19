@@ -292,7 +292,8 @@ pub struct NetlinkState {
 }
 
 impl NetlinkState {
-    /// Apply a decoded netlink event. Returns `true` if observable state changed.
+    /// Update raw state immediately. Only topology changes request publication.
+    /// Transitions among resolved NUD states retain their exact state for probe scheduling.
     pub fn apply(&mut self, event: NetlinkEvent) -> bool {
         match event {
             NetlinkEvent::NewLink(link) => {
@@ -327,10 +328,14 @@ impl NetlinkState {
                     return false;
                 }
                 let key = (neigh.ifindex, neigh.ip);
-                let changed = self
-                    .neighbors
-                    .get(&key)
-                    .map_or(true, |old| old.mac != neigh.mac || old.state != neigh.state);
+                let changed = self.neighbors.get(&key).map_or(true, |old| {
+                    old.mac != neigh.mac
+                        || (old.state != neigh.state
+                            && !(old.state.is_active()
+                                && neigh.state.is_active()
+                                && old.state != NeighState::Permanent
+                                && neigh.state != NeighState::Permanent))
+                });
                 self.neighbors.insert(key, neigh);
                 changed
             }
@@ -515,6 +520,9 @@ impl NetlinkMonitor {
             let before = out.len();
             let _ = parse_netlink_messages(&self.recv_buf[..len], now, out);
             count = count.saturating_add(out.len().saturating_sub(before));
+            if count >= 256 {
+                return Ok(DrainStatus::Ok { count });
+            }
         }
     }
 }
@@ -669,14 +677,35 @@ fn dump_request(
         if len == 0 {
             break;
         }
+        check_dump(&buf[..len], req_seq)?;
         events.clear();
         let done = parse_netlink_messages(&buf[..len], now, &mut events);
         for ev in events.drain(..) {
             state.apply(ev);
         }
         if done {
-            break;
+            return Ok(());
         }
+    }
+    Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+}
+
+fn check_dump(mut data: &[u8], seq: u32) -> io::Result<()> {
+    while !data.is_empty() {
+        if data.len() < NLMSG_HDR_LEN {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let kind = u16::from_ne_bytes([data[4], data[5]]);
+        let flags = u16::from_ne_bytes([data[6], data[7]]);
+        if len < NLMSG_HDR_LEN || len > data.len() || data[8..12] != seq.to_ne_bytes()
+            || flags & 0x10 != 0 // NLM_F_DUMP_INTR
+            || kind == NLMSG_ERROR
+            || (kind == NLMSG_DONE && len >= NLMSG_HDR_LEN + 4 && data[NLMSG_HDR_LEN..NLMSG_HDR_LEN+4] != [0;4])
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        data = data.get(nl_align(len)..).unwrap_or_default();
     }
     Ok(())
 }
@@ -1216,5 +1245,33 @@ mod tests {
             state.links.values().any(LinkInfo::is_loopback),
             "loopback interface must appear in live dump"
         );
+    }
+
+    #[test]
+    fn nud_churn_updates_raw_state_without_publication() {
+        let mut state = NetlinkState::default();
+        let mut entry = NeighEntry {
+            ifindex: 2,
+            ip: "192.0.2.2".parse().unwrap(),
+            mac: Some(MacAddr::new([2, 0, 0, 0, 0, 2])),
+            state: NeighState::Reachable,
+            updated_mono_sec: 1,
+        };
+        assert!(state.apply(NetlinkEvent::NewNeigh(entry.clone())));
+        for n in 0..1000 {
+            entry.state = [
+                NeighState::Stale,
+                NeighState::Delay,
+                NeighState::Probe,
+                NeighState::Reachable,
+            ][n % 4];
+            entry.updated_mono_sec += 1;
+            assert!(!state.apply(NetlinkEvent::NewNeigh(entry.clone())));
+            assert_eq!(state.neighbors[&(2, entry.ip)], entry);
+        }
+        entry.mac = Some(MacAddr::new([2, 0, 0, 0, 0, 3]));
+        assert!(state.apply(NetlinkEvent::NewNeigh(entry.clone())));
+        entry.state = NeighState::Failed;
+        assert!(state.apply(NetlinkEvent::NewNeigh(entry)));
     }
 }

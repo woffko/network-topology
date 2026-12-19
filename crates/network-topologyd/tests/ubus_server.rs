@@ -137,6 +137,20 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     )
     .expect("write kea");
 
+    // 500 synthetic leases in total, so the real wire codec must split the reply.
+    {
+        use std::io::Write as _;
+        let mut leases = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&kea_path)
+            .unwrap();
+        for n in 1..500_u16 {
+            let [hi, lo] = n.to_be_bytes();
+            writeln!(leases,
+                "198.18.{hi}.{lo},02:01:00:00:{hi:02x}:{lo:02x},,3600,4102444800,1,0,0,lab-{n},0,,0").unwrap();
+        }
+    }
+
     let listener = UnixListener::bind(&sock_path).expect("bind mock ubus");
 
     let bin = env!("CARGO_BIN_EXE_network-topologyd");
@@ -233,8 +247,8 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     let status_val = res.expect("status payload");
     assert_eq!(status_val["enabled"], Value::Bool(false));
     assert!(
-        status_val["device_count"].as_u64().unwrap_or(0) >= 1,
-        "at least our Kea test device must be present"
+        status_val["device_count"].as_u64().unwrap_or(0) >= 500,
+        "all Kea test devices must be present"
     );
     let ver = status_val["version"].as_u64().expect("version");
 
@@ -243,6 +257,27 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     assert_eq!(st, UBUS_STATUS_OK);
     let unchanged = res.expect("get unchanged");
     assert_eq!(unchanged["unchanged"], Value::Bool(true));
+
+    let (page, st) = invoke_daemon(
+        &mut s,
+        30,
+        500,
+        "get",
+        &serde_json::json!({"since":0, "cursor":0, "snapshot_version":0}),
+    );
+    assert_eq!(st, UBUS_STATUS_OK);
+    let page = page.expect("first page");
+    assert_eq!(page["version"], ver);
+    check_paging_and_since(&mut s, page, ver, child.id());
+    let (outdated, st) = invoke_daemon(
+        &mut s,
+        31,
+        500,
+        "get",
+        &serde_json::json!({"since":0, "cursor":1, "snapshot_version":ver + 1}),
+    );
+    assert_eq!(st, UBUS_STATUS_OK);
+    assert_eq!(outdated.expect("restart")["restart"], true);
 
     // 3. set_alias rejects control chars and invalid kind
     let (_, st_bad_name) = invoke_daemon(
@@ -317,5 +352,60 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
         "dirty warm-start snapshot flushed on shutdown"
     );
 
+    let bytes = state_path.metadata().unwrap().len();
+    assert!(bytes <= 384 * 1024);
+    eprintln!("warm file {bytes} bytes");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_paging_and_since(s: &mut UnixStream, mut page: Value, version: u64, pid: u32) {
+    let mut devices = std::collections::BTreeSet::new();
+    let mut pages = 0;
+    for seq in 100..130 {
+        pages += 1;
+        assert_eq!(page["version"], version);
+        for d in page["devices"].as_array().unwrap() {
+            assert!(devices.insert(d["mac"].as_str().unwrap().to_owned()));
+        }
+        let Some(next) = page["next_cursor"].as_u64() else {
+            break;
+        };
+        let (reply, st) = invoke_daemon(
+            s,
+            seq,
+            500,
+            "get",
+            &serde_json::json!({
+                "since":0, "cursor":next, "snapshot_version":version
+            }),
+        );
+        assert_eq!(st, UBUS_STATUS_OK);
+        page = reply.unwrap();
+    }
+    assert!(pages > 1 && page["next_cursor"].is_null());
+    assert!(devices.len() >= 500);
+    let mut times = Vec::new();
+    for seq in 200..300 {
+        let start = std::time::Instant::now();
+        let (reply, st) = invoke_daemon(s, seq, 500, "get", &serde_json::json!({"since":version}));
+        times.push(start.elapsed().as_micros());
+        assert_eq!(st, UBUS_STATUS_OK);
+        assert_eq!(reply.unwrap()["unchanged"], true);
+    }
+    times.sort_unstable();
+    eprintln!(
+        "{} devices, {pages} pages, unchanged round trip (us) p50={} p95={} max={}",
+        devices.len(),
+        times[49],
+        times[94],
+        times[99]
+    );
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status
+            .lines()
+            .filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:"))
+        {
+            eprintln!("{line}");
+        }
+    }
 }

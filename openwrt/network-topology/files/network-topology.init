@@ -13,90 +13,109 @@ CFG_DIR=/etc/network-topology
 CFG_REAL=/etc/network-topology/network-topology
 CFG_LINK=/etc/config/network-topology
 
-stage_ro_file() {
-	local src="$1"
-	local name="$2"
-	local filter_secrets="$3"
-	local tmp="$RO_DIR/.${name}.tmp.$$"
+# Re-encode only fields consumed by ntopo. UCI has already removed comments,
+# decoded quoting and separated lists. Never copy a raw configuration line.
+project_section() {
+	local section="$1" kind keys key value
+	config_get kind "$section" TYPE
+	case "$source_name/$kind" in
+		firewall/zone) keys="name network masq" ;;
+		dhcp/dnsmasq) keys="leasefile" ;;
+		dhcp/host) keys="name mac ip dns" ;;
+		ha-cluster/ha-cluster) keys="enabled role peer_address" ;;
+		ha-cluster/peer) keys="address" ;;
+		ha-cluster/vrrp) keys="virtual_ip" ;;
+		network/wireguard_*) keys="description public_key allowed_ips" ;;
+		*) return 0 ;;
+	esac
+	case "$kind" in *[!A-Za-z0-9_-]*) return 1 ;; esac
+	printf "config %s\n" "$kind" || return 1
+	for key in $keys; do
+		config_get value "$section" "$key"
+		if [ "$kind/$key" = zone/name ] && [ -z "$value" ]; then
+			value="$section"
+		fi
+		[ -n "$value" ] || continue
+		# Never allow a quoted field to introduce another UCI directive.
+		case "$value" in
+			*"'"*|*'
+'*) case "$key" in description|name) [ "$kind" != zone ] && continue ;; esac
+				return 1 ;;
+		esac
+		printf "\toption %s '%s'\n" "$key" "$value" || return 1
+	done
+	return 0
+}
 
-	if [ ! -f "$src" ]; then
+write_projection() (
+	local source_name="$1" section
+	NO_EXPORT=1
+	LOAD_STATE=
+	config_load "$source_name" || return 1
+	for section in $CONFIG_SECTIONS; do
+		project_section "$section" || return 1
+	done
+)
+
+stage_ro_file() {
+	local src="$1" name="$2" tmp="$RO_DIR/.2.tmp.$$"
+	if [ ! -f "/etc/config/$src" ]; then
 		rm -f "$RO_DIR/$name"
 		return
 	fi
-
-	if [ "$filter_secrets" = "1" ]; then
-		# Strip any secret/password/key/auth/token lines before exposing to ntopo.
-		grep -viE '^[[:space:]]*(option|list)[[:space:]]+[^[:space:]]*(secret|pass|key|psk|token|cred|auth)' \
-			"$src" > "$tmp" 2>/dev/null || : > "$tmp"
-	else
-		cp -f "$src" "$tmp"
-	fi
-	chown root:ntopo "$tmp"
-	chmod 0640 "$tmp"
-	mv -f "$tmp" "$RO_DIR/$name"
+	(umask 077; write_projection "$src" > "$tmp") &&
+		chown root:ntopo "$tmp" && chmod 0640 "$tmp" &&
+		mv -f "$tmp" "$RO_DIR/$name" && return 0
+	rm -f "$tmp"
+	return 1
 }
 
 stage_ro_uci() {
-	mkdir -p "$RO_DIR"
-	chown root:ntopo "$RO_DIR"
-	chmod 0750 "$RO_DIR"
-
-	# Atomically stage read-only copies of 0600 root:root OpenWrt UCI configs
-	# needed for firewall zone classification, static DHCP hosts, and non-secret
-	# HA VIP metadata. Staging via temp file + chown/chmod + mv avoids any
-	# inotify race against a running daemon.
-	stage_ro_file /etc/config/firewall firewall 0
-	stage_ro_file /etc/config/dhcp dhcp 0
-	stage_ro_file /etc/config/ha-cluster ha-cluster 1
-	stage_ro_wg
-}
-
-stage_ro_wg() {
-	local tmp="$RO_DIR/.network-wg.tmp.$$"
-	if [ ! -f /etc/config/network ]; then
-		rm -f "$RO_DIR/network-wg"
-		return
-	fi
-	# Extract ONLY public WireGuard peer metadata (description, public_key, allowed_ips).
-	# Never copy private_key, preshared_key, endpoint_host, or PPPoE/interface credentials.
-	awk '
-		/^[[:space:]]*config[[:space:]]+wireguard_/ { in_wg = 1; print; next }
-		/^[[:space:]]*config[[:space:]]+/ { in_wg = 0; next }
-		in_wg && /^[[:space:]]*(option|list)[[:space:]]+(description|public_key|allowed_ips)[[:space:]]+/ { print }
-	' /etc/config/network > "$tmp" 2>/dev/null || : > "$tmp"
-	chown root:ntopo "$tmp"
-	chmod 0640 "$tmp"
-	mv -f "$tmp" "$RO_DIR/network-wg"
+	mkdir -p "$RO_DIR" && chown root:ntopo "$RO_DIR" && chmod 0750 "$RO_DIR" || return 1
+	stage_ro_file firewall firewall &&
+		stage_ro_file dhcp dhcp &&
+		stage_ro_file ha-cluster ha-cluster &&
+		stage_ro_file network network-wg
 }
 
 prepare_storage() {
-	mkdir -p "$STATE_DIR"
-	chown ntopo:ntopo "$STATE_DIR"
-	chmod 0750 "$STATE_DIR"
+	mkdir -p "$STATE_DIR" && chown ntopo:ntopo "$STATE_DIR" && chmod 0750 "$STATE_DIR" || return 1
 
-	stage_ro_uci
+	stage_ro_uci || return 1
 
 	# Keep /etc/config/ owned by root:root; allow ntopo to atomically rename
 	# only inside its dedicated /etc/network-topology directory.
-	mkdir -p "$CFG_DIR"
-	chown ntopo:ntopo "$CFG_DIR"
-	chmod 0750 "$CFG_DIR"
+	mkdir -p "$CFG_DIR" && chown ntopo:ntopo "$CFG_DIR" && chmod 0750 "$CFG_DIR" || return 1
 
-	if [ -f "$CFG_LINK" ] && [ ! -L "$CFG_LINK" ]; then
-		mv -f "$CFG_LINK" "$CFG_REAL"
-		ln -s "$CFG_REAL" "$CFG_LINK"
-	elif [ ! -e "$CFG_REAL" ]; then
-		touch "$CFG_REAL"
-		ln -sf "$CFG_REAL" "$CFG_LINK"
-	elif [ ! -L "$CFG_LINK" ]; then
-		ln -sf "$CFG_REAL" "$CFG_LINK"
+	[ ! -L "$CFG_REAL" ] || return 1
+	if [ -L "$CFG_LINK" ]; then
+		[ "$(readlink "$CFG_LINK")" = "$CFG_REAL" ] || return 1
+		[ -f "$CFG_REAL" ] || return 1
+	else
+		if [ -f "$CFG_LINK" ]; then
+			if [ -f "$CFG_REAL" ]; then
+				# Keep the existing writable configuration on reinstall.
+				# Preserve a differing incoming file for explicit reconciliation.
+				[ ! -L "$CFG_REAL.incoming" ] || return 1
+				if [ ! -e "$CFG_REAL.incoming" ]; then
+					mv "$CFG_LINK" "$CFG_REAL.incoming" || return 1
+				elif [ -f "$CFG_REAL.incoming" ] && cmp -s "$CFG_LINK" "$CFG_REAL.incoming"; then
+					rm -f "$CFG_LINK" || return 1
+				else
+					return 1
+				fi
+			else
+				mv "$CFG_LINK" "$CFG_REAL" || return 1
+			fi
+		fi
+		[ -f "$CFG_REAL" ] || return 1
+		ln -s "$CFG_REAL" "$CFG_LINK" || return 1
 	fi
-	chown ntopo:ntopo "$CFG_REAL"
-	chmod 0640 "$CFG_REAL"
+	chown ntopo:ntopo "$CFG_REAL" && chmod 0640 "$CFG_REAL"
 }
 
 start_service() {
-	prepare_storage
+	prepare_storage || return 1
 
 	procd_open_instance network-topologyd
 	procd_set_param command "$PROG" \

@@ -34,8 +34,8 @@ const MAX_ADDRS_PER_DEVICE: usize = 32;
 /// Minimum interval between `/tmp/network-topology/state.json` snapshot writes (seconds).
 pub const SNAPSHOT_MIN_INTERVAL_SEC: u64 = 60;
 
-/// Hard size limit for `/tmp/network-topology/state.json` (1 MiB).
-const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+/// Leave room for both versions during atomic replacement in tmpfs.
+const MAX_SNAPSHOT_BYTES: usize = 384 * 1024;
 
 /// Current active scan state reported in `status` and `get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +157,15 @@ pub struct DeviceView {
     pub mac: MacAddr,
     pub locally_administered: bool,
     pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_source: Option<String>,
+
     pub alias: String,
     pub hostname: String,
     pub kind: String,
@@ -245,6 +254,61 @@ pub struct WarmStartFile {
     pub saved_at: u64,
     pub history: BTreeMap<MacAddr, DeviceTimestamps>,
     pub content: TopologyContent,
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    schema_version: u32,
+    version: u64,
+    saved_at: u64,
+    history: &'a BTreeMap<MacAddr, DeviceTimestamps>,
+    content: &'a TopologyContent,
+}
+
+/// A single cursor spans all arrays in wire order. Measure each row before
+/// retaining it so a large model does not need a second complete JSON tree.
+struct Page {
+    skip: usize,
+    count: usize,
+    bytes: usize,
+    limit: usize,
+    full: bool,
+}
+
+impl Page {
+    fn append<T: Serialize>(
+        &mut self,
+        map: &mut Map<String, Value>,
+        key: &str,
+        items: &[T],
+    ) -> Option<()> {
+        let start = items.len().min(self.skip);
+        self.skip -= start;
+        let mut rows = Vec::new();
+        for row in &items[start..] {
+            if self.full {
+                break;
+            }
+            let value = serde_json::to_value(row).ok()?;
+            let mut blob = crate::ubus::BlobBuilder::new();
+            blob.put_json_value("", &value, 1);
+            let bytes = blob.into_bytes().len();
+            if self.bytes + bytes > self.limit {
+                if self.count == 0 && bytes < crate::ubus::UBUS_MAX_MSGLEN - 4096 {
+                    // A single large interface (e.g. WireGuard) can occupy its own page.
+                    self.full = true;
+                } else {
+                    self.full = true;
+                    break;
+                }
+            }
+            self.bytes += bytes;
+            rows.push(value);
+            self.count += 1;
+        }
+        map.insert(key.into(), Value::Array(rows));
+        Some(())
+    }
 }
 
 /// Inputs required to rebuild the topology snapshot.
@@ -369,12 +433,22 @@ impl ModelCache {
         since: Option<u64>,
         status: &SnapshotStatus,
     ) -> Map<String, Value> {
+        self.get_page(since, status, None).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn get_page(
+        &self,
+        since: Option<u64>,
+        status: &SnapshotStatus,
+        cursor: Option<usize>,
+    ) -> Option<Map<String, Value>> {
         let mut map = Map::new();
         if let Some(s) = since {
             if s > 0 && s == self.version {
                 map.insert("unchanged".to_owned(), Value::Bool(true));
                 map.insert("version".to_owned(), Value::from(self.version));
-                return map;
+                return Some(map);
             }
         }
 
@@ -386,39 +460,41 @@ impl ModelCache {
             "status".to_owned(),
             serde_json::to_value(status).unwrap_or(Value::Null),
         );
-        map.insert(
-            "uplinks".to_owned(),
-            serde_json::to_value(&self.content.uplinks).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "nodes".to_owned(),
-            serde_json::to_value(&self.content.nodes).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "segments".to_owned(),
-            serde_json::to_value(&self.content.segments).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "devices".to_owned(),
-            serde_json::to_value(&self.content.devices).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "findings".to_owned(),
-            serde_json::to_value(&self.content.findings).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "access_points".to_owned(),
-            serde_json::to_value(&self.content.access_points).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "wireguard".to_owned(),
-            serde_json::to_value(&self.content.wireguard).unwrap_or(Value::Array(Vec::new())),
-        );
-        map.insert(
-            "lldp_neighbors".to_owned(),
-            serde_json::to_value(&self.content.lldp_neighbors).unwrap_or(Value::Array(Vec::new())),
-        );
-        map
+        let offset = cursor.unwrap_or_default();
+        let mut page = Page {
+            skip: offset,
+            count: 0,
+            bytes: 0,
+            limit: if cursor.is_some() {
+                192 * 1024
+            } else {
+                crate::ubus::UBUS_MAX_MSGLEN - 4096
+            },
+            full: false,
+        };
+        let c = &self.content;
+        page.append(&mut map, "uplinks", &c.uplinks)?;
+        page.append(&mut map, "nodes", &c.nodes)?;
+        page.append(&mut map, "segments", &c.segments)?;
+        page.append(&mut map, "access_points", &c.access_points)?;
+        page.append(&mut map, "wireguard", &c.wireguard)?;
+        page.append(&mut map, "lldp_neighbors", &c.lldp_neighbors)?;
+        page.append(&mut map, "devices", &c.devices)?;
+        page.append(&mut map, "findings", &c.findings)?;
+        if page.skip > 0 || (page.full && (cursor.is_none() || page.count == 0)) {
+            return None;
+        }
+        if cursor.is_some() {
+            map.insert(
+                "next_cursor".into(),
+                if page.full {
+                    Value::from(offset + page.count)
+                } else {
+                    Value::Null
+                },
+            );
+        }
+        Some(map)
     }
 
     /// Flush warm-start snapshot to `path` (e.g. `/tmp/network-topology/state.json`)
@@ -440,21 +516,25 @@ impl ModelCache {
             return Ok(false);
         }
 
-        let payload = WarmStartFile {
+        // Keep history even when the optional warm UI snapshot does not fit.
+        // Leave space for the previous file during atomic replacement.
+        let empty = TopologyContent::default();
+        let mut payload = Snapshot {
             schema_version: SCHEMA_VERSION,
             version: self.version,
             saved_at: now_epoch,
-            history: self.history.clone(),
-            content: self.content.clone(),
+            history: &self.history,
+            content: &self.content,
         };
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "state.json exceeds 1 MiB budget",
-            ));
+        let mut bytes = vec![0; MAX_SNAPSHOT_BYTES];
+        let mut writer = io::Cursor::new(bytes.as_mut_slice());
+        if serde_json::to_writer(&mut writer, &payload).is_err() {
+            writer.set_position(0);
+            payload.content = &empty;
+            serde_json::to_writer(&mut writer, &payload).map_err(io::Error::other)?;
         }
+        let len = usize::try_from(writer.position()).map_err(io::Error::other)?;
+        bytes.truncate(len);
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "snapshot path has no parent")
         })?;
@@ -631,6 +711,9 @@ fn fold_arp_observations(
         if inputs.ha.is_infrastructure_ip(ip, local_ips) || !obs.mac.is_usable_unicast() {
             continue;
         }
+        if active_ip_to_mac.get(&ip).is_some_and(|mac| *mac != obs.mac) {
+            continue;
+        }
         active_ip_to_mac.insert(ip, obs.mac);
         let dev_name = inputs.netlink.link_name(obs.ifindex).map(str::to_owned);
         let entry = accums.entry(obs.mac).or_default();
@@ -794,7 +877,7 @@ fn finalize_devices(
             .values()
             .map(|a| a.last_seen)
             .max()
-            .unwrap_or(inputs.now_epoch);
+            .unwrap_or(ts.last_seen);
         ts.last_seen = ts.last_seen.max(latest);
         if ts.first_seen == 0 {
             ts.first_seen = ts.last_seen;
@@ -858,7 +941,7 @@ fn finalize_devices(
             addresses
                 .iter()
                 .filter_map(|a| a.ip.parse::<IpAddr>().ok())
-                .find_map(|ip| eng.get(ip).cloned())
+                .find_map(|ip| eng.get(ip, mac, inputs.now_epoch).cloned())
         });
         let mut hostname = accum.hostname;
         if hostname.is_empty() {
@@ -874,7 +957,12 @@ fn finalize_devices(
             sources.insert("fingerprint".to_owned());
         }
 
-        devices.push(DeviceView {
+        let mut device = DeviceView {
+            inferred_kind: None,
+            kind_source: None,
+            kind_confidence: None,
+            vendor_source: None,
+
             mac,
             locally_administered: mac.is_locally_administered(),
             vendor,
@@ -890,7 +978,15 @@ fn finalize_devices(
             wifi,
             lldp,
             fingerprint,
-        });
+        };
+        crate::identify::classify(
+            &mut device,
+            inputs.access_points,
+            inputs.lldp_neighbors,
+            inputs.cfg.source_oui,
+            accum.hostname_prio == 2,
+        );
+        devices.push(device);
     }
 
     if devices.len() > MAX_DEVICES {
@@ -903,7 +999,7 @@ fn finalize_devices(
     }
     devices.sort_by_key(|d| d.mac);
 
-    if history.len() > MAX_DEVICES * 2 {
+    if history.len() > MAX_DEVICES {
         let mut by_age: Vec<(u64, MacAddr)> =
             history.iter().map(|(&m, t)| (t.last_seen, m)).collect();
         by_age.sort_unstable();
@@ -972,15 +1068,11 @@ fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> 
     });
 
     for peer in &inputs.ha.peers {
-        let peer_role = match inputs.ha.role {
-            HaRole::Master => HaRole::Backup,
-            HaRole::Backup => HaRole::Master,
-            _ => HaRole::Unknown,
-        };
+        // A local role alone says nothing about a peer during failover.
         nodes.push(NodeView {
             id: format!("peer:{}", peer.address),
             hostname: peer.name.clone(),
-            role: peer_role,
+            role: HaRole::Unknown,
             is_local: false,
             online: peer.online,
             addresses: vec![peer.address.to_string()],
@@ -994,6 +1086,7 @@ fn build_segments(inputs: &BuildInputs<'_>) -> (Vec<SegmentView>, Vec<SegmentLoo
     let mut segments = Vec::new();
     let mut lookups = Vec::new();
     let ctx = ProbeContext {
+        interfaces: inputs.netifd,
         zone_map: inputs.zone_map,
         has_firewall_zones: inputs.has_firewall_zones,
         cfg: inputs.cfg,
@@ -1044,6 +1137,9 @@ fn append_interface_segments(
                 SegmentEligibility::Eligible { .. } => (true, None),
                 SegmentEligibility::Skip(reason) => (false, Some(reason.as_str().to_owned())),
             };
+        if lookups.iter().any(|entry| entry.id == id) {
+            continue;
+        }
         lookups.push(SegmentLookup {
             id: id.clone(),
             device: dev_name.to_owned(),
@@ -1071,6 +1167,9 @@ fn append_interface_segments(
 
     for v6 in &iface.ipv6_addrs {
         let id = format!("{}:{}", iface.name, v6.cidr);
+        if lookups.iter().any(|entry| entry.id == id) {
+            continue;
+        }
         lookups.push(SegmentLookup {
             id: id.clone(),
             device: dev_name.to_owned(),
@@ -1104,19 +1203,26 @@ fn append_interface_segments(
 }
 
 fn match_segment_id(ip: IpAddr, device: Option<&str>, lookups: &[SegmentLookup]) -> Option<String> {
-    // Prefer matching both CIDR and Linux device, then fall back to CIDR-only.
-    if let Some(dev) = device {
-        if let Some(s) = lookups
-            .iter()
-            .find(|s| s.device == dev && s.cidr.contains(ip))
-        {
-            return Some(s.id.clone());
+    let mut best: Option<(&SegmentLookup, u8)> = None;
+    let mut ambiguous = false;
+    for segment in lookups {
+        if device.is_some_and(|dev| dev != segment.device) || !segment.cidr.contains(ip) {
+            continue;
+        }
+        let length = match segment.cidr {
+            IpCidr::V4(v) => v.prefix_len(),
+            IpCidr::V6(v) => v.prefix_len(),
+        };
+        match best {
+            Some((other, n)) if n == length => ambiguous |= segment.id != other.id,
+            Some((_, n)) if n > length => (),
+            _ => {
+                best = Some((segment, length));
+                ambiguous = false;
+            }
         }
     }
-    lookups
-        .iter()
-        .find(|s| s.cidr.contains(ip))
-        .map(|s| s.id.clone())
+    best.filter(|_| !ambiguous).map(|(seg, _)| seg.id.clone())
 }
 
 fn build_findings(
@@ -1275,6 +1381,31 @@ mod tests {
     use crate::types::Ipv4Cidr;
     use crate::uci::StaticHost;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn segment_match_is_scoped_and_unambiguous() {
+        let segment = |name: &str, dev: &str, net| SegmentLookup {
+            id: name.to_owned(),
+            device: dev.to_owned(),
+            cidr: IpCidr::parse(net).unwrap(),
+        };
+        let ip = "2001:db8:1::1".parse().unwrap();
+        let mut items = vec![
+            segment("cover", "a", "2001:db8::/32"),
+            segment("specific", "a", "2001:db8:1::/64"),
+        ];
+        assert_eq!(
+            match_segment_id(ip, None, &items).as_deref(),
+            Some("specific")
+        );
+        items.push(segment("second", "b", "2001:db8:1::/64"));
+        assert_eq!(match_segment_id(ip, None, &items), None);
+        assert_eq!(
+            match_segment_id(ip, Some("b"), &items).as_deref(),
+            Some("second")
+        );
+        assert_eq!(match_segment_id(ip, Some("c"), &items), None);
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -1503,5 +1634,61 @@ mod tests {
         assert_eq!(loaded.version(), cache.version());
         assert_eq!(loaded.content().devices.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_pages_reassemble_in_order_and_keep_unchanged_small() {
+        let mut cache = ModelCache::new();
+        let findings = (0..3000)
+            .map(|i| FindingView {
+                kind: "new_device".into(),
+                severity: "info".into(),
+                mac: None,
+                expected_mac: None,
+                ip: None,
+                expected_ip: None,
+                hostname: None,
+                segment_id: None,
+                locally_administered: false,
+                detail: format!("{i} {}", "x".repeat(280)),
+            })
+            .collect();
+        cache.replace_content_for_test(
+            TopologyContent {
+                findings,
+                ..TopologyContent::default()
+            },
+            1,
+        );
+        let status = SnapshotStatus {
+            enabled: true,
+            ha_role: HaRole::Standalone,
+            scan_state: ScanState::Idle,
+            last_scan_start: None,
+            last_scan_end: None,
+        };
+        assert!(cache.get_page(None, &status, None).is_none());
+        let mut offset = 0;
+        loop {
+            let page = cache.get_page(None, &status, Some(offset)).unwrap();
+            let rows = page["findings"].as_array().unwrap();
+            assert!(rows[0]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{offset} ")));
+            offset += rows.len();
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            assert_eq!(page["next_cursor"], offset);
+        }
+        assert_eq!(offset, 3000);
+        assert_eq!(
+            cache
+                .get_page(Some(cache.version()), &status, Some(0))
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

@@ -81,6 +81,7 @@ pub enum SegmentEligibility {
 
 /// Shared immutable inputs for evaluating segment eligibility and building probe plans.
 pub struct ProbeContext<'a> {
+    pub interfaces: &'a [NetifdInterface],
     pub zone_map: &'a BTreeMap<String, ZoneAssignment>,
     pub has_firewall_zones: bool,
     pub cfg: &'a DaemonConfig,
@@ -102,13 +103,20 @@ pub fn evaluate_ipv4_segment(
     }
 
     let zone_name = ctx.zone_map.get(&iface.name).map(|z| z.zone_name.as_str());
-    if ctx.has_firewall_zones && zone_name.is_none() {
+    if !ctx.has_firewall_zones || zone_name.is_none() {
         return SegmentEligibility::Skip(ProbeSkipReason::NoFirewallZone);
     }
 
     let Some(dev_name) = iface.effective_device() else {
         return SegmentEligibility::Skip(ProbeSkipReason::InterfaceDown);
     };
+
+    // A LAN alias on a WAN link must not reopen that device for active traffic.
+    if ctx.interfaces.iter().any(|other| {
+        other.effective_device() == Some(dev_name) && is_interface_wan(&other.name, ctx.zone_map)
+    }) {
+        return SegmentEligibility::Skip(ProbeSkipReason::WanZone);
+    }
 
     if ctx
         .cfg
@@ -193,7 +201,10 @@ pub fn build_probe_plans(
 
             hosts.retain(|&ip| {
                 let ip_addr = IpAddr::V4(ip);
-                if ip == src_ip || ctx.ha.is_infrastructure_ip(ip_addr, &local_ips) {
+                if ip == src_ip
+                    || ctx.cfg.excludes_address(ip_addr)
+                    || ctx.ha.is_infrastructure_ip(ip_addr, &local_ips)
+                {
                     return false;
                 }
                 // Skip addresses already REACHABLE/STALE in kernel neighbor table newer than `interval`.
@@ -364,9 +375,14 @@ impl ProbeScheduler {
                     // Positive jitter (0..=15% of gap) prevents lockstep bursts and never exceeds pps cap.
                     let iface_jitter = jitter_ms(&mut self.rng, self.per_iface_min_gap_ms);
                     let global_jitter = jitter_ms(&mut self.rng, self.global_min_gap_ms);
-                    q.next_allowed_ms = now_ms
+                    let next_allowed = now_ms
                         .saturating_add(self.per_iface_min_gap_ms)
                         .saturating_add(iface_jitter);
+                    for queue in &mut self.queues {
+                        if queue.ifindex == task.ifindex {
+                            queue.next_allowed_ms = next_allowed;
+                        }
+                    }
                     self.next_global_ms = now_ms
                         .saturating_add(self.global_min_gap_ms)
                         .saturating_add(global_jitter);
@@ -620,7 +636,7 @@ impl Icmpv4Socket {
         src_ip: Ipv4Addr,
         ifindex: u32,
         target_ip: Ipv4Addr,
-    ) -> io::Result<()> {
+    ) -> io::Result<u16> {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let pkt = build_icmpv4_echo(self.ident, seq);
@@ -643,7 +659,11 @@ impl Icmpv4Socket {
         // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure size arithmetic over `u32`.
         let cmsg_space_u32 = unsafe { libc::CMSG_SPACE(pktinfo_size) };
         let cmsg_len_u32 = unsafe { libc::CMSG_LEN(pktinfo_size) };
-        let mut cmsg_buf = vec![0u8; (cmsg_space_u32 as usize).max(64)];
+        // cmsghdr requires native word alignment on Linux, including 32-bit musl.
+        let mut cmsg_buf = [0usize; 16];
+        if cmsg_space_u32 as usize > std::mem::size_of_val(&cmsg_buf) || ifindex == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
 
         // SAFETY: `libc::msghdr` is a C POD struct; all-zero initialization is valid.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -664,7 +684,10 @@ impl Icmpv4Socket {
         // SAFETY: `msg` has a valid `msg_control` buffer sized with `CMSG_SPACE(sizeof(in_pktinfo))`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            if !cmsg.is_null() {
+            if cmsg.is_null() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            {
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
                 #[cfg(target_env = "musl")]
@@ -695,12 +718,12 @@ impl Icmpv4Socket {
         if sent < 0 {
             Err(io::Error::last_os_error())
         } else {
-            Ok(())
+            Ok(seq)
         }
     }
 
     /// Drain incoming `ICMPv4` Echo Replies matching our `ident`, pushing responder addresses into `out`.
-    pub fn drain_replies(&self, out: &mut Vec<Ipv4Addr>) -> io::Result<()> {
+    pub fn drain_replies(&self, out: &mut Vec<(Ipv4Addr, u16)>) -> io::Result<()> {
         let mut buf = [0u8; 256];
         for _ in 0..128 {
             // SAFETY: `self.fd` is valid and `buf` is valid writable memory.
@@ -724,7 +747,8 @@ impl Icmpv4Socket {
             }
             let len = usize::try_from(n).unwrap_or(0);
             if let Some(ip) = parse_icmpv4_echo_reply(&buf[..len], self.ident) {
-                out.push(ip);
+                let offset = usize::from(buf[0] & 15) * 4 + 6;
+                out.push((ip, u16::from_be_bytes([buf[offset], buf[offset + 1]])));
             }
         }
         Ok(())
@@ -801,7 +825,7 @@ pub fn send_ipv6_all_nodes_echo(ifindex: u32) -> io::Result<()> {
 
     let mcast_if = i32::try_from(ifindex).unwrap_or(0);
     // SAFETY: `fd` is valid and `mcast_if` is a valid `c_int`.
-    let _ = unsafe {
+    let rc = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::IPPROTO_IPV6,
@@ -811,6 +835,9 @@ pub fn send_ipv6_all_nodes_echo(ifindex: u32) -> io::Result<()> {
         )
     };
 
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
     let all_nodes: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     // SAFETY: `libc::sockaddr_in6` is a C POD struct; all-zero initialization is valid.
     let mut dst: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -937,11 +964,31 @@ mod tests {
     }
 
     #[test]
+    fn subnets_share_a_single_interface_budget() {
+        let plan = |octet: u8| SegmentProbePlan {
+            ifindex: 10,
+            interface: "lan".into(),
+            device: "br-lan".into(),
+            segment_id: octet.to_string(),
+            src_mac: MacAddr::new([2, 0, 0, 0, 0, 1]),
+            src_ip: Ipv4Addr::new(192, 0, octet, 1),
+            cidr: Ipv4Cidr::new(Ipv4Addr::new(192, 0, octet, 1), 24).unwrap(),
+            targets: vec![Ipv4Addr::new(192, 0, octet, 2)],
+        };
+        let mut scheduler =
+            ProbeScheduler::new(vec![plan(2), plan(3)], 10, 20, 0, SplitMix64::new(1));
+        assert!(scheduler.poll_next(0).is_ok());
+        assert!(scheduler.poll_next(99).is_err());
+        assert!(scheduler.poll_next(120).is_ok());
+    }
+
+    #[test]
     fn wan_and_vip_are_never_probed() {
         let nl = sample_netlink();
         let (zones, ha) = sample_zones_and_ha(&nl);
         let cfg = DaemonConfig::default();
         let ctx = ProbeContext {
+            interfaces: &[],
             zone_map: &zones,
             has_firewall_zones: true,
             cfg: &cfg,
@@ -1018,6 +1065,7 @@ mod tests {
         let (zones, ha) = sample_zones_and_ha(&nl);
         let cfg = DaemonConfig::default();
         let ctx = ProbeContext {
+            interfaces: &[],
             zone_map: &zones,
             has_firewall_zones: true,
             cfg: &cfg,
@@ -1041,6 +1089,21 @@ mod tests {
             gateway_v6: None,
         };
         let mut rng = SplitMix64::new(7);
+        let mut other = lan.clone();
+        other.name = "wan".into();
+        let alias = ProbeContext {
+            interfaces: &[other],
+            ..ctx
+        };
+        let missing = ProbeContext {
+            has_firewall_zones: false,
+            ..ctx
+        };
+        for unsafe_ctx in [&alias, &missing] {
+            assert!(
+                build_probe_plans(std::slice::from_ref(&lan), unsafe_ctx, 100, &mut rng).is_empty()
+            );
+        }
         let plans = build_probe_plans(&[lan], &ctx, 100, &mut rng);
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].src_ip, Ipv4Addr::new(192, 0, 2, 1));

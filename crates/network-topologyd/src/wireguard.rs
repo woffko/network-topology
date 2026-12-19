@@ -60,6 +60,8 @@ const ACTIVE_HANDSHAKE_WINDOW_SEC: u64 = 180;
 /// Public-only view of one `WireGuard` peer (never contains private/preshared keys or external endpoint).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireguardPeerView {
+    // Keep the v1 field empty, including after loading an older warm snapshot.
+    #[serde(skip_deserializing)]
     pub public_key_prefix: String,
     pub description: String,
     pub allowed_ips: Vec<String>,
@@ -73,6 +75,8 @@ pub struct WireguardPeerView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireguardInterfaceView {
     pub interface: String,
+    #[serde(default)]
+    pub runtime_available: bool,
     pub listen_port: Option<u16>,
     pub peers: Vec<WireguardPeerView>,
 }
@@ -160,7 +164,7 @@ pub fn merge_wireguard_state(
                 hs > 0 && now_epoch.saturating_sub(hs) <= ACTIVE_HANDSHAKE_WINDOW_SEC
             });
             peers.push(WireguardPeerView {
-                public_key_prefix: key_prefix(&p.public_key_b64),
+                public_key_prefix: String::new(),
                 description,
                 allowed_ips,
                 last_handshake_epoch: p.last_handshake_epoch.filter(|&v| v > 0),
@@ -172,11 +176,12 @@ pub fn merge_wireguard_state(
         peers.sort_by(|a, b| {
             a.description
                 .cmp(&b.description)
-                .then_with(|| a.public_key_prefix.cmp(&b.public_key_prefix))
+                .then_with(|| a.allowed_ips.cmp(&b.allowed_ips))
         });
         by_iface.insert(
             dev.ifname.clone(),
             WireguardInterfaceView {
+                runtime_available: true,
                 interface: dev.ifname.clone(),
                 listen_port: dev.listen_port,
                 peers,
@@ -198,7 +203,7 @@ pub fn merge_wireguard_state(
             if let Some(list) = uci_by_iface.get(ifname) {
                 for u in list.iter().take(MAX_WG_PEERS) {
                     peers.push(WireguardPeerView {
-                        public_key_prefix: key_prefix(&u.public_key),
+                        public_key_prefix: String::new(),
                         description: u.description.clone(),
                         allowed_ips: u.allowed_ips.clone(),
                         last_handshake_epoch: None,
@@ -211,9 +216,10 @@ pub fn merge_wireguard_state(
             peers.sort_by(|a, b| {
                 a.description
                     .cmp(&b.description)
-                    .then_with(|| a.public_key_prefix.cmp(&b.public_key_prefix))
+                    .then_with(|| a.allowed_ips.cmp(&b.allowed_ips))
             });
             WireguardInterfaceView {
+                runtime_available: false,
                 interface: ifname.to_owned(),
                 listen_port: None,
                 peers,
@@ -222,15 +228,6 @@ pub fn merge_wireguard_state(
     }
 
     by_iface.into_values().collect()
-}
-
-fn key_prefix(b64: &str) -> String {
-    let clean: String = b64
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
-        .take(8)
-        .collect();
-    clean
 }
 
 fn open_genl_socket() -> io::Result<OwnedFd> {

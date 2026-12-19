@@ -95,7 +95,9 @@ config wireguard_wg0
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].interface, "wg0");
     assert_eq!(views[0].peers[0].description, "branch-office");
-    assert_eq!(views[0].peers[0].public_key_prefix, "AAAAAAAA");
+    assert!(views[0].peers[0].public_key_prefix.is_empty());
+    assert!(!views[0].runtime_available);
+    assert!(!serde_json::to_string(&views).unwrap().contains("AAAAAAAA"));
     let json_text = serde_json::to_string(&views).expect("serialize");
     for secret in [
         "PRIV_KEY_SECRET",
