@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Read-only `OpenWrt` UCI parser (strictly allowlisted keys; never reads secrets)
+//! and atomic writer for `/etc/config/network-topology`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use crate::types::{sanitize_label, IpCidr, MacAddr};
+
+/// Hard read cap for any UCI config file (1 MiB).
+const MAX_UCI_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum alias length in Unicode scalar values.
+pub const MAX_ALIAS_CHARS: usize = 40;
+
+/// Fixed allowlist of device kinds accepted by `set_alias` and UCI `config device`.
+pub const ALLOWED_DEVICE_KINDS: [&str; 19] = [
+    "unknown",
+    "router",
+    "switch",
+    "ap",
+    "server",
+    "nas",
+    "vm",
+    "pc",
+    "laptop",
+    "phone",
+    "tablet",
+    "printer",
+    "iot",
+    "tv",
+    "camera",
+    "ups",
+    "kvm",
+    "phone_voip",
+    "other",
+];
+
+/// Validate a device kind string (empty string clears kind).
+#[must_use]
+pub fn is_valid_device_kind(kind: &str) -> bool {
+    kind.is_empty() || ALLOWED_DEVICE_KINDS.contains(&kind)
+}
+
+/// Validate a user alias string (`<= 40` Unicode scalar values, no control chars).
+#[must_use]
+pub fn validate_alias(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_ALIAS_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// One parsed UCI section (`config <stype> ['<name>']`).
+#[derive(Debug, Clone, Default)]
+pub struct UciSection {
+    pub stype: String,
+    pub name: Option<String>,
+    pub options: BTreeMap<String, String>,
+    pub lists: BTreeMap<String, Vec<String>>,
+}
+
+impl UciSection {
+    /// Collect values from both `option <key>` (whitespace-split if `split_ws`) and `list <key>`.
+    #[must_use]
+    pub fn multi_values(&self, key: &str, split_ws: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(opt) = self.options.get(key) {
+            if split_ws {
+                for tok in opt.split_ascii_whitespace() {
+                    if !tok.is_empty() {
+                        out.push(tok.to_owned());
+                    }
+                }
+            } else if !opt.is_empty() {
+                out.push(opt.clone());
+            }
+        }
+        if let Some(lst) = self.lists.get(key) {
+            for item in lst {
+                if split_ws {
+                    for tok in item.split_ascii_whitespace() {
+                        if !tok.is_empty() {
+                            out.push(tok.to_owned());
+                        }
+                    }
+                } else if !item.is_empty() {
+                    out.push(item.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Read a file up to `MAX_UCI_FILE_BYTES`.
+pub fn read_bounded_file(path: &Path) -> io::Result<String> {
+    let file = File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_UCI_FILE_BYTES).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Parse UCI text retaining ONLY sections of `allowed_types` and keys in `allowed_keys`.
+/// Any unallowlisted option (such as passwords, secrets, or private keys) is never stored.
+#[must_use]
+pub fn parse_uci_allowlisted(
+    text: &str,
+    allowed_types: &[&str],
+    allowed_keys: &[&str],
+) -> Vec<UciSection> {
+    let mut sections = Vec::new();
+    let mut current: Option<UciSection> = None;
+
+    for raw_line in text.lines() {
+        let tokens = tokenize_uci_line(raw_line);
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "config" if tokens.len() >= 2 => {
+                if let Some(sec) = current.take() {
+                    sections.push(sec);
+                }
+                if allowed_types.contains(&tokens[1].as_str()) {
+                    current = Some(UciSection {
+                        stype: tokens[1].clone(),
+                        name: tokens.get(2).cloned(),
+                        options: BTreeMap::new(),
+                        lists: BTreeMap::new(),
+                    });
+                }
+            }
+            "option" if tokens.len() >= 3 => {
+                if let Some(ref mut sec) = current {
+                    if allowed_keys.contains(&tokens[1].as_str()) {
+                        sec.options.insert(tokens[1].clone(), tokens[2].clone());
+                    }
+                }
+            }
+            "list" if tokens.len() >= 3 => {
+                if let Some(ref mut sec) = current {
+                    if allowed_keys.contains(&tokens[1].as_str()) {
+                        sec.lists
+                            .entry(tokens[1].clone())
+                            .or_default()
+                            .push(tokens[2].clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sec) = current {
+        sections.push(sec);
+    }
+    sections
+}
+
+/// Tokenize one UCI configuration line respecting single/double quotes and `#` comments.
+fn tokenize_uci_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        let mut tok = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_whitespace() || c == '#' {
+                break;
+            }
+            if c == '\'' {
+                chars.next();
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        break;
+                    }
+                    tok.push(sc);
+                }
+            } else if c == '"' {
+                chars.next();
+                while let Some(dc) = chars.next() {
+                    if dc == '"' {
+                        break;
+                    }
+                    if dc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            tok.push(esc);
+                        }
+                    } else {
+                        tok.push(dc);
+                    }
+                }
+            } else {
+                chars.next();
+                tok.push(c);
+            }
+        }
+        tokens.push(tok);
+    }
+    tokens
+}
+
+/// Parsed `/etc/config/network-topology` global settings + per-device overrides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonConfig {
+    pub enabled: bool,
+    pub interval_sec: u64,
+    pub rate_per_iface: u32,
+    pub total_rate: u32,
+    pub exclude: Vec<String>,
+    pub ipv6_probe: bool,
+    pub fingerprint: bool,
+    /// `0.0` means automatic `2.0 * cpu_count()`.
+    pub load_limit: f64,
+    pub devices: BTreeMap<MacAddr, DeviceOverride>,
+}
+
+/// User-defined metadata persisted per MAC in `/etc/config/network-topology`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceOverride {
+    pub name: String,
+    pub kind: String,
+    pub known: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_sec: 1800,
+            rate_per_iface: 10,
+            total_rate: 20,
+            exclude: Vec::new(),
+            ipv6_probe: true,
+            fingerprint: false,
+            load_limit: 0.0,
+            devices: BTreeMap::new(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Effective 1-minute load average limit (`load_limit` if > 0, else `2.0 * nproc`).
+    #[must_use]
+    pub fn effective_load_limit(&self, nproc: usize) -> f64 {
+        if self.load_limit > 0.0 && self.load_limit.is_finite() {
+            self.load_limit
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let cpus = (nproc.max(1)) as f64;
+            cpus * 2.0
+        }
+    }
+
+    /// Check whether an interface, zone, Linux device, or CIDR matches `exclude`.
+    #[must_use]
+    pub fn is_excluded(
+        &self,
+        interface: &str,
+        device: &str,
+        zone: Option<&str>,
+        cidr: Option<IpCidr>,
+    ) -> bool {
+        for pat in &self.exclude {
+            if pat == interface || pat == device || zone == Some(pat.as_str()) {
+                return true;
+            }
+            if let (Some(exc_cidr), Some(seg_cidr)) = (IpCidr::parse(pat), cidr) {
+                if exc_cidr == seg_cidr {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Parse `/etc/config/network-topology` text with safe defaults and hard clamping.
+    #[must_use]
+    pub fn parse_uci(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let sections = parse_uci_allowlisted(
+            text,
+            &["global", "device"],
+            &[
+                "enabled",
+                "interval",
+                "rate",
+                "total_rate",
+                "exclude",
+                "ipv6_probe",
+                "fingerprint",
+                "load_limit",
+                "mac",
+                "name",
+                "kind",
+                "known",
+            ],
+        );
+        for sec in sections {
+            if sec.stype == "global" {
+                if let Some(v) = sec.options.get("enabled") {
+                    cfg.enabled = parse_uci_bool(v, true);
+                }
+                if let Some(v) = sec
+                    .options
+                    .get("interval")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    cfg.interval_sec = v.clamp(600, 86_400);
+                }
+                if let Some(v) = sec.options.get("rate").and_then(|s| s.parse::<u32>().ok()) {
+                    cfg.rate_per_iface = v.clamp(1, 50);
+                }
+                if let Some(v) = sec
+                    .options
+                    .get("total_rate")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    cfg.total_rate = v.clamp(1, 50);
+                }
+                cfg.exclude = sec.multi_values("exclude", true);
+                if let Some(v) = sec.options.get("ipv6_probe") {
+                    cfg.ipv6_probe = parse_uci_bool(v, true);
+                }
+                if let Some(v) = sec.options.get("fingerprint") {
+                    cfg.fingerprint = parse_uci_bool(v, false);
+                }
+                if let Some(v) = sec
+                    .options
+                    .get("load_limit")
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
+                    if v.is_finite() && v >= 0.0 {
+                        cfg.load_limit = v;
+                    }
+                }
+            } else if sec.stype == "device" {
+                let Some(mac) = sec.options.get("mac").and_then(|s| MacAddr::parse(s)) else {
+                    continue;
+                };
+                if !mac.is_usable_unicast() {
+                    continue;
+                }
+                let name = sec
+                    .options
+                    .get("name")
+                    .map(|s| sanitize_label(s, MAX_ALIAS_CHARS))
+                    .unwrap_or_default();
+                let kind = sec
+                    .options
+                    .get("kind")
+                    .filter(|s| is_valid_device_kind(s))
+                    .cloned()
+                    .unwrap_or_default();
+                let known = sec
+                    .options
+                    .get("known")
+                    .is_some_and(|s| parse_uci_bool(s, false));
+                cfg.devices
+                    .insert(mac, DeviceOverride { name, kind, known });
+            }
+        }
+        // Ensure `total_rate >= rate_per_iface` up to hard 50 pps cap.
+        if cfg.total_rate < cfg.rate_per_iface {
+            cfg.total_rate = cfg.rate_per_iface.min(50);
+        }
+        cfg
+    }
+
+    /// Render canonical UCI representation of `/etc/config/network-topology`.
+    #[must_use]
+    pub fn render_uci(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("config global 'main'\n");
+        let _ = writeln!(out, "\toption enabled '{}'", u8::from(self.enabled));
+        let _ = writeln!(out, "\toption interval '{}'", self.interval_sec);
+        let _ = writeln!(out, "\toption rate '{}'", self.rate_per_iface);
+        let _ = writeln!(out, "\toption total_rate '{}'", self.total_rate);
+        let _ = writeln!(out, "\toption ipv6_probe '{}'", u8::from(self.ipv6_probe));
+        let _ = writeln!(out, "\toption fingerprint '{}'", u8::from(self.fingerprint));
+        if self.load_limit <= 0.0 {
+            out.push_str("\toption load_limit '0'\n");
+        } else {
+            let _ = writeln!(out, "\toption load_limit '{:.2}'", self.load_limit);
+        }
+        for ex in &self.exclude {
+            if !ex.is_empty() && !ex.chars().any(char::is_control) {
+                let _ = writeln!(out, "\tlist exclude '{}'", escape_uci_single(ex));
+            }
+        }
+
+        for (mac, dev) in &self.devices {
+            if dev.name.is_empty() && dev.kind.is_empty() && !dev.known {
+                continue;
+            }
+            out.push('\n');
+            let _ = writeln!(out, "config device 'd_{}'", mac.to_compact_hex());
+            let _ = writeln!(out, "\toption mac '{mac}'");
+            if !dev.name.is_empty() {
+                let _ = writeln!(out, "\toption name '{}'", escape_uci_single(&dev.name));
+            }
+            if !dev.kind.is_empty() {
+                let _ = writeln!(out, "\toption kind '{}'", escape_uci_single(&dev.kind));
+            }
+            if dev.known {
+                out.push_str("\toption known '1'\n");
+            }
+        }
+        out
+    }
+
+    /// Atomically write `/etc/config/network-topology` via temporary file + `fsync` + `rename`.
+    /// Follows an existing symlink on `path` so `/etc/config/network-topology` may point into
+    /// a dedicated `ntopo`-owned directory without granting write access to `/etc/config/`.
+    pub fn write_atomic(&self, path: &Path) -> io::Result<()> {
+        let target = resolve_write_target(path)?;
+        let parent = target.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent dir")
+        })?;
+        let rendered = self.render_uci();
+        atomic_write_bytes(parent, &target, rendered.as_bytes(), 0o640)
+    }
+}
+
+/// Resolve symlink destination if `path` is a symlink; otherwise return `path` unchanged.
+fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` atomically to `target` using a temp file in `parent` with `O_NOFOLLOW`, `fsync`, and `rename`.
+pub fn atomic_write_bytes(parent: &Path, target: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let pid = std::process::id();
+    let nonce = crate::types::monotonic_millis();
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn escape_uci_single(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+fn parse_uci_bool(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+/// Firewall zone entry parsed from `/etc/config/firewall`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallZone {
+    pub name: String,
+    pub networks: Vec<String>,
+    pub masq: bool,
+    pub is_wan: bool,
+}
+
+/// Parse `/etc/config/firewall` zones (`config zone`) read-only.
+#[must_use]
+pub fn parse_firewall_zones(text: &str) -> Vec<FirewallZone> {
+    let sections = parse_uci_allowlisted(text, &["zone"], &["name", "network", "masq"]);
+    let mut zones = Vec::new();
+    for sec in sections {
+        let Some(name) = sec.options.get("name").cloned().or(sec.name.clone()) else {
+            continue;
+        };
+        let masq = sec
+            .options
+            .get("masq")
+            .is_some_and(|v| parse_uci_bool(v, false));
+        let networks = sec.multi_values("network", true);
+        let name_lower = name.to_ascii_lowercase();
+        let is_wan =
+            masq || name_lower == "wan" || name_lower == "wan6" || name_lower.starts_with("wan");
+        zones.push(FirewallZone {
+            name,
+            networks,
+            masq,
+            is_wan,
+        });
+    }
+    zones
+}
+
+/// Static host entry parsed from `/etc/config/dhcp` (`config host`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticHost {
+    pub name: String,
+    pub macs: Vec<MacAddr>,
+    pub ip: Option<IpAddr>,
+    pub dns: bool,
+}
+
+/// Parsed subset of `/etc/config/dhcp` (dnsmasq leasefile path + static host entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DhcpUci {
+    pub leasefile: Option<PathBuf>,
+    pub static_hosts: Vec<StaticHost>,
+}
+
+/// Parse `/etc/config/dhcp` read-only (allowlisted keys only).
+#[must_use]
+pub fn parse_dhcp_uci(text: &str) -> DhcpUci {
+    let sections = parse_uci_allowlisted(
+        text,
+        &["dnsmasq", "host"],
+        &["leasefile", "name", "mac", "ip", "dns"],
+    );
+    let mut out = DhcpUci::default();
+    for sec in sections {
+        if sec.stype == "dnsmasq" {
+            if let Some(lf) = sec.options.get("leasefile") {
+                if !lf.is_empty() && !lf.chars().any(char::is_control) {
+                    out.leasefile = Some(PathBuf::from(lf));
+                }
+            }
+        } else if sec.stype == "host" {
+            let macs: Vec<MacAddr> = sec
+                .multi_values("mac", true)
+                .into_iter()
+                .filter_map(|m| MacAddr::parse(&m))
+                .filter(|m| m.is_usable_unicast())
+                .collect();
+            let ip = sec.options.get("ip").and_then(|s| s.parse::<IpAddr>().ok());
+            let name = sec
+                .options
+                .get("name")
+                .map(|s| sanitize_label(s, 63))
+                .unwrap_or_default();
+            let dns = sec
+                .options
+                .get("dns")
+                .map_or(true, |v| parse_uci_bool(v, true));
+            if !macs.is_empty() || ip.is_some() {
+                out.static_hosts.push(StaticHost {
+                    name,
+                    macs,
+                    ip,
+                    dns,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Non-secret topology metadata parsed from `/etc/config/ha-cluster` (if installed).
+/// Never reads `shared_secret`, passwords, or keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HaClusterUci {
+    pub enabled: bool,
+    pub configured_role: Option<String>,
+    pub peer_addresses: BTreeSet<IpAddr>,
+    pub vips: BTreeSet<IpAddr>,
+}
+
+/// Parse `/etc/config/ha-cluster` read-only with strict allowlist (zero secret access).
+#[must_use]
+pub fn parse_ha_cluster_uci(text: &str) -> HaClusterUci {
+    let sections = parse_uci_allowlisted(
+        text,
+        &["ha-cluster", "vrrp", "peer"],
+        &["enabled", "role", "peer_address", "address", "virtual_ip"],
+    );
+    let mut out = HaClusterUci::default();
+    for sec in sections {
+        if sec.stype == "ha-cluster" {
+            if let Some(v) = sec.options.get("enabled") {
+                out.enabled = parse_uci_bool(v, false);
+            }
+            if let Some(r) = sec.options.get("role") {
+                out.configured_role = Some(r.to_ascii_lowercase());
+            }
+            for addr in sec.multi_values("peer_address", true) {
+                if let Some(ip) = parse_ip_or_cidr_host(&addr) {
+                    out.peer_addresses.insert(ip);
+                }
+            }
+        } else if sec.stype == "peer" {
+            for addr in sec.multi_values("address", true) {
+                if let Some(ip) = parse_ip_or_cidr_host(&addr) {
+                    out.peer_addresses.insert(ip);
+                }
+            }
+        } else if sec.stype == "vrrp" {
+            for vip in sec.multi_values("virtual_ip", true) {
+                if let Some(ip) = parse_ip_or_cidr_host(&vip) {
+                    out.vips.insert(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_ip_or_cidr_host(s: &str) -> Option<IpAddr> {
+    let host = s.split('/').next()?.trim();
+    host.parse::<IpAddr>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_clamps_daemon_config_and_roundtrips_atomic() {
+        let uci = r"
+config global 'main'
+	option enabled '1'
+	option interval '30'
+	option rate '999'
+	option total_rate '120'
+	option ipv6_probe '0'
+	option fingerprint '0'
+	option load_limit '3.5'
+	list exclude 'guest'
+	list exclude '198.51.100.0/24'
+	option secret_ignored 'do-not-store'
+
+config device 'd_020000000010'
+	option mac '02:00:00:00:00:10'
+	option name 'Lab Server'
+	option kind 'server'
+	option known '1'
+";
+        let cfg = DaemonConfig::parse_uci(uci);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.interval_sec, 600, "interval clamped to >= 600s");
+        assert_eq!(cfg.rate_per_iface, 50, "rate hard capped at 50 pps");
+        assert_eq!(cfg.total_rate, 50, "total_rate hard capped at 50 pps");
+        assert!(!cfg.ipv6_probe);
+        assert!(!cfg.fingerprint);
+        assert!((cfg.load_limit - 3.5).abs() < 0.01);
+        assert_eq!(cfg.exclude, vec!["guest", "198.51.100.0/24"]);
+
+        let mac = MacAddr::parse("02:00:00:00:00:10").expect("mac");
+        let dev = cfg.devices.get(&mac).expect("device override");
+        assert_eq!(dev.name, "Lab Server");
+        assert_eq!(dev.kind, "server");
+        assert!(dev.known);
+
+        // Atomic write round-trip in temp dir.
+        let dir = std::env::temp_dir().join(format!("ntopo-uci-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("network-topology");
+        cfg.write_atomic(&path).expect("write atomic");
+        let reread = DaemonConfig::parse_uci(&std::fs::read_to_string(&path).expect("read"));
+        assert_eq!(reread, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_firewall_zones_and_identifies_wan() {
+        let fw = r"
+config zone
+	option name 'lan'
+	list network 'lan'
+	list network 'vlan87'
+
+config zone
+	option name 'wan'
+	option network 'wan wan6 lte'
+	option masq '1'
+
+config zone
+	option name 'dmz'
+	option network 'dmz'
+	option masq '1'
+";
+        let zones = parse_firewall_zones(fw);
+        assert_eq!(zones.len(), 3);
+        assert!(!zones[0].is_wan);
+        assert_eq!(zones[0].networks, vec!["lan", "vlan87"]);
+        assert!(zones[1].is_wan);
+        assert_eq!(zones[1].networks, vec!["wan", "wan6", "lte"]);
+        assert!(zones[2].is_wan, "masq=1 marks zone as WAN-class");
+    }
+
+    #[test]
+    fn parses_dhcp_static_hosts_and_leasefile() {
+        let dhcp = r"
+config dnsmasq
+	option leasefile '/tmp/dhcp.leases'
+
+config host
+	option name 'nas-lab'
+	option mac '02:00:00:00:00:10'
+	option ip '192.0.2.10'
+
+config host
+	option name 'dual-nic'
+	list mac '02:00:00:00:00:20'
+	list mac '02:00:00:00:00:21'
+	option ip '192.0.2.20'
+";
+        let parsed = parse_dhcp_uci(dhcp);
+        assert_eq!(
+            parsed.leasefile.as_deref(),
+            Some(Path::new("/tmp/dhcp.leases"))
+        );
+        assert_eq!(parsed.static_hosts.len(), 2);
+        assert_eq!(parsed.static_hosts[1].macs.len(), 2);
+    }
+
+    #[test]
+    fn ha_cluster_uci_ignores_shared_secret() {
+        let ha = r"
+config ha-cluster 'main'
+	option enabled '1'
+	option role 'master'
+	option shared_secret 'SUPER_SECRET_NEVER_READ'
+	option peer_address '192.0.2.2'
+
+config vrrp 'lan'
+	option interface 'br-lan'
+	option virtual_ip '192.0.2.5/24'
+";
+        let parsed = parse_ha_cluster_uci(ha);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.configured_role.as_deref(), Some("master"));
+        assert!(parsed
+            .peer_addresses
+            .contains(&"192.0.2.2".parse::<IpAddr>().expect("ip")));
+        assert!(parsed
+            .vips
+            .contains(&"192.0.2.5".parse::<IpAddr>().expect("vip")));
+    }
+
+    #[test]
+    fn alias_validation_rejects_control_chars_and_overlong() {
+        assert_eq!(
+            validate_alias("  Good Name  ").as_deref(),
+            Some("Good Name")
+        );
+        assert!(validate_alias("bad\nname").is_none());
+        assert!(validate_alias("bad\x00name").is_none());
+        assert!(validate_alias(&"a".repeat(41)).is_none());
+        assert!(validate_alias(&"a".repeat(40)).is_some());
+    }
+}

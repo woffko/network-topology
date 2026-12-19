@@ -2,9 +2,12 @@
 //! Core library for `network-topologyd`.
 
 pub mod event;
+pub mod netifd;
 pub mod netlink;
 pub mod syslog;
 pub mod types;
+pub mod ubus;
+pub mod uci;
 
 /// Daemon version string reported on `ubus` and `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
