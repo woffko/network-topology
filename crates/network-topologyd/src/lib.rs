@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod event;
 pub mod ha;
 pub mod leases;
+pub mod lldp;
 pub mod model;
 pub mod netifd;
 pub mod netlink;
@@ -14,6 +15,7 @@ pub mod syslog;
 pub mod types;
 pub mod ubus;
 pub mod uci;
+pub mod wireguard;
 
 /// Daemon version string reported on `ubus` and `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
