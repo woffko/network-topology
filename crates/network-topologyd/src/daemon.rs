@@ -25,7 +25,9 @@ use crate::probe::{
     ProbeScheduler, ICMP_REPLY_TIMEOUT_MS, REFRESH_COOLDOWN_SEC,
 };
 use crate::syslog::Logger;
-use crate::types::{monotonic_millis, monotonic_secs, unix_epoch_secs, MacAddr, SplitMix64};
+use crate::types::{
+    monotonic_millis, monotonic_secs, unix_epoch_secs, Ipv4Cidr, MacAddr, SplitMix64,
+};
 use crate::ubus::{
     read_rpcd_session_id, MethodArg, MethodSpec, UbusConn, UbusError, UbusIncoming,
     BLOBMSG_TYPE_ARRAY, BLOBMSG_TYPE_INT64, BLOBMSG_TYPE_STRING, UBUS_STATUS_INVALID_ARGUMENT,
@@ -164,7 +166,7 @@ pub struct Daemon {
     // Active probing state
     scan_state: ScanState,
     scheduler: Option<ProbeScheduler>,
-    cycle_src_ips: BTreeMap<u32, Ipv4Addr>,
+    cycle_src_subnets: Vec<(u32, Ipv4Cidr, Ipv4Addr)>,
     icmp_queue: VecDeque<PendingIcmp>,
     icmp_sent_in_cycle: BTreeSet<Ipv4Addr>,
     pending_icmp: BTreeMap<Ipv4Addr, u64>,
@@ -303,7 +305,7 @@ impl Daemon {
             cache,
             scan_state: ScanState::Idle,
             scheduler: None,
-            cycle_src_ips: BTreeMap::new(),
+            cycle_src_subnets: Vec::new(),
             icmp_queue: VecDeque::new(),
             icmp_sent_in_cycle: BTreeSet::new(),
             pending_icmp: BTreeMap::new(),
@@ -483,7 +485,7 @@ impl Daemon {
             sched.abort_interface(ifindex);
         }
         self.icmp_queue.retain(|p| p.ifindex != ifindex);
-        self.cycle_src_ips.remove(&ifindex);
+        self.cycle_src_subnets.retain(|&(idx, _, _)| idx != ifindex);
     }
 
     fn abort_all_probes(&mut self) {
@@ -493,7 +495,7 @@ impl Daemon {
         self.scheduler = None;
         self.icmp_queue.clear();
         self.pending_icmp.clear();
-        self.cycle_src_ips.clear();
+        self.cycle_src_subnets.clear();
         let _ = self.probe_timer.disarm();
         self.update_idle_scan_state();
     }
@@ -609,9 +611,11 @@ impl Daemon {
                     changed = true;
                 }
             }
-            // Queue ONE single ICMPv4 liveness check if an active cycle knows a safe non-VIP source IP.
+            // Queue ONE single ICMPv4 liveness check using the matching subnet's safe non-VIP source IP.
             if self.icmp_sock.is_some() && !self.icmp_sent_in_cycle.contains(&r.sender_ip) {
-                if let Some(&src_ip) = self.cycle_src_ips.get(&r.ifindex) {
+                if let Some(src_ip) =
+                    select_cycle_source_ip(&self.cycle_src_subnets, r.ifindex, r.sender_ip)
+                {
                     if self.icmp_queue.len() < 1024 {
                         self.icmp_sent_in_cycle.insert(r.sender_ip);
                         self.icmp_queue.push_back(PendingIcmp {
@@ -715,15 +719,15 @@ impl Daemon {
             return (false, "no_eligible_segments");
         }
 
-        self.cycle_src_ips.clear();
+        self.cycle_src_subnets.clear();
         self.icmp_queue.clear();
         self.icmp_sent_in_cycle.clear();
         self.pending_icmp.clear();
 
-        // Record verified safe non-VIP source IP per interface and optionally emit 1 IPv6 ff02::1 echo.
+        // Record verified safe non-VIP source IP per (ifindex, subnet) and optionally emit 1 IPv6 ff02::1 echo.
         let mut v6_probed = BTreeSet::new();
         for p in &plans {
-            self.cycle_src_ips.entry(p.ifindex).or_insert(p.src_ip);
+            self.cycle_src_subnets.push((p.ifindex, p.cidr, p.src_ip));
             if self.cfg.ipv6_probe && v6_probed.insert(p.ifindex) {
                 let _ = send_ipv6_all_nodes_echo(p.ifindex);
             }
@@ -849,7 +853,7 @@ impl Daemon {
             // Cycle completely finished; disarm probe timer for zero idle CPU.
             let _ = self.probe_timer.disarm();
             self.last_scan_end = Some(unix_epoch_secs());
-            self.cycle_src_ips.clear();
+            self.cycle_src_subnets.clear();
             self.update_idle_scan_state();
             self.logger.info("active ARP cycle completed");
         }
@@ -1400,6 +1404,17 @@ impl Daemon {
     }
 }
 
+fn select_cycle_source_ip(
+    subnets: &[(u32, Ipv4Cidr, Ipv4Addr)],
+    ifindex: u32,
+    target_ip: Ipv4Addr,
+) -> Option<Ipv4Addr> {
+    subnets
+        .iter()
+        .find(|&&(idx, cidr, _)| idx == ifindex && cidr.contains(target_ip))
+        .map(|&(_, _, src_ip)| src_ip)
+}
+
 fn file_name_str(path: &Path) -> Option<&str> {
     path.file_name().and_then(|s| s.to_str())
 }
@@ -1420,5 +1435,33 @@ mod tests {
     fn ubus_methods_match_api_spec() {
         let names: Vec<&str> = UBUS_METHODS.iter().map(|m| m.name).collect();
         assert_eq!(names, vec!["status", "get", "refresh", "set_alias", "ack"]);
+    }
+
+    #[test]
+    fn multi_subnet_bridge_selects_matching_subnet_source_ip() {
+        let subnets = vec![
+            (
+                10,
+                Ipv4Cidr::parse("192.0.2.0/24").expect("cidr1"),
+                Ipv4Addr::new(192, 0, 2, 1),
+            ),
+            (
+                10,
+                Ipv4Cidr::parse("198.51.100.0/24").expect("cidr2"),
+                Ipv4Addr::new(198, 51, 100, 1),
+            ),
+        ];
+        assert_eq!(
+            select_cycle_source_ip(&subnets, 10, Ipv4Addr::new(192, 0, 2, 10)),
+            Some(Ipv4Addr::new(192, 0, 2, 1))
+        );
+        assert_eq!(
+            select_cycle_source_ip(&subnets, 10, Ipv4Addr::new(198, 51, 100, 16)),
+            Some(Ipv4Addr::new(198, 51, 100, 1))
+        );
+        assert_eq!(
+            select_cycle_source_ip(&subnets, 10, Ipv4Addr::new(203, 0, 113, 5)),
+            None
+        );
     }
 }
