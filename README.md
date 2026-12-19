@@ -5,8 +5,10 @@ packaging for OpenWrt 25.12.x.
 
 ## Status
 
-Work in progress (Stage 1: Rust daemon, OpenWrt package, QEMU lab verification,
-and resource budgeting).
+Stage 1 complete: static-musl Rust daemon (`network-topologyd`), OpenWrt
+25.12.6 `x86_64` package (`network-topology`), two-VM rootless QEMU functional
+lab, and 1-hour resource budget verification (`docs/RESOURCES.md`). Stage 2
+(LuCI UI, optional integrations, multi-architecture builds) is planned next.
 
 ## Overview
 
