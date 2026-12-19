@@ -3,7 +3,9 @@
 Lightweight, privacy-preserving network topology discovery daemon (`network-topologyd`)
 and LuCI web interface (`luci-app-network-topology`) for **OpenWrt 25.12.x**.
 
-![Network topology Overview (light theme)](docs/screenshots/overview-light.png)
+![Interactive map with a selected access point, synthetic data](docs/screenshots/audit-branch-desktop.png)
+
+[Mobile preview](docs/screenshots/audit-branch-mobile.png) · [Verification and remaining work](docs/BRANCH_CHECKS.md)
 
 ## What It Does
 
@@ -22,20 +24,20 @@ networks on OpenWrt routers without spawning external commands or a shell:
   - Local Wi-Fi (`hostapd.*` over `ubus` with event subscriptions)
   - Remote access points (`apcontroller` over `ubus`, polled at most every 2 min)
   - Multi-WAN uplink state (`mwan3` over `ubus`, polled at most every 1 min)
-  - WireGuard interfaces and peers (public metadata only: interface, peer
-    description, allowed IPs, key prefix)
+  - WireGuard interfaces, peer descriptions and allowed IPs
   - IEEE 802.1AB LLDP neighbors (passive read-only `AF_PACKET` `0x88cc` listener
     plus optional `lldpd` `ubus` bridge)
   - Hardware MAC vendor lookup (`/usr/share/arp-scan/ieee-oui.txt` from
-    `arp-scan-database`, streaming on-demand cache; locally administered/random
-    MACs are tagged as random instead of mapped to a vendor)
+    `arp-scan-database` plus a built-in fallback for globally assigned MACs)
+  - Optional device type suggestions from controller records, LLDP, DHCP names
+    and available fingerprint data
 - **Opt-in host identification** (`fingerprint '0'` by default): local PTR
   (`127.0.0.1:53`), SSH banner (port 22), HTTP `<title>`/`Server` (port 80), and
   TLS certificate Subject CN (port 443) for alive LAN hosts only, at most once
   per 24 h, max 2 concurrent connections, 1 s timeout, 4 KiB read cap.
 - **LuCI web UI** (`Status -> Network topology`): client-side SVG topology map,
-  per-segment device cards with search and filters, inline rename/device-type
-  editor (`set_alias`), one-click "This is mine" / "All mine" acknowledgement
+  keyboard navigation, device groups by segment, AP or type, flat list, search
+  and filters, device editor (`set_alias`), confirmation of selected devices
   (`ack`), discrepancy findings (static DHCP mismatches, silent-on-ICMP hosts,
   unnamed and new devices), Settings view, light & dark LuCI theme support,
   mobile layout (`>= 360 px`), and full Russian localization.
@@ -48,8 +50,8 @@ OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r1.apk \
-  /tmp/luci-app-network-topology-0.1.0-r1.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r2.apk \
+  /tmp/luci-app-network-topology-0.1.0-r2.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install OUI vendor database for hardware manufacturer lookup
@@ -89,7 +91,7 @@ LuCI under **Status -> Network topology -> Settings**):
 | `source_mwan3` | `1` | Enable `mwan3` uplink enrichment when present |
 | `source_wireguard` | `1` | Enable public-only WireGuard peer visibility |
 | `source_lldp` | `1` | Enable passive 802.1AB LLDP / `lldpd` neighbor collection |
-| `source_oui` | `1` | Enable OUI vendor lookup when `ieee-oui.txt` is installed |
+| `source_oui` | `1` | Use external and built-in OUI data |
 
 ## Privacy & Safety Guarantees
 
@@ -98,8 +100,9 @@ LuCI under **Status -> Network topology -> Settings**):
   LAN subnets sourced strictly from the router's primary non-VIP address. When
   opt-in `fingerprint '1'` is enabled, bounded probes (`<= 4 KiB`, `1 s`) go
   only to alive LAN IPv4 hosts and `127.0.0.1:53`.
-- **What never leaves the router**: zero cloud calls, zero telemetry, zero
-  external DNS lookups, and zero external fonts/CDNs in the LuCI frontend.
+- **What never leaves the router**: no cloud calls, telemetry or external LuCI
+  resources. Opt-in PTR queries go to the local resolver. Its forwarding
+  policy determines whether a lookup leaves the LAN.
 - **What is never stored or exposed**: WAN firewall zones and VRRP VIPs are
   never probed; WireGuard private keys, preshared keys, and external peer
   endpoints are never stored or returned; `apcontroller` SSH credentials and
@@ -115,14 +118,14 @@ LuCI under **Status -> Network topology -> Settings**):
 - **WireGuard handshake timestamps**: Linux `WG_CMD_GET_DEVICE` requires
   `CAP_NET_ADMIN`, which is intentionally not granted to `ntopo` under least
   privilege. Without `CAP_NET_ADMIN`, `network-topologyd` degrades gracefully to
-  showing WireGuard interfaces, peer descriptions, key prefixes, and allowed IPs
+  showing WireGuard interfaces, peer descriptions and allowed IPs
   from secret-stripped UCI without live handshake timestamps or byte counters.
 - **Third-party access points**: wireless clients behind external APs not
   managed by local `hostapd` or `apcontroller` appear as normal bridge hosts.
-- **Large subnets**: subnets larger than `/20` (> 4094 hosts) are excluded from
+- **Large subnets**: subnets larger than `/22` (> 1022 hosts) are excluded from
   active ARP sweeps and tracked passively.
 
-## Screenshots
+## Earlier r1 lab screenshots
 
 - Light theme (`1280 px`): [overview-light.png](docs/screenshots/overview-light.png)
 - Dark theme (`1280 px`): [overview-dark.png](docs/screenshots/overview-dark.png)

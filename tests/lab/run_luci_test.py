@@ -12,6 +12,7 @@ Runs against real OpenWrt 25.12.6 x86-64 QEMU/KVM VMs with:
 """
 
 import argparse
+import glob
 import gzip
 import json
 import os
@@ -401,16 +402,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r1.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r1.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r2.apk",
     )
-    parser.add_argument(
-        "--i18n-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-i18n-network-topology-ru-0.1.0-r1.apk",
-    )
+    parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(
         "--screenshots-dir",
         default="/home/w0w/network-topology/docs/screenshots",
@@ -420,6 +418,11 @@ def main() -> int:
         default="/home/w0w/network-topology/logs/luci-test-report.json",
     )
     args = parser.parse_args()
+    if not args.i18n_apk:
+        packages = glob.glob(os.path.join(os.path.dirname(args.luci_apk), "luci-i18n-network-topology-ru-*.apk"))
+        if len(packages) != 1:
+            parser.error("Pass --i18n-apk for the matching translation build")
+        args.i18n_apk = packages[0]
 
     for label, path in [("daemon-apk", args.daemon_apk), ("luci-apk", args.luci_apk), ("i18n-apk", args.i18n_apk)]:
         if not os.path.exists(path):

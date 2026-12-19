@@ -41,7 +41,7 @@ Returns lightweight daemon health, version, HA role, and active scan status.
 |---|---|---|
 | `schema_version` | `u32` | API schema version (currently `1`). |
 | `daemon_version` | `string` | `network-topologyd` version string. |
-| `version` | `u64` | Monotonic topology state version; increments on every model change. |
+| `version` | `u64` | Version of the published model. A restart can reset it. |
 | `uptime_sec` | `u64` | Seconds since daemon startup (monotonic clock). |
 | `enabled` | `bool` | Whether active probing is enabled in UCI. |
 | `ha_role` | `string` | One of `"standalone"`, `"master"`, `"backup"`, `"unknown"`. |
@@ -63,6 +63,23 @@ caller already holds the latest version.
 
 - **Request:**
   - `since` (`u64`, optional): caller's last observed `version`.
+  - `cursor` (optional unsigned integer) requests a page. Start at `0`.
+  - `snapshot_version` (optional unsigned integer) is required on continuation pages.
+
+For large snapshots, send `{"since":0,"cursor":0}`. Append the eight arrays
+(`uplinks`, `nodes`, `segments`, `access_points`, `wireguard`, `lldp_neighbors`,
+`devices`, `findings`) independently. Each page contains complete rows. Use the
+returned `next_cursor` as an opaque offset, pass the first page's `version` as
+`snapshot_version` and keep `since` at zero on continuation requests. Stop at
+`next_cursor: null`. A daemon without paging can omit this field. On
+`{"restart":true}` or a different version, discard the partial result and start
+again. LuCI retries once and preserves its last complete view on failure.
+
+A page targets 192 KiB of blobmsg rows. A single larger row can occupy its own
+page within the ubus frame bound. Omit `cursor` for the original full response.
+An oversized full request or an invalid cursor returns
+`UBUS_STATUS_INVALID_ARGUMENT`. The client can retry in paged mode.
+The compact unchanged response is available for both initial request forms.
 
 - **Response when unchanged (`since == current version` and `since > 0`):**
 
@@ -118,7 +135,7 @@ caller already holds the latest version.
     {
       "id": "peer:192.0.2.2",
       "hostname": "router-backup",
-      "role": "backup",
+      "role": "unknown",
       "is_local": false,
       "online": true,
       "addresses": ["192.0.2.2"],
@@ -153,6 +170,7 @@ caller already holds the latest version.
       "alias": "Lab NAS",
       "hostname": "nas-lab",
       "kind": "nas",
+      "kind_source": "manual",
       "known": true,
       "bridge_port": "eth1",
       "first_seen": 1797640000,
@@ -211,9 +229,10 @@ caller already holds the latest version.
     {
       "interface": "wg0",
       "listen_port": 51820,
+      "runtime_available": true,
       "peers": [
         {
-          "public_key_prefix": "AAAAAAAA",
+          "public_key_prefix": "",
           "description": "Lab Phone",
           "allowed_ips": ["198.18.0.2/32"],
           "last_handshake_epoch": 1797650000,
@@ -255,6 +274,28 @@ caller already holds the latest version.
   ]
 }
 ```
+
+#### Optional v1 metadata
+
+- `kind` contains the user's choice. Use `inferred_kind` only when `kind` is
+  empty. The inference may remain visible as a suggestion. `kind_source` is
+  `manual`, `apcontroller`, `lldp`, `fingerprint` or `dhcp`. Only automatic
+  results have `kind_confidence` (`high`, `medium`, `low`). These are qualitative
+  hints. Classifying a device never writes UCI.
+- `vendor_source` is `apcontroller`, `lldp`, `fingerprint`, `oui` or
+  `oui_builtin`. OUI matching is disabled for locally administered addresses.
+- `channels_6g` is optional. AP client counts use distinct station MACs.
+  A device has one current association. During roaming, reported AP counts
+  may exceed the number of devices linked to that AP.
+- A peer's HA role is `unknown` when only the local router's role is available.
+  The API carries no verified HA synchronization state.
+- WireGuard `public_key_prefix` stays empty for compatibility. With
+  `runtime_available: false`, the peer list comes from configuration.
+  Handshakes, byte counters and peer activity are unavailable.
+- The daemon batches topology changes for 250 ms with a 1 s maximum timer
+  window. Transitions between resolved dynamic neighbor states update the
+  internal kernel cache. Diagnostics appear on another publication or at
+  the next source refresh, normally within 60 s.
 
 #### Finding `kind` Values
 
@@ -300,7 +341,7 @@ Possible `reason` values:
 - `"already_probing"` — a cycle is already in progress.
 - `"cooldown"` — fewer than 300 seconds since the previous `refresh`.
 - `"disabled"` — UCI `enabled` is `0`.
-- `"standby_backup"` — router is HA `BACKUP` / `FAULT` / `INIT`.
+- `"standby_backup"` — active probing is blocked by HA, ubus or netlink readiness.
 - `"deferred_load"` — 1-minute load average exceeds `load_limit`.
 - `"no_eligible_segments"` — no non-WAN eligible segments to probe.
 
@@ -310,6 +351,8 @@ Possible `reason` values:
 
 Assigns or clears a user-defined display name and device kind for a MAC address
 and persists the change atomically to `/etc/config/network-topology`.
+An omitted `name` or `kind` preserves its previous value. An explicit empty
+string clears the corresponding field.
 
 - **Request:**
 
@@ -425,7 +468,7 @@ config device 'd_020000000010'
 | `source_mwan3` | bool (`0`/`1`) | `1` | Poll `mwan3 status` (`section: interfaces`, at most once per 60 s) when present. |
 | `source_wireguard` | bool (`0`/`1`) | `1` | Collect public-only WireGuard peer metadata (no private/preshared keys, no external endpoints). |
 | `source_lldp` | bool (`0`/`1`) | `1` | Passively receive IEEE 802.1AB LLDP (`0x88cc`) frames and optional `lldpd` ubus status. |
-| `source_oui` | bool (`0`/`1`) | `1` | Look up IEEE vendor names from `/usr/share/arp-scan/ieee-oui.txt` for non-random MACs when installed. |
+| `source_oui` | bool (`0`/`1`) | `1` | Use the installed `ieee-oui.txt` first, then the built-in subset for globally assigned unicast addresses. |
 
 ### Device Override Sections (`config device '<section>'`)
 

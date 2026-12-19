@@ -166,9 +166,8 @@ false positives (such as NeuroGuard):
    `/etc/config/ha-cluster` enabled):
    - Only `MASTER` executes active probes.
    - `BACKUP`, `FAULT`, `INIT` run strictly passively.
-   - If `ha-cluster` temporarily fails to answer after having been seen, the
-     last known state is held safely (never escalating `BACKUP` to active
-     probing on a transient error).
+   - A missed HA response blocks active work and retains VIP exclusions.
+     A mixed or explicitly unknown role also blocks active work.
    - When `ha-cluster` is absent, the router operates as `standalone`.
 5. **Rate limiting & randomization.**
    - Target host IPs are shuffled with a seeded `SplitMix64` PRNG (seeded from
@@ -220,8 +219,8 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
 - Maximum lease/file read size: `1 MiB` per file.
 - Maximum incoming `ubus` frame: `1 MiB` (inbound method arguments capped at
   `16 KiB`).
-- Maximum `/tmp/network-topology/state.json` size: checked to stay `< 1 MiB`
-  (well under limit at 500 devices, ~150–250 KiB).
+- The warm snapshot is capped at 384 KiB so atomic replacement can keep a
+  previous copy. If the full model does not fit, only timestamp history is saved.
 
 ## 6. Threat Model and Privilege Isolation
 
