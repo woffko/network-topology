@@ -6,6 +6,7 @@ pub mod ha;
 pub mod leases;
 pub mod netifd;
 pub mod netlink;
+pub mod probe;
 pub mod syslog;
 pub mod types;
 pub mod ubus;
