@@ -502,6 +502,16 @@ impl UbusConn {
         !self.write_queue.is_empty()
     }
 
+    #[must_use]
+    pub fn has_deferred_incoming(&self) -> bool {
+        !self.deferred_incoming.is_empty()
+    }
+
+    /// Pop any asynchronous frames that arrived during an earlier synchronous RPC call.
+    pub fn take_deferred_incoming(&mut self) -> Vec<UbusIncoming> {
+        self.deferred_incoming.drain(..).collect()
+    }
+
     fn alloc_seq(&mut self) -> u16 {
         self.next_seq = self.next_seq.wrapping_add(1);
         if self.next_seq == 0 {
@@ -694,7 +704,9 @@ impl UbusConn {
         loop {
             self.flush_writes()?;
             while let Some(frame) = self.try_pop_frame()? {
-                if frame.seq == expected_seq {
+                if frame.seq == expected_seq
+                    && (frame.msg_type == UBUS_MSG_DATA || frame.msg_type == UBUS_MSG_STATUS)
+                {
                     match frame.msg_type {
                         UBUS_MSG_DATA => data_frames.push(frame),
                         UBUS_MSG_STATUS => {

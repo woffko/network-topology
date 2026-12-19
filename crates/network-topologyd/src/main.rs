@@ -49,6 +49,16 @@ fn main() {
                     paths.ha_config = PathBuf::from(v);
                 }
             }
+            "--wg-config" => {
+                if let Some(v) = args.next() {
+                    paths.wg_config = PathBuf::from(v);
+                }
+            }
+            "--oui-file" => {
+                if let Some(v) = args.next() {
+                    paths.oui_file = PathBuf::from(v);
+                }
+            }
             "--kea-leases" => {
                 if let Some(v) = args.next() {
                     paths.kea_leases = PathBuf::from(v);
@@ -112,6 +122,8 @@ fn print_help() {
          \x20 --firewall <PATH>         Firewall UCI path (default /etc/config/firewall)\n\
          \x20 --dhcp <PATH>             DHCP UCI path (default /etc/config/dhcp)\n\
          \x20 --ha-config <PATH>        HA cluster UCI path (default /etc/config/ha-cluster)\n\
+         \x20 --wg-config <PATH>        Secret-stripped WireGuard UCI path (default /etc/config/network)\n\
+         \x20 --oui-file <PATH>         IEEE OUI database path (default /usr/share/arp-scan/ieee-oui.txt)\n\
          \x20 --kea-leases <PATH>       Kea CSV path (default /var/lib/kea/kea-leases4.csv)\n\
          \x20 --state-file <PATH>       Warm-start snapshot path (default /tmp/network-topology/state.json)\n\
          \x20 --ubus-socket <PATH>      Override ubusd Unix socket path\n\

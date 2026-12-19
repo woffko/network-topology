@@ -51,7 +51,40 @@ pub fn self_test() -> bool {
         return false;
     }
     let cfg = uci::DaemonConfig::parse_uci("config global 'main'\n\toption rate '999'\n");
-    cfg.rate_per_iface == 50 && uci::validate_alias("bad\nctrl").is_none()
+    if cfg.rate_per_iface != 50 || uci::validate_alias("bad\nctrl").is_some() {
+        return false;
+    }
+    // Verify Goal 2 optional source parsers (apcontroller, mwan3, LLDP, fingerprinting).
+    let ap_val = serde_json::json!({
+        "hosts": [{
+            "section": "ap1", "name": "ap-lab", "ipaddr": "192.0.2.87",
+            "keyfile": "/etc/secret", "status": "online",
+            "clientslist5g": [{"mac": "02:00:00:00:00:91", "ssid": "Lab", "signal": -60}]
+        }]
+    });
+    let ap_snap = sources::parse_apcontroller_status(&ap_val);
+    if ap_snap.aps.len() != 1 || ap_snap.clients.len() != 1 {
+        return false;
+    }
+    let mw = sources::parse_mwan3_status(
+        &serde_json::json!({"interfaces": {"wan": {"status": "online", "tracking": "active", "score": 5, "enabled": true, "up": true}}}),
+    );
+    if mw.get("wan").map(|m| m.status.as_str()) != Some("online") {
+        return false;
+    }
+    let lldp_raw: [u8; 18] = [
+        0x02, 0x07, 4, 0x02, 0, 0, 0, 0, 0x21, // Chassis ID (MAC)
+        0x04, 0x03, 5, b'p', b'1', // Port ID
+        0x06, 0x02, 0, 120, // TTL
+    ];
+    if lldp::parse_lldp_tlvs(&lldp_raw, "eth0", 1_700_000_000).is_none() {
+        return false;
+    }
+    fingerprint::parse_ssh_banner(b"SSH-2.0-dropbear\r\n").is_some()
+        && fingerprint::parse_http_response(b"HTTP/1.0 200 OK\r\n\r\n<title>Lab</title>")
+            .0
+            .as_deref()
+            == Some("Lab")
 }
 
 #[cfg(test)]

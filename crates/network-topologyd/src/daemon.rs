@@ -12,17 +12,23 @@ use crate::event::{
     cpu_count, read_loadavg_1m, Epoll, EpollEvent, InotifyEvent, InotifyFd, SignalFd, TimerFd,
     EPOLL_ERR, EPOLL_HUP, EPOLL_IN, EPOLL_OUT,
 };
+use crate::fingerprint::{FingerprintEngine, MAX_CONCURRENT as FP_MAX_CONCURRENT, TOKEN_FP_BASE};
 use crate::ha::{parse_ha_cluster_status, HaState, HaStatusPayload};
 use crate::leases::{load_dnsmasq_file, load_kea_files, parse_odhcpd_ipv6leases, LeaseTable};
+use crate::lldp::{parse_lldp_tlvs, parse_lldp_ubus_json, LldpNeighbor, LldpSocket, LldpTable};
 use crate::model::{
     ArpObservation, BuildInputs, ModelCache, PingObservation, ScanState, SnapshotStatus,
     SCHEMA_VERSION,
 };
 use crate::netifd::{map_interfaces_to_zones, parse_netifd_dump, NetifdInterface, ZoneAssignment};
-use crate::netlink::{dump_all, DrainStatus, NetlinkEvent, NetlinkMonitor, NetlinkState};
+use crate::netlink::{dump_all, DrainStatus, LinkKind, NetlinkEvent, NetlinkMonitor, NetlinkState};
 use crate::probe::{
-    build_probe_plans, send_ipv6_all_nodes_echo, ArpSocket, Icmpv4Socket, ProbeContext,
-    ProbeScheduler, ICMP_REPLY_TIMEOUT_MS, REFRESH_COOLDOWN_SEC,
+    build_probe_plans, evaluate_ipv4_segment, send_ipv6_all_nodes_echo, ArpSocket, Icmpv4Socket,
+    ProbeContext, ProbeScheduler, SegmentEligibility, ICMP_REPLY_TIMEOUT_MS, REFRESH_COOLDOWN_SEC,
+};
+use crate::sources::{
+    parse_apcontroller_status, parse_hostapd_bss, parse_mwan3_status, AccessPointInfo,
+    Mwan3InterfaceStatus, OuiCache, WifiClientInfo, WifiSnapshot, DEFAULT_OUI_PATH,
 };
 use crate::syslog::Logger;
 use crate::types::{
@@ -35,7 +41,11 @@ use crate::ubus::{
 };
 use crate::uci::{
     is_valid_device_kind, parse_dhcp_uci, parse_firewall_zones, parse_ha_cluster_uci,
-    read_bounded_file, validate_alias, DaemonConfig, HaClusterUci,
+    parse_wireguard_uci, read_bounded_file, validate_alias, DaemonConfig, HaClusterUci,
+    WireguardPeerUci,
+};
+use crate::wireguard::{
+    merge_wireguard_state, query_wireguard_devices, RawWgDevice, WireguardInterfaceView,
 };
 use crate::VERSION;
 
@@ -46,15 +56,18 @@ const TOKEN_INOTIFY: u64 = 3;
 const TOKEN_UBUS: u64 = 4;
 const TOKEN_ARP: u64 = 5;
 const TOKEN_ICMP: u64 = 6;
+const TOKEN_LLDP: u64 = 7;
 const TOKEN_SCAN_TIMER: u64 = 10;
 const TOKEN_PROBE_TICK: u64 = 11;
 const TOKEN_SOURCE_TIMER: u64 = 12;
 const TOKEN_SNAPSHOT_TIMER: u64 = 13;
 const TOKEN_UBUS_RECONNECT: u64 = 14;
+const TOKEN_FP_TIMER: u64 = 15;
 
 const UBUS_TIMEOUT_MS: i32 = 1500;
 const INITIAL_SCAN_DELAY_MS: u64 = 5_000;
 const SOURCE_POLL_MS: u64 = 60_000;
+const APCONTROLLER_POLL_SEC: u64 = 120;
 const MAX_ARP_OBSERVATIONS: usize = 8192;
 const MAX_ACK_BATCH: usize = 256;
 
@@ -116,6 +129,8 @@ pub struct DaemonPaths {
     pub firewall: PathBuf,
     pub dhcp: PathBuf,
     pub ha_config: PathBuf,
+    pub wg_config: PathBuf,
+    pub oui_file: PathBuf,
     pub kea_leases: PathBuf,
     pub state_file: PathBuf,
     pub ubus_socket: Option<PathBuf>,
@@ -129,6 +144,8 @@ impl Default for DaemonPaths {
             firewall: PathBuf::from("/etc/config/firewall"),
             dhcp: PathBuf::from("/etc/config/dhcp"),
             ha_config: PathBuf::from("/etc/config/ha-cluster"),
+            wg_config: PathBuf::from("/etc/config/network"),
+            oui_file: PathBuf::from(DEFAULT_OUI_PATH),
             kea_leases: PathBuf::from("/var/lib/kea/kea-leases4.csv"),
             state_file: PathBuf::from("/tmp/network-topology/state.json"),
             ubus_socket: None,
@@ -144,6 +161,7 @@ struct PendingIcmp {
 }
 
 /// Core daemon state driving the single-threaded `epoll` loop.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Daemon {
     paths: DaemonPaths,
     logger: Logger,
@@ -161,6 +179,19 @@ pub struct Daemon {
     ha_state: HaState,
     arp_seen: BTreeMap<IpAddr, ArpObservation>,
     ping_results: BTreeMap<IpAddr, PingObservation>,
+    // Optional Goal 2 sources
+    hostapd_snap: WifiSnapshot,
+    apcontroller_snap: WifiSnapshot,
+    last_apcontroller_mono_sec: Option<u64>,
+    mwan3_status: BTreeMap<String, Mwan3InterfaceStatus>,
+    wg_uci_peers: Vec<WireguardPeerUci>,
+    wg_kernel_devs: Vec<RawWgDevice>,
+    wg_genl_permitted: bool,
+    wg_views: Vec<WireguardInterfaceView>,
+    lldp_table: LldpTable,
+    lldp_ubus_neighbors: Vec<LldpNeighbor>,
+    oui_cache: OuiCache,
+    fingerprints: FingerprintEngine,
     cache: ModelCache,
 
     // Active probing state
@@ -186,15 +217,19 @@ pub struct Daemon {
     ubus: Option<UbusConn>,
     ubus_obj_id: Option<u32>,
     ubus_event_obj_id: Option<u32>,
+    ubus_hostapd_sub_id: Option<u32>,
+    subscribed_hostapd_ids: BTreeSet<u32>,
     ubus_backoff_sec: u64,
     arp_sock: Option<ArpSocket>,
     icmp_sock: Option<Icmpv4Socket>,
+    lldp_sock: Option<LldpSocket>,
     scan_timer: TimerFd,
     probe_timer: TimerFd,
     source_timer: TimerFd,
     snapshot_timer: TimerFd,
     snapshot_timer_armed: bool,
     ubus_reconnect_timer: TimerFd,
+    fp_timer: TimerFd,
     running: bool,
 }
 
@@ -211,6 +246,7 @@ impl Daemon {
         let source_timer = TimerFd::new()?;
         let snapshot_timer = TimerFd::new()?;
         let ubus_reconnect_timer = TimerFd::new()?;
+        let fp_timer = TimerFd::new()?;
 
         epoll.add(scan_timer.as_raw_fd(), TOKEN_SCAN_TIMER, EPOLL_IN)?;
         epoll.add(probe_timer.as_raw_fd(), TOKEN_PROBE_TICK, EPOLL_IN)?;
@@ -221,6 +257,7 @@ impl Daemon {
             TOKEN_UBUS_RECONNECT,
             EPOLL_IN,
         )?;
+        epoll.add(fp_timer.as_raw_fd(), TOKEN_FP_TIMER, EPOLL_IN)?;
 
         let netlink_mon = match NetlinkMonitor::open() {
             Ok(mon) => {
@@ -265,6 +302,17 @@ impl Daemon {
             }
         };
 
+        let lldp_sock = match LldpSocket::open() {
+            Ok(sock) => {
+                epoll.add(sock.as_raw_fd(), TOKEN_LLDP, EPOLL_IN)?;
+                Some(sock)
+            }
+            Err(e) => {
+                logger.debug(&format!("passive LLDP AF_PACKET socket unavailable: {e}"));
+                None
+            }
+        };
+
         let inotify = match InotifyFd::new() {
             Ok(ino) => {
                 epoll.add(ino.as_raw_fd(), TOKEN_INOTIFY, EPOLL_IN)?;
@@ -286,6 +334,7 @@ impl Daemon {
             ));
         }
 
+        let oui_cache = OuiCache::new(paths.oui_file.clone());
         let mut daemon = Self {
             paths,
             logger,
@@ -303,6 +352,18 @@ impl Daemon {
             ha_state: HaState::default(),
             arp_seen: BTreeMap::new(),
             ping_results: BTreeMap::new(),
+            hostapd_snap: WifiSnapshot::default(),
+            apcontroller_snap: WifiSnapshot::default(),
+            last_apcontroller_mono_sec: None,
+            mwan3_status: BTreeMap::new(),
+            wg_uci_peers: Vec::new(),
+            wg_kernel_devs: Vec::new(),
+            wg_genl_permitted: true,
+            wg_views: Vec::new(),
+            lldp_table: LldpTable::default(),
+            lldp_ubus_neighbors: Vec::new(),
+            oui_cache,
+            fingerprints: FingerprintEngine::default(),
             cache,
             scan_state: ScanState::Idle,
             scheduler: None,
@@ -324,15 +385,19 @@ impl Daemon {
             ubus: None,
             ubus_obj_id: None,
             ubus_event_obj_id: None,
+            ubus_hostapd_sub_id: None,
+            subscribed_hostapd_ids: BTreeSet::new(),
             ubus_backoff_sec: 1,
             arp_sock,
             icmp_sock,
+            lldp_sock,
             scan_timer,
             probe_timer,
             source_timer,
             snapshot_timer,
             snapshot_timer_armed: false,
             ubus_reconnect_timer,
+            fp_timer,
             running: true,
         };
 
@@ -359,6 +424,11 @@ impl Daemon {
         }; 32];
 
         while self.running {
+            self.drain_deferred_ubus();
+            self.sync_ubus_epoll_interest();
+            if !self.running {
+                break;
+            }
             let n = self.epoll.wait(&mut events, -1)?;
             for ev in &events[..n] {
                 self.dispatch_event(*ev);
@@ -366,6 +436,7 @@ impl Daemon {
                     break;
                 }
             }
+            self.drain_deferred_ubus();
             self.sync_ubus_epoll_interest();
         }
 
@@ -391,6 +462,7 @@ impl Daemon {
             TOKEN_UBUS => self.handle_ubus_io(ev.events),
             TOKEN_ARP => self.handle_arp_replies(),
             TOKEN_ICMP => self.handle_icmp_replies(),
+            TOKEN_LLDP => self.handle_lldp_frames(),
             TOKEN_SCAN_TIMER => {
                 let _ = self.scan_timer.drain();
                 self.start_active_cycle(false);
@@ -420,6 +492,16 @@ impl Daemon {
             TOKEN_UBUS_RECONNECT => {
                 let _ = self.ubus_reconnect_timer.drain();
                 self.try_connect_ubus();
+            }
+            TOKEN_FP_TIMER => {
+                let _ = self.fp_timer.drain();
+                self.step_fingerprinting();
+            }
+            t if t >= TOKEN_FP_BASE
+                && t < TOKEN_FP_BASE + u64::try_from(FP_MAX_CONCURRENT).unwrap_or(2) =>
+            {
+                let slot = usize::try_from(t - TOKEN_FP_BASE).unwrap_or(0);
+                self.handle_fp_socket_event(slot, ev.events);
             }
             _ => {}
         }
@@ -503,6 +585,7 @@ impl Daemon {
         self.update_idle_scan_state();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_inotify(&mut self) {
         let mut events: Vec<InotifyEvent> = Vec::new();
         if let Some(ino) = self.inotify.as_ref() {
@@ -516,6 +599,8 @@ impl Daemon {
         let mut reload_fw = false;
         let mut reload_dhcp = false;
         let mut reload_ha = false;
+        let mut reload_wg = false;
+        let mut reload_oui = false;
         let mut reload_dnsmasq = false;
         let mut reload_kea = false;
 
@@ -523,6 +608,8 @@ impl Daemon {
         let fw_name = file_name_str(&self.paths.firewall);
         let dhcp_name = file_name_str(&self.paths.dhcp);
         let ha_name = file_name_str(&self.paths.ha_config);
+        let wg_name = file_name_str(&self.paths.wg_config);
+        let oui_name = file_name_str(&self.paths.oui_file);
         let dnsmasq_name = file_name_str(&self.dnsmasq_leasefile);
         let kea_name = file_name_str(&self.paths.kea_leases);
         let kea_older_name = kea_name.map(|s| format!("{s}.2"));
@@ -543,6 +630,12 @@ impl Daemon {
             if Some(name.as_str()) == ha_name {
                 reload_ha = true;
             }
+            if Some(name.as_str()) == wg_name {
+                reload_wg = true;
+            }
+            if Some(name.as_str()) == oui_name {
+                reload_oui = true;
+            }
             if Some(name.as_str()) == dnsmasq_name {
                 reload_dnsmasq = true;
             }
@@ -555,6 +648,10 @@ impl Daemon {
             self.load_daemon_config();
             if !self.cfg.enabled {
                 self.abort_all_probes();
+            }
+            if !self.cfg.fingerprint {
+                self.fingerprints.abort_all(&self.epoll);
+                let _ = self.fp_timer.disarm();
             }
             self.arm_scan_timer(self.cfg.interval_sec.saturating_mul(1000));
         }
@@ -572,6 +669,13 @@ impl Daemon {
                 self.abort_all_probes();
             }
         }
+        if reload_wg {
+            self.load_wg_uci();
+            self.refresh_wireguard_views();
+        }
+        if reload_oui {
+            self.oui_cache.invalidate();
+        }
         if reload_dnsmasq {
             self.leases.dnsmasq = load_dnsmasq_file(&self.dnsmasq_leasefile, unix_epoch_secs());
         }
@@ -579,7 +683,18 @@ impl Daemon {
             self.leases.kea = load_kea_files(&self.paths.kea_leases, unix_epoch_secs());
         }
 
-        if reload_cfg || reload_fw || reload_dhcp || reload_ha || reload_dnsmasq || reload_kea {
+        if reload_cfg
+            || reload_fw
+            || reload_dhcp
+            || reload_ha
+            || reload_wg
+            || reload_oui
+            || reload_dnsmasq
+            || reload_kea
+        {
+            if reload_cfg {
+                self.poll_ubus_sources();
+            }
             self.rebuild_model();
         }
     }
@@ -668,6 +783,137 @@ impl Daemon {
         }
         if changed {
             self.rebuild_model();
+        }
+    }
+
+    fn handle_lldp_frames(&mut self) {
+        let mut frames = Vec::new();
+        if let Some(sock) = self.lldp_sock.as_ref() {
+            if let Err(e) = sock.drain_frames(&mut frames) {
+                self.logger.debug(&format!("LLDP recv error: {e}"));
+                return;
+            }
+        }
+        if !self.cfg.source_lldp || frames.is_empty() {
+            return;
+        }
+        let now_mono = monotonic_secs();
+        let now_epoch = unix_epoch_secs();
+        let mut changed = false;
+        for (ifindex, payload) in frames {
+            let local_if = self
+                .netlink_state
+                .link_name(ifindex)
+                .map_or_else(|| format!("if{ifindex}"), str::to_owned);
+            if let Some(neighbor) = parse_lldp_tlvs(&payload, &local_if, now_epoch) {
+                if self.lldp_table.upsert(neighbor, now_mono) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_model();
+        }
+    }
+
+    fn handle_fp_socket_event(&mut self, slot: usize, revents: u32) {
+        if !self.cfg.fingerprint {
+            self.fingerprints.abort_all(&self.epoll);
+            let _ = self.fp_timer.disarm();
+            return;
+        }
+        let now_ms = monotonic_millis();
+        let now_epoch = unix_epoch_secs();
+        let changed = self
+            .fingerprints
+            .handle_event(slot, revents, &self.epoll, now_ms, now_epoch);
+        self.arm_fp_timer(now_ms);
+        if changed {
+            self.rebuild_model();
+        }
+    }
+
+    fn step_fingerprinting(&mut self) {
+        if !self.cfg.fingerprint || !self.ha_state.role.allows_active_probe() {
+            self.fingerprints.abort_all(&self.epoll);
+            let _ = self.fp_timer.disarm();
+            return;
+        }
+        let now_ms = monotonic_millis();
+        let now_epoch = unix_epoch_secs();
+        let changed = self.fingerprints.step(&self.epoll, now_ms, now_epoch);
+        self.arm_fp_timer(now_ms);
+        if changed {
+            self.rebuild_model();
+        }
+    }
+
+    fn arm_fp_timer(&self, now_ms: u64) {
+        if let Some(deadline) = self.fingerprints.next_deadline_ms() {
+            let delay = deadline.saturating_sub(now_ms).max(20);
+            let _ = self.fp_timer.arm_oneshot_ms(delay);
+        } else {
+            let _ = self.fp_timer.disarm();
+        }
+    }
+
+    fn schedule_fingerprints_for_alive_hosts(&mut self) {
+        if !self.cfg.fingerprint || !self.ha_state.role.allows_active_probe() {
+            return;
+        }
+        let ctx = ProbeContext {
+            zone_map: &self.zone_map,
+            has_firewall_zones: self.has_firewall_zones,
+            cfg: &self.cfg,
+            netlink: &self.netlink_state,
+            ha: &self.ha_state,
+        };
+        // Collect verified primary non-VIP source IP for each eligible non-WAN IPv4 segment.
+        let mut eligible_subnets: Vec<(Ipv4Cidr, Ipv4Addr)> = Vec::new();
+        for iface in &self.netifd_ifaces {
+            for v4 in &iface.ipv4_addrs {
+                if let SegmentEligibility::Eligible { src_ip, .. } =
+                    evaluate_ipv4_segment(iface, v4.cidr, v4.address, &ctx)
+                {
+                    eligible_subnets.push((v4.cidr, src_ip));
+                }
+            }
+        }
+        if eligible_subnets.is_empty() {
+            return;
+        }
+
+        let local_ips = self.netlink_state.local_non_loopback_ips();
+        let now_mono = monotonic_secs();
+        let now_epoch = unix_epoch_secs();
+        let mut alive_v4 = BTreeSet::new();
+        for &ip in self.arp_seen.keys() {
+            if let IpAddr::V4(v4) = ip {
+                if !self.ha_state.is_infrastructure_ip(ip, &local_ips) {
+                    alive_v4.insert(v4);
+                }
+            }
+        }
+        for neigh in self.netlink_state.neighbors.values() {
+            if neigh.state.is_active() {
+                if let IpAddr::V4(v4) = neigh.ip {
+                    if !self.ha_state.is_infrastructure_ip(neigh.ip, &local_ips) {
+                        alive_v4.insert(v4);
+                    }
+                }
+            }
+        }
+        for target_ip in alive_v4 {
+            if let Some(&(_, src_ip)) = eligible_subnets
+                .iter()
+                .find(|&&(cidr, _)| cidr.contains(target_ip))
+            {
+                self.fingerprints
+                    .schedule_host(target_ip, src_ip, now_mono, now_epoch);
+            }
+        }
+        if self.fingerprints.has_work() {
+            self.step_fingerprinting();
         }
     }
 
@@ -859,6 +1105,7 @@ impl Daemon {
             self.cycle_src_subnets.clear();
             self.update_idle_scan_state();
             self.logger.info("active ARP cycle completed");
+            self.schedule_fingerprints_for_alive_hosts();
         }
     }
 
@@ -909,12 +1156,26 @@ impl Daemon {
         }
         self.ubus_obj_id = None;
         self.ubus_event_obj_id = None;
+        self.ubus_hostapd_sub_id = None;
+        self.subscribed_hostapd_ids.clear();
     }
 
     fn schedule_ubus_reconnect(&mut self) {
         let delay_ms = self.ubus_backoff_sec.saturating_mul(1000);
         let _ = self.ubus_reconnect_timer.arm_oneshot_ms(delay_ms);
         self.ubus_backoff_sec = (self.ubus_backoff_sec.saturating_mul(2)).min(10);
+    }
+
+    fn drain_deferred_ubus(&mut self) {
+        loop {
+            let pending = match self.ubus.as_mut() {
+                Some(conn) if conn.has_deferred_incoming() => conn.take_deferred_incoming(),
+                _ => break,
+            };
+            for msg in pending {
+                self.handle_ubus_message(msg);
+            }
+        }
     }
 
     fn sync_ubus_epoll_interest(&mut self) {
@@ -987,6 +1248,19 @@ impl Daemon {
                 }
             }
             if self.poll_netifd() {
+                self.rebuild_model();
+            }
+            return;
+        }
+
+        // Subscription notification from `hostapd.*` (client assoc/disassoc/deauth)?
+        if self.ubus_hostapd_sub_id == Some(objid) {
+            if !no_reply {
+                if let Some(conn) = self.ubus.as_mut() {
+                    let _ = conn.send_status(peer, seq, objid, UBUS_STATUS_OK);
+                }
+            }
+            if self.poll_hostapd() {
                 self.rebuild_model();
             }
             return;
@@ -1215,9 +1489,238 @@ impl Daemon {
         if self.refresh_ha_state() {
             changed = true;
         }
+        if self.poll_hostapd() {
+            changed = true;
+        }
+        if self.poll_apcontroller() {
+            changed = true;
+        }
+        if self.poll_mwan3() {
+            changed = true;
+        }
+        if self.poll_wireguard() {
+            changed = true;
+        }
+        if self.poll_lldp() {
+            changed = true;
+        }
         if changed {
             self.rebuild_model();
         }
+        if self.cfg.fingerprint && self.ha_state.role.allows_active_probe() {
+            self.schedule_fingerprints_for_alive_hosts();
+        }
+    }
+
+    fn poll_hostapd(&mut self) -> bool {
+        if !self.cfg.source_hostapd {
+            if self.hostapd_snap.aps.is_empty() && self.hostapd_snap.clients.is_empty() {
+                return false;
+            }
+            self.hostapd_snap = WifiSnapshot::default();
+            return true;
+        }
+        let Some(conn) = self.ubus.as_mut() else {
+            return false;
+        };
+        let objects = match conn.lookup_prefix("hostapd.*", UBUS_TIMEOUT_MS) {
+            Ok(list) => list,
+            Err(e) => {
+                self.logger.debug(&format!("hostapd lookup failed: {e}"));
+                return false;
+            }
+        };
+        if !objects.is_empty() && self.ubus_hostapd_sub_id.is_none() {
+            if let Ok(sub_id) = conn.add_anonymous_object(UBUS_TIMEOUT_MS) {
+                self.ubus_hostapd_sub_id = Some(sub_id);
+            }
+        }
+        let mut snap = WifiSnapshot::default();
+        let empty = Map::new();
+        for (path, id) in objects {
+            if let Some(sub_id) = self.ubus_hostapd_sub_id {
+                if !self.subscribed_hostapd_ids.contains(&id)
+                    && conn.subscribe(sub_id, id, UBUS_TIMEOUT_MS).is_ok()
+                {
+                    self.subscribed_hostapd_ids.insert(id);
+                }
+            }
+            let status_val = conn
+                .call_by_id(id, "get_status", &empty, UBUS_TIMEOUT_MS)
+                .unwrap_or(Value::Null);
+            let clients_val = conn
+                .call_by_id(id, "get_clients", &empty, UBUS_TIMEOUT_MS)
+                .unwrap_or(Value::Null);
+            let (ap, clients) = parse_hostapd_bss(&path, &status_val, &clients_val);
+            for c in clients {
+                snap.clients.insert(c.mac, c);
+            }
+            snap.aps.push(ap);
+        }
+        snap.aps.sort_by(|a, b| a.id.cmp(&b.id));
+        if snap == self.hostapd_snap {
+            false
+        } else {
+            self.hostapd_snap = snap;
+            true
+        }
+    }
+
+    fn poll_apcontroller(&mut self) -> bool {
+        if !self.cfg.source_apcontroller {
+            if self.apcontroller_snap.aps.is_empty() && self.apcontroller_snap.clients.is_empty() {
+                return false;
+            }
+            self.apcontroller_snap = WifiSnapshot::default();
+            return true;
+        }
+        let now_mono = monotonic_secs();
+        if let Some(prev) = self.last_apcontroller_mono_sec {
+            if now_mono.saturating_sub(prev) < APCONTROLLER_POLL_SEC {
+                return false;
+            }
+        }
+        let Some(conn) = self.ubus.as_mut() else {
+            return false;
+        };
+        self.last_apcontroller_mono_sec = Some(now_mono);
+        let mut args = Map::new();
+        if let Some(sid) = read_rpcd_session_id(&self.paths.rpcd_session) {
+            args.insert("ubus_rpc_session".to_owned(), Value::String(sid));
+        }
+        let next = match conn.call("apcontroller", "status", &args, UBUS_TIMEOUT_MS) {
+            Ok(val) => parse_apcontroller_status(&val),
+            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => WifiSnapshot::default(),
+            Err(e) => {
+                self.logger
+                    .debug(&format!("apcontroller status failed: {e}"));
+                return false;
+            }
+        };
+        if next == self.apcontroller_snap {
+            false
+        } else {
+            self.apcontroller_snap = next;
+            true
+        }
+    }
+
+    fn poll_mwan3(&mut self) -> bool {
+        if !self.cfg.source_mwan3 {
+            if self.mwan3_status.is_empty() {
+                return false;
+            }
+            self.mwan3_status.clear();
+            return true;
+        }
+        let Some(conn) = self.ubus.as_mut() else {
+            return false;
+        };
+        let mut args = Map::new();
+        args.insert("section".to_owned(), Value::String("interfaces".to_owned()));
+        if let Some(sid) = read_rpcd_session_id(&self.paths.rpcd_session) {
+            args.insert("ubus_rpc_session".to_owned(), Value::String(sid));
+        }
+        let next = match conn.call("mwan3", "status", &args, UBUS_TIMEOUT_MS) {
+            Ok(val) => parse_mwan3_status(&val),
+            Err(UbusError::Status(UBUS_STATUS_NOT_FOUND)) => BTreeMap::new(),
+            Err(e) => {
+                self.logger.debug(&format!("mwan3 status failed: {e}"));
+                return false;
+            }
+        };
+        if next == self.mwan3_status {
+            false
+        } else {
+            self.mwan3_status = next;
+            true
+        }
+    }
+
+    fn poll_wireguard(&mut self) -> bool {
+        if !self.cfg.source_wireguard {
+            if self.wg_views.is_empty() {
+                return false;
+            }
+            self.wg_kernel_devs.clear();
+            self.wg_views.clear();
+            return true;
+        }
+        let route_ifaces = self.wireguard_route_ifaces();
+        if self.wg_genl_permitted && !route_ifaces.is_empty() {
+            match query_wireguard_devices(&route_ifaces) {
+                Ok(devs) => self.wg_kernel_devs = devs,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    self.wg_genl_permitted = false;
+                    self.wg_kernel_devs.clear();
+                    self.logger.debug(
+                        "WireGuard genl query denied (CAP_NET_ADMIN not granted); using UCI metadata",
+                    );
+                }
+                Err(_) => {}
+            }
+        } else if route_ifaces.is_empty() {
+            self.wg_kernel_devs.clear();
+        }
+        self.refresh_wireguard_views()
+    }
+
+    fn wireguard_route_ifaces(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for link in self.netlink_state.links.values() {
+            if link.kind == LinkKind::Wireguard {
+                set.insert(link.name.clone());
+            }
+        }
+        for p in &self.wg_uci_peers {
+            set.insert(p.interface.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    fn refresh_wireguard_views(&mut self) -> bool {
+        if !self.cfg.source_wireguard {
+            if self.wg_views.is_empty() {
+                return false;
+            }
+            self.wg_views.clear();
+            return true;
+        }
+        let route_ifaces = self.wireguard_route_ifaces();
+        let next = merge_wireguard_state(
+            &route_ifaces,
+            &self.wg_kernel_devs,
+            &self.wg_uci_peers,
+            unix_epoch_secs(),
+        );
+        if next == self.wg_views {
+            false
+        } else {
+            self.wg_views = next;
+            true
+        }
+    }
+
+    fn poll_lldp(&mut self) -> bool {
+        if !self.cfg.source_lldp {
+            let had =
+                !self.lldp_ubus_neighbors.is_empty() || !self.lldp_table.snapshot().is_empty();
+            self.lldp_ubus_neighbors.clear();
+            self.lldp_table = LldpTable::default();
+            return had;
+        }
+        let mut changed = self.lldp_table.prune_expired(monotonic_secs());
+        if let Some(conn) = self.ubus.as_mut() {
+            let next = match conn.call("lldpd", "status", &Map::new(), UBUS_TIMEOUT_MS) {
+                Ok(val) => parse_lldp_ubus_json(&val, unix_epoch_secs()),
+                Err(_) => Vec::new(),
+            };
+            if next != self.lldp_ubus_neighbors {
+                self.lldp_ubus_neighbors = next;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn poll_netifd(&mut self) -> bool {
@@ -1332,10 +1835,12 @@ impl Daemon {
         self.load_firewall_zones();
         self.load_dhcp_uci();
         self.load_ha_uci();
+        self.load_wg_uci();
         let now_epoch = unix_epoch_secs();
         self.leases.dnsmasq = load_dnsmasq_file(&self.dnsmasq_leasefile, now_epoch);
         self.leases.kea = load_kea_files(&self.paths.kea_leases, now_epoch);
         self.refresh_ha_state();
+        self.refresh_wireguard_views();
         self.update_idle_scan_state();
     }
 
@@ -1410,6 +1915,21 @@ impl Daemon {
         }
     }
 
+    fn load_wg_uci(&mut self) {
+        match read_bounded_file(&self.paths.wg_config) {
+            Ok(text) => self.wg_uci_peers = parse_wireguard_uci(&text),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.debug(&format!(
+                        "WireGuard UCI {} unavailable: {e}",
+                        self.paths.wg_config.display()
+                    ));
+                }
+                self.wg_uci_peers.clear();
+            }
+        }
+    }
+
     fn setup_inotify_watches(&mut self) {
         let Some(ref ino) = self.inotify else {
             return;
@@ -1420,6 +1940,8 @@ impl Daemon {
             &self.paths.firewall,
             &self.paths.dhcp,
             &self.paths.ha_config,
+            &self.paths.wg_config,
+            &self.paths.oui_file,
             &self.dnsmasq_leasefile,
             &self.paths.kea_leases,
         ] {
@@ -1440,6 +1962,58 @@ impl Daemon {
     }
 
     fn rebuild_model(&mut self) {
+        let mut access_points: Vec<AccessPointInfo> = Vec::new();
+        let mut wifi_clients: BTreeMap<MacAddr, WifiClientInfo> = BTreeMap::new();
+        if self.cfg.source_hostapd {
+            access_points.extend(self.hostapd_snap.aps.iter().cloned());
+            for (&mac, c) in &self.hostapd_snap.clients {
+                wifi_clients.insert(mac, c.clone());
+            }
+        }
+        if self.cfg.source_apcontroller {
+            access_points.extend(self.apcontroller_snap.aps.iter().cloned());
+            for (&mac, c) in &self.apcontroller_snap.clients {
+                wifi_clients.entry(mac).or_insert_with(|| c.clone());
+            }
+        }
+        access_points.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut lldp_neighbors: Vec<LldpNeighbor> = if self.cfg.source_lldp {
+            let mut list = self.lldp_table.snapshot();
+            for n in &self.lldp_ubus_neighbors {
+                if !list.iter().any(|x| {
+                    x.local_interface == n.local_interface
+                        && x.chassis_id == n.chassis_id
+                        && x.port_id == n.port_id
+                }) {
+                    list.push(n.clone());
+                }
+            }
+            list.sort_by(|a, b| {
+                a.local_interface
+                    .cmp(&b.local_interface)
+                    .then_with(|| a.chassis_id.cmp(&b.chassis_id))
+                    .then_with(|| a.port_id.cmp(&b.port_id))
+            });
+            list
+        } else {
+            Vec::new()
+        };
+        lldp_neighbors.truncate(256);
+
+        if self.cfg.source_oui {
+            let macs: Vec<MacAddr> = self
+                .netlink_state
+                .neighbors
+                .values()
+                .filter_map(|n| n.mac)
+                .chain(self.arp_seen.values().map(|a| a.mac))
+                .chain(self.leases.all_dynamic().filter_map(|l| l.mac))
+                .chain(wifi_clients.keys().copied())
+                .collect();
+            self.oui_cache.resolve_missing(macs);
+        }
+
         let inputs = BuildInputs {
             local_hostname: &self.local_hostname,
             cfg: &self.cfg,
@@ -1451,6 +2025,13 @@ impl Daemon {
             ha: &self.ha_state,
             arp_seen: &self.arp_seen,
             ping_results: &self.ping_results,
+            mwan3: &self.mwan3_status,
+            access_points: &access_points,
+            wifi_clients: &wifi_clients,
+            wireguard: &self.wg_views,
+            lldp_neighbors: &lldp_neighbors,
+            oui: self.cfg.source_oui.then_some(&self.oui_cache),
+            fingerprints: self.cfg.fingerprint.then_some(&self.fingerprints),
             now_epoch: unix_epoch_secs(),
         };
         if self.cache.rebuild(&inputs) && !self.snapshot_timer_armed {

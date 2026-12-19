@@ -10,13 +10,17 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::fingerprint::{FingerprintEngine, HostFingerprint};
 use crate::ha::{HaRole, HaState};
 use crate::leases::LeaseTable;
+use crate::lldp::LldpNeighbor;
 use crate::netifd::{is_interface_wan, NetifdInterface, ZoneAssignment};
 use crate::netlink::{LinkKind, NeighState, NetlinkState};
 use crate::probe::{evaluate_ipv4_segment, ProbeContext, SegmentEligibility};
+use crate::sources::{AccessPointInfo, Mwan3InterfaceStatus, OuiCache, WifiClientInfo};
 use crate::types::{IpCidr, MacAddr};
 use crate::uci::{atomic_write_bytes, read_bounded_file, DaemonConfig};
+use crate::wireguard::WireguardInterfaceView;
 
 /// Current API schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -57,7 +61,7 @@ impl ScanState {
     }
 }
 
-/// Uplink view (WAN interface).
+/// Uplink view (WAN interface, optionally enriched with `mwan3` status).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UplinkView {
     pub interface: String,
@@ -68,6 +72,16 @@ pub struct UplinkView {
     pub metric: Option<u32>,
     pub gateway_v4: Option<String>,
     pub gateway_v6: Option<String>,
+    #[serde(default)]
+    pub mwan3_status: Option<String>,
+    #[serde(default)]
+    pub mwan3_tracking: Option<String>,
+    #[serde(default)]
+    pub mwan3_score: Option<i32>,
+    #[serde(default)]
+    pub mwan3_uptime: Option<u64>,
+    #[serde(default)]
+    pub mwan3_online_sec: Option<u64>,
 }
 
 /// Router or HA peer infrastructure node.
@@ -117,6 +131,26 @@ pub struct DeviceAddressView {
     pub ping_ok: Option<bool>,
 }
 
+/// Wi-Fi association metadata attached to a device (`hostapd` or `apcontroller`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceWifiView {
+    pub ap: String,
+    pub ap_id: String,
+    pub ssid: String,
+    pub band: String,
+    pub signal_dbm: Option<i32>,
+    pub source: String,
+}
+
+/// LLDP neighbor metadata linked to a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLldpView {
+    pub local_interface: String,
+    pub sys_name: String,
+    pub port_id: String,
+    pub port_desc: String,
+}
+
 /// Unique L2 endpoint merged by canonical MAC address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceView {
@@ -132,6 +166,12 @@ pub struct DeviceView {
     pub last_seen: u64,
     pub sources: Vec<String>,
     pub addresses: Vec<DeviceAddressView>,
+    #[serde(default)]
+    pub wifi: Option<DeviceWifiView>,
+    #[serde(default)]
+    pub lldp: Option<DeviceLldpView>,
+    #[serde(default)]
+    pub fingerprint: Option<HostFingerprint>,
 }
 
 /// Actionable discrepancy or notable host condition.
@@ -167,6 +207,12 @@ pub struct TopologyContent {
     pub segments: Vec<SegmentView>,
     pub devices: Vec<DeviceView>,
     pub findings: Vec<FindingView>,
+    #[serde(default)]
+    pub access_points: Vec<AccessPointInfo>,
+    #[serde(default)]
+    pub wireguard: Vec<WireguardInterfaceView>,
+    #[serde(default)]
+    pub lldp_neighbors: Vec<LldpNeighbor>,
 }
 
 /// Recorded active ARP observation for an IP address.
@@ -213,6 +259,13 @@ pub struct BuildInputs<'a> {
     pub ha: &'a HaState,
     pub arp_seen: &'a BTreeMap<IpAddr, ArpObservation>,
     pub ping_results: &'a BTreeMap<IpAddr, PingObservation>,
+    pub mwan3: &'a BTreeMap<String, Mwan3InterfaceStatus>,
+    pub access_points: &'a [AccessPointInfo],
+    pub wifi_clients: &'a BTreeMap<MacAddr, WifiClientInfo>,
+    pub wireguard: &'a [WireguardInterfaceView],
+    pub lldp_neighbors: &'a [LldpNeighbor],
+    pub oui: Option<&'a OuiCache>,
+    pub fingerprints: Option<&'a FingerprintEngine>,
     pub now_epoch: u64,
 }
 
@@ -353,6 +406,18 @@ impl ModelCache {
             "findings".to_owned(),
             serde_json::to_value(&self.content.findings).unwrap_or(Value::Array(Vec::new())),
         );
+        map.insert(
+            "access_points".to_owned(),
+            serde_json::to_value(&self.content.access_points).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "wireguard".to_owned(),
+            serde_json::to_value(&self.content.wireguard).unwrap_or(Value::Array(Vec::new())),
+        );
+        map.insert(
+            "lldp_neighbors".to_owned(),
+            serde_json::to_value(&self.content.lldp_neighbors).unwrap_or(Value::Array(Vec::new())),
+        );
         map
     }
 
@@ -477,6 +542,13 @@ fn build_topology_content(
         &mut accums,
         &mut ip_to_lease_host,
     );
+    fold_wifi_clients(
+        inputs,
+        &local_ips,
+        &static_ip_set,
+        prev_addr_seen,
+        &mut accums,
+    );
     attach_pings_and_fallback_hostnames(inputs, &ip_to_lease_host, &mut accums);
 
     let devices = finalize_devices(inputs, accums, &seg_lookups, history);
@@ -488,6 +560,9 @@ fn build_topology_content(
         segments,
         devices,
         findings,
+        access_points: inputs.access_points.to_vec(),
+        wireguard: inputs.wireguard.to_vec(),
+        lldp_neighbors: inputs.lldp_neighbors.to_vec(),
     }
 }
 
@@ -641,6 +716,43 @@ fn fold_leases(
     }
 }
 
+fn fold_wifi_clients(
+    inputs: &BuildInputs<'_>,
+    local_ips: &[IpAddr],
+    static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    prev_addr_seen: &BTreeMap<(MacAddr, IpAddr), u64>,
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+) {
+    for (&mac, client) in inputs.wifi_clients {
+        if !mac.is_usable_unicast() {
+            continue;
+        }
+        let entry = accums.entry(mac).or_default();
+        entry.sources.insert(client.source.clone());
+        set_hostname_with_prio(entry, &client.hostname, 1);
+        if let Some(ip) = client.ip {
+            if !inputs.ha.is_infrastructure_ip(ip, local_ips) {
+                let seen = prev_addr_seen
+                    .get(&(mac, ip))
+                    .copied()
+                    .unwrap_or(inputs.now_epoch);
+                entry
+                    .addresses
+                    .entry(ip)
+                    .or_insert_with(|| DeviceAddressAccum {
+                        ip,
+                        device: None,
+                        neigh_state: NeighState::None,
+                        last_seen: seen,
+                        static_lease: static_ip_set.contains(&(mac, ip)),
+                        arp_seen: false,
+                        ping_ok: None,
+                    });
+            }
+        }
+    }
+}
+
 fn attach_pings_and_fallback_hostnames(
     inputs: &BuildInputs<'_>,
     ip_to_lease_host: &BTreeMap<IpAddr, String>,
@@ -664,6 +776,7 @@ fn attach_pings_and_fallback_hostnames(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn finalize_devices(
     inputs: &BuildInputs<'_>,
     accums: BTreeMap<MacAddr, DeviceAccum>,
@@ -710,19 +823,73 @@ fn finalize_devices(
             .collect();
         addresses.sort_by(|a, b| a.ip.cmp(&b.ip));
 
+        let vendor = if inputs.cfg.source_oui {
+            inputs
+                .oui
+                .and_then(|o| o.lookup_cached(mac))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let wifi = inputs.wifi_clients.get(&mac).map(|c| DeviceWifiView {
+            ap: c.ap_name.clone(),
+            ap_id: c.ap_id.clone(),
+            ssid: c.ssid.clone(),
+            band: c.band.clone(),
+            signal_dbm: c.signal_dbm,
+            source: c.source.clone(),
+        });
+        let lldp = inputs
+            .lldp_neighbors
+            .iter()
+            .find(|n| {
+                n.chassis_mac == Some(mac)
+                    || n.mgmt_ip
+                        .as_deref()
+                        .is_some_and(|mip| addresses.iter().any(|a| a.ip == mip))
+            })
+            .map(|n| DeviceLldpView {
+                local_interface: n.local_interface.clone(),
+                sys_name: n.sys_name.clone(),
+                port_id: n.port_id.clone(),
+                port_desc: n.port_desc.clone(),
+            });
+        let fingerprint = inputs.fingerprints.and_then(|eng| {
+            addresses
+                .iter()
+                .filter_map(|a| a.ip.parse::<IpAddr>().ok())
+                .find_map(|ip| eng.get(ip).cloned())
+        });
+        let mut hostname = accum.hostname;
+        if hostname.is_empty() {
+            if let Some(ptr) = fingerprint.as_ref().and_then(|fp| fp.ptr.as_deref()) {
+                ptr.clone_into(&mut hostname);
+            }
+        }
+        let mut sources: BTreeSet<String> = accum.sources;
+        if lldp.is_some() {
+            sources.insert("lldp".to_owned());
+        }
+        if fingerprint.is_some() {
+            sources.insert("fingerprint".to_owned());
+        }
+
         devices.push(DeviceView {
             mac,
             locally_administered: mac.is_locally_administered(),
-            vendor: None,
+            vendor,
             alias,
-            hostname: accum.hostname,
+            hostname,
             kind,
             known,
             bridge_port: inputs.netlink.bridge_port_for_mac(mac, None),
             first_seen: ts.first_seen,
             last_seen: ts.last_seen,
-            sources: accum.sources.into_iter().collect(),
+            sources: sources.into_iter().collect(),
             addresses,
+            wifi,
+            lldp,
+            fingerprint,
         });
     }
 
@@ -765,6 +932,7 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
             .zone_map
             .get(&iface.name)
             .map_or_else(|| "wan".to_owned(), |z| z.zone_name.clone());
+        let mw = inputs.mwan3.get(&iface.name);
         out.push(UplinkView {
             interface: iface.name.clone(),
             device: iface.effective_device().map(str::to_owned),
@@ -774,6 +942,11 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
             metric: iface.metric,
             gateway_v4: iface.gateway_v4.map(|g| g.to_string()),
             gateway_v6: iface.gateway_v6.map(|g| g.to_string()),
+            mwan3_status: mw.map(|m| m.status.clone()),
+            mwan3_tracking: mw.map(|m| m.tracking.clone()),
+            mwan3_score: mw.and_then(|m| m.score),
+            mwan3_uptime: mw.and_then(|m| m.uptime_sec),
+            mwan3_online_sec: mw.and_then(|m| m.online_sec),
         });
     }
     out
@@ -1236,6 +1409,8 @@ mod tests {
         let cfg = DaemonConfig::default();
         let ha = HaState::default();
         let mut cache = ModelCache::new();
+        let empty_mwan3 = BTreeMap::new();
+        let empty_wifi = BTreeMap::new();
         let inputs = BuildInputs {
             local_hostname: "router-lab",
             cfg: &cfg,
@@ -1247,6 +1422,13 @@ mod tests {
             ha: &ha,
             arp_seen: &arp_seen,
             ping_results: &ping_results,
+            mwan3: &empty_mwan3,
+            access_points: &[],
+            wifi_clients: &empty_wifi,
+            wireguard: &[],
+            lldp_neighbors: &[],
+            oui: None,
+            fingerprints: None,
             now_epoch: 1000,
         };
 
