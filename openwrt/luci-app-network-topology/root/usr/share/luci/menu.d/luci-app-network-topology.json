@@ -1,0 +1,29 @@
+{
+	"admin/status/network-topology": {
+		"title": "Network topology",
+		"order": 45,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-network-topology" ],
+			"uci": { "network-topology": true }
+		}
+	},
+	"admin/status/network-topology/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "network-topology/overview"
+		}
+	},
+	"admin/status/network-topology/settings": {
+		"title": "Settings",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "network-topology/settings"
+		}
+	}
+}

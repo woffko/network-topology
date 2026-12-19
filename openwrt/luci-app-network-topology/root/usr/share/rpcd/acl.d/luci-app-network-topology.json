@@ -1,0 +1,17 @@
+{
+	"luci-app-network-topology": {
+		"description": "Grant access to Network topology discovery status and configuration",
+		"read": {
+			"ubus": {
+				"network-topology": [ "status", "get" ]
+			},
+			"uci": [ "network-topology" ]
+		},
+		"write": {
+			"ubus": {
+				"network-topology": [ "refresh", "set_alias", "ack" ]
+			},
+			"uci": [ "network-topology" ]
+		}
+	}
+}

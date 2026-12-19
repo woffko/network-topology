@@ -1,0 +1,452 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "%d Wi-Fi"
+msgstr ""
+
+msgid "%d devices"
+msgstr ""
+
+msgid "%d/%d active"
+msgstr ""
+
+msgid "%dd ago"
+msgstr ""
+
+msgid "%dh ago"
+msgstr ""
+
+msgid "%dm ago"
+msgstr ""
+
+msgid "%ds ago"
+msgstr ""
+
+msgid "+%d more access points"
+msgstr ""
+
+msgid "ARP scan interval (seconds)"
+msgstr ""
+
+msgid "Access point"
+msgstr ""
+
+msgid "Access points (%d)"
+msgstr ""
+
+msgid "Acknowledge failed: %s"
+msgstr ""
+
+msgid "Active discovery cycle started."
+msgstr ""
+
+msgid "Addresses: %s"
+msgstr ""
+
+msgid "All"
+msgstr ""
+
+msgid "All mine"
+msgstr ""
+
+msgid "All mine (%d)"
+msgstr ""
+
+msgid "Also: %s"
+msgstr ""
+
+msgid "Camera"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Combined ARP and ICMP rate across all interfaces (hard limit 50 pps). Default: 20."
+msgstr ""
+
+msgid "Configure gentle active ARP discovery, rate limits, excluded networks, optional passive sources, and opt-in host identification. WAN firewall zones and VRRP VIP addresses are never probed."
+msgstr ""
+
+msgid "Custom device name (max 40 chars)"
+msgstr ""
+
+msgid "Defer active cycles when 1-minute loadavg exceeds this value. 0 means automatic (2 x CPU count)."
+msgstr ""
+
+msgid "Deferred (high load)"
+msgstr ""
+
+msgid "Desktop PC"
+msgstr ""
+
+msgid "Device type"
+msgstr ""
+
+msgid "Devices"
+msgstr ""
+
+msgid "Devices by segment"
+msgstr ""
+
+msgid "Devices without a matched IPv4/IPv6 LAN segment"
+msgstr ""
+
+msgid "Disabled by default. Queries local PTR (127.0.0.1:53), SSH banner (22), HTTP title (80), and TLS certificate CN (443) for alive LAN hosts at most once per 24 hours (max 2 concurrent, 1 s timeout, 4 KiB read cap)."
+msgstr ""
+
+msgid "Discover local hostapd.* access points and subscribe to client events over ubus."
+msgstr ""
+
+msgid "Discovery & active probing"
+msgstr ""
+
+msgid "Display WireGuard interfaces, allowed IPs, peer descriptions, and handshake timestamps without reading keys or exposing external endpoints."
+msgstr ""
+
+msgid "Display alias"
+msgstr ""
+
+msgid "Edit"
+msgstr ""
+
+msgid "Edit device"
+msgstr ""
+
+msgid "Enable active ARP discovery"
+msgstr ""
+
+msgid "Enable host fingerprinting (opt-in)"
+msgstr ""
+
+msgid "Enrich WAN uplinks with mwan3 interface status at most once per minute when installed."
+msgstr ""
+
+msgid "Excluded networks, zones, or interfaces"
+msgstr ""
+
+msgid "Filter by segment"
+msgstr ""
+
+msgid "Findings"
+msgstr ""
+
+msgid "Findings (%d DHCP)"
+msgstr ""
+
+msgid "Firewall zone names, interface names, or CIDRs excluded from active probing (e.g. guest, 198.51.100.0/24). WAN zones are always excluded automatically."
+msgstr ""
+
+msgid "First seen: %s"
+msgstr ""
+
+msgid "Gentle ARP probe rate per interface (hard limit 50 pps). Default: 10."
+msgstr ""
+
+msgid "Global rate limit (packets/s)"
+msgstr ""
+
+msgid "Grant access to Network topology discovery status and configuration"
+msgstr ""
+
+msgid "HA VRRP / sync"
+msgstr ""
+
+msgid "HA peer (offline)"
+msgstr ""
+
+msgid "HA peer (online)"
+msgstr ""
+
+msgid "Handshake: %s"
+msgstr ""
+
+msgid "Hostname: %s"
+msgstr ""
+
+msgid "IP: %s"
+msgstr ""
+
+msgid "Idle"
+msgstr ""
+
+msgid "Internet"
+msgstr ""
+
+msgid "IoT device"
+msgstr ""
+
+msgid "KVM / IPMI"
+msgstr ""
+
+msgid "LAN segments"
+msgstr ""
+
+msgid "LLDP neighbors (%d)"
+msgstr ""
+
+msgid "LLDP neighbors (passive 802.1AB)"
+msgstr ""
+
+msgid "LLDP: %s (%s)"
+msgstr ""
+
+msgid "Laptop"
+msgstr ""
+
+msgid "Last scan: %s"
+msgstr ""
+
+msgid "Last seen: %s"
+msgstr ""
+
+msgid "Link-local IPv6 probe (ff02::1)"
+msgstr ""
+
+msgid "Local Wi-Fi (hostapd)"
+msgstr ""
+
+msgid "Local router"
+msgstr ""
+
+msgid "Local segments"
+msgstr ""
+
+msgid "MAC vendor lookup (arp-scan-database)"
+msgstr ""
+
+msgid "MAC: %s"
+msgstr ""
+
+msgid "Minimum 600 s (10 min), maximum 86400 s (24 h). Default: 1800 s (30 min)."
+msgstr ""
+
+msgid "Multi-WAN status (mwan3)"
+msgstr ""
+
+msgid "NAS"
+msgstr ""
+
+msgid "Network map"
+msgstr ""
+
+msgid "Network topology"
+msgstr ""
+
+msgid "Network topology diagram: %d uplinks, %d router nodes, %d LAN segments, %d access points, %d WireGuard interfaces, %d devices."
+msgstr ""
+
+msgid "Network topology settings"
+msgstr ""
+
+msgid "New"
+msgstr ""
+
+msgid "New / unacknowledged devices (%d)"
+msgstr ""
+
+msgid "No devices discovered yet."
+msgstr ""
+
+msgid "No discrepancies or unacknowledged devices."
+msgstr ""
+
+msgid "No matching devices"
+msgstr ""
+
+msgid "No non-WAN segments detected yet"
+msgstr ""
+
+msgid "Not set"
+msgstr ""
+
+msgid "Optional passive sources"
+msgstr ""
+
+msgid "Other"
+msgstr ""
+
+msgid "Other / link-local"
+msgstr ""
+
+msgid "Overview"
+msgstr ""
+
+msgid "Passive only"
+msgstr ""
+
+msgid "Passively listen for IEEE 802.1AB LLDP frames to map adjacent switches and ports."
+msgstr ""
+
+msgid "Per-interface rate (packets/s)"
+msgstr ""
+
+msgid "Phone"
+msgstr ""
+
+msgid "Poll apcontroller status at most once every 2 minutes when installed. Credentials and key paths are never read or exposed."
+msgstr ""
+
+msgid "Printer"
+msgstr ""
+
+msgid "Probing"
+msgstr ""
+
+msgid "Random / locally administered MAC"
+msgstr ""
+
+msgid "Random MAC"
+msgstr ""
+
+msgid "Refresh (%ds)"
+msgstr ""
+
+msgid "Refresh deferred (%s, cooldown %ds)."
+msgstr ""
+
+msgid "Refresh failed: %s"
+msgstr ""
+
+msgid "Refresh now"
+msgstr ""
+
+msgid "Refresh unavailable"
+msgstr ""
+
+msgid "Remote access points (apcontroller)"
+msgstr ""
+
+msgid "Resolve IEEE hardware vendor names from /usr/share/arp-scan/ieee-oui.txt when installed. Locally administered (random) MACs are never mapped to a vendor."
+msgstr ""
+
+msgid "Router"
+msgstr ""
+
+msgid "Save"
+msgstr ""
+
+msgid "Save failed: %s"
+msgstr ""
+
+msgid "Scanning..."
+msgstr ""
+
+msgid "Search devices"
+msgstr ""
+
+msgid "Search name, IP, MAC, vendor, Wi-Fi..."
+msgstr ""
+
+msgid "Send one ICMPv6 echo to ff02::1 per eligible interface per cycle to refresh NDP neighbors."
+msgstr ""
+
+msgid "Server"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Silent on ICMP (ARP only)"
+msgstr ""
+
+msgid "Silent on ICMP / ARP only (%d)"
+msgstr ""
+
+msgid "Snapshot: %s"
+msgstr ""
+
+msgid "Solid lines indicate active links; dashed lines indicate standby or down paths. Switch physical ports require LLDP."
+msgstr ""
+
+msgid "Sources: %s"
+msgstr ""
+
+msgid "Standalone"
+msgstr ""
+
+msgid "Standby (HA backup)"
+msgstr ""
+
+msgid "State: "
+msgstr ""
+
+msgid "Static DHCP"
+msgstr ""
+
+msgid "Static DHCP mismatches (%d)"
+msgstr ""
+
+msgid "Switch"
+msgstr ""
+
+msgid "System load limit (1-min loadavg)"
+msgstr ""
+
+msgid "TV / Media"
+msgstr ""
+
+msgid "Tablet"
+msgstr ""
+
+msgid "This is mine"
+msgstr ""
+
+msgid "UPS"
+msgstr ""
+
+msgid "Unknown"
+msgstr ""
+
+msgid "Unnamed device"
+msgstr ""
+
+msgid "Unnamed devices (%d)"
+msgstr ""
+
+msgid "Virtual machine"
+msgstr ""
+
+msgid "VoIP phone"
+msgstr ""
+
+msgid "When disabled, the daemon collects topology purely passively from netlink, netifd, and DHCP leases."
+msgstr ""
+
+msgid "Wi-Fi clients (%d AP)"
+msgstr ""
+
+msgid "WireGuard (%d)"
+msgstr ""
+
+msgid "WireGuard peers"
+msgstr ""
+
+msgid "WireGuard peers (public metadata only)"
+msgstr ""
+
+msgid "bond: %s"
+msgstr ""
+
+msgid "down"
+msgstr ""
+
+msgid "never"
+msgstr ""
+
+msgid "no gateway"
+msgstr ""
+
+msgid "none"
+msgstr ""
+
+msgid "port %s"
+msgstr ""
+
+msgid "ports: %s"
+msgstr ""
+
+msgid "random MAC"
+msgstr ""
+
+msgid "up"
+msgstr ""

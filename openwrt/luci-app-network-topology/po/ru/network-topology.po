@@ -1,0 +1,454 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid "%d Wi-Fi"
+msgstr "%d Wi-Fi"
+
+msgid "%d devices"
+msgstr "устройств: %d"
+
+msgid "%d/%d active"
+msgstr "активно: %d/%d"
+
+msgid "%dd ago"
+msgstr "%d дн. назад"
+
+msgid "%dh ago"
+msgstr "%d ч назад"
+
+msgid "%dm ago"
+msgstr "%d мин назад"
+
+msgid "%ds ago"
+msgstr "%d с назад"
+
+msgid "+%d more access points"
+msgstr "+ ещё %d точек доступа"
+
+msgid "ARP scan interval (seconds)"
+msgstr "Интервал ARP-обхода (секунды)"
+
+msgid "Access point"
+msgstr "Точка доступа"
+
+msgid "Access points (%d)"
+msgstr "Точки доступа (%d)"
+
+msgid "Acknowledge failed: %s"
+msgstr "Не удалось подтвердить устройство: %s"
+
+msgid "Active discovery cycle started."
+msgstr "Активный цикл обнаружения запущен."
+
+msgid "Addresses: %s"
+msgstr "Адреса: %s"
+
+msgid "All"
+msgstr "Все"
+
+msgid "All mine"
+msgstr "Все мои"
+
+msgid "All mine (%d)"
+msgstr "Все мои (%d)"
+
+msgid "Also: %s"
+msgstr "Также: %s"
+
+msgid "Camera"
+msgstr "Камера"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Combined ARP and ICMP rate across all interfaces (hard limit 50 pps). Default: 20."
+msgstr "Общая скорость ARP и ICMP по всем интерфейсам (жёсткий предел 50 пак/с). По умолчанию: 20."
+
+msgid "Configure gentle active ARP discovery, rate limits, excluded networks, optional passive sources, and opt-in host identification. WAN firewall zones and VRRP VIP addresses are never probed."
+msgstr "Настройка щадящего активного ARP-обнаружения, ограничений скорости, исключённых сетей, опциональных пассивных источников и дополнительной идентификации узлов. Зоны WAN и адреса VRRP VIP никогда не опрашиваются."
+
+msgid "Custom device name (max 40 chars)"
+msgstr "Имя устройства (до 40 символов)"
+
+msgid "Defer active cycles when 1-minute loadavg exceeds this value. 0 means automatic (2 x CPU count)."
+msgstr "Откладывать активные циклы, если 1-минутная нагрузка превышает это значение. 0 — автоматически (2 x число ядер)."
+
+msgid "Deferred (high load)"
+msgstr "Отложено (высокая нагрузка)"
+
+msgid "Desktop PC"
+msgstr "Настольный ПК"
+
+msgid "Device type"
+msgstr "Тип устройства"
+
+msgid "Devices"
+msgstr "Устройства"
+
+msgid "Devices by segment"
+msgstr "Устройства по сегментам"
+
+msgid "Devices without a matched IPv4/IPv6 LAN segment"
+msgstr "Устройства вне сопоставленных LAN-сегментов IPv4/IPv6"
+
+msgid "Disabled by default. Queries local PTR (127.0.0.1:53), SSH banner (22), HTTP title (80), and TLS certificate CN (443) for alive LAN hosts at most once per 24 hours (max 2 concurrent, 1 s timeout, 4 KiB read cap)."
+msgstr "Отключено по умолчанию. Запрашивает локальный PTR (127.0.0.1:53), баннер SSH (22), заголовок HTTP (80) и CN сертификата TLS (443) для живых узлов LAN не чаще раза в 24 часа (макс. 2 одновременно, таймаут 1 с, предел чтения 4 КиБ)."
+
+msgid "Discover local hostapd.* access points and subscribe to client events over ubus."
+msgstr "Обнаруживать локальные точки доступа hostapd.* и подписываться на события клиентов по ubus."
+
+msgid "Discovery & active probing"
+msgstr "Обнаружение и активный опрос"
+
+msgid "Display WireGuard interfaces, allowed IPs, peer descriptions, and handshake timestamps without reading keys or exposing external endpoints."
+msgstr "Показывать интерфейсы WireGuard, разрешённые IP, описания пиров и время рукопожатия без чтения ключей и раскрытия внешних адресов."
+
+msgid "Display alias"
+msgstr "Отображаемое имя"
+
+msgid "Edit"
+msgstr "Изменить"
+
+msgid "Edit device"
+msgstr "Редактировать устройство"
+
+msgid "Enable active ARP discovery"
+msgstr "Включить активное ARP-обнаружение"
+
+msgid "Enable host fingerprinting (opt-in)"
+msgstr "Включить идентификацию узлов (opt-in)"
+
+msgid "Enrich WAN uplinks with mwan3 interface status at most once per minute when installed."
+msgstr "Дополнять аплинки WAN статусом mwan3 не чаще раза в минуту, если пакет установлен."
+
+msgid "Excluded networks, zones, or interfaces"
+msgstr "Исключённые сети, зоны или интерфейсы"
+
+msgid "Filter by segment"
+msgstr "Фильтр по сегменту"
+
+msgid "Findings"
+msgstr "Замечания"
+
+msgid "Findings (%d DHCP)"
+msgstr "Замечания (%d DHCP)"
+
+msgid "Firewall zone names, interface names, or CIDRs excluded from active probing (e.g. guest, 198.51.100.0/24). WAN zones are always excluded automatically."
+msgstr "Имена зон межсетевого экрана, интерфейсов или подсети CIDR, исключённые из активного опроса (например, guest, 198.51.100.0/24). Зоны WAN исключаются автоматически."
+
+msgid "First seen: %s"
+msgstr "Впервые замечено: %s"
+
+msgid "Gentle ARP probe rate per interface (hard limit 50 pps). Default: 10."
+msgstr "Щадящая скорость ARP-опроса на интерфейс (жёсткий предел 50 пак/с). По умолчанию: 10."
+
+msgid "Global rate limit (packets/s)"
+msgstr "Общий лимит скорости (пакетов/с)"
+
+msgid "Grant access to Network topology discovery status and configuration"
+msgstr "Предоставить доступ к статусу и настройкам топологии сети"
+
+msgid "HA VRRP / sync"
+msgstr "HA VRRP / синхронизация"
+
+msgid "HA peer (offline)"
+msgstr "Узел HA (не в сети)"
+
+msgid "HA peer (online)"
+msgstr "Узел HA (в сети)"
+
+msgid "Handshake: %s"
+msgstr "Рукопожатие: %s"
+
+msgid "Hostname: %s"
+msgstr "Имя узла: %s"
+
+msgid "IP: %s"
+msgstr "IP: %s"
+
+msgid "Idle"
+msgstr "Ожидание"
+
+msgid "Internet"
+msgstr "Интернет"
+
+msgid "IoT device"
+msgstr "IoT-устройство"
+
+msgid "KVM / IPMI"
+msgstr "KVM / IPMI"
+
+msgid "LAN segments"
+msgstr "Сегменты LAN"
+
+msgid "LLDP neighbors (%d)"
+msgstr "Соседи LLDP (%d)"
+
+msgid "LLDP neighbors (passive 802.1AB)"
+msgstr "Соседи LLDP (пассивный 802.1AB)"
+
+msgid "LLDP: %s (%s)"
+msgstr "LLDP: %s (%s)"
+
+msgid "Laptop"
+msgstr "Ноутбук"
+
+msgid "Last scan: %s"
+msgstr "Последний обход: %s"
+
+msgid "Last seen: %s"
+msgstr "Последняя активность: %s"
+
+msgid "Link-local IPv6 probe (ff02::1)"
+msgstr "Локальный опрос IPv6 (ff02::1)"
+
+msgid "Local Wi-Fi (hostapd)"
+msgstr "Локальный Wi-Fi (hostapd)"
+
+msgid "Local router"
+msgstr "Локальный маршрутизатор"
+
+msgid "Local segments"
+msgstr "Локальные сегменты"
+
+msgid "MAC vendor lookup (arp-scan-database)"
+msgstr "Определение производителя по MAC (arp-scan-database)"
+
+msgid "MAC: %s"
+msgstr "MAC: %s"
+
+msgid "Minimum 600 s (10 min), maximum 86400 s (24 h). Default: 1800 s (30 min)."
+msgstr "Минимум 600 с (10 мин), максимум 86400 с (24 ч). По умолчанию: 1800 с (30 мин)."
+
+msgid "Multi-WAN status (mwan3)"
+msgstr "Статус Multi-WAN (mwan3)"
+
+msgid "NAS"
+msgstr "NAS"
+
+msgid "Network map"
+msgstr "Схема сети"
+
+msgid "Network topology"
+msgstr "Топология сети"
+
+msgid "Network topology diagram: %d uplinks, %d router nodes, %d LAN segments, %d access points, %d WireGuard interfaces, %d devices."
+msgstr "Схема топологии сети: аплинков — %d, узлов маршрутизатора — %d, сегментов LAN — %d, точек доступа — %d, интерфейсов WireGuard — %d, устройств — %d."
+
+msgid "Network topology settings"
+msgstr "Настройки топологии сети"
+
+msgid "New"
+msgstr "Новое"
+
+msgid "New / unacknowledged devices (%d)"
+msgstr "Новые / неподтверждённые устройства (%d)"
+
+msgid "No devices discovered yet."
+msgstr "Устройства пока не обнаружены."
+
+msgid "No discrepancies or unacknowledged devices."
+msgstr "Расхождений и неподтверждённых устройств нет."
+
+msgid "No matching devices"
+msgstr "Нет подходящих устройств"
+
+msgid "No non-WAN segments detected yet"
+msgstr "Локальные сегменты (не WAN) пока не обнаружены"
+
+msgid "Not set"
+msgstr "Не задан"
+
+msgid "Optional passive sources"
+msgstr "Опциональные пассивные источники"
+
+msgid "Other"
+msgstr "Другое"
+
+msgid "Other / link-local"
+msgstr "Прочие / link-local"
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Passive only"
+msgstr "Только пассивный режим"
+
+msgid "Passively listen for IEEE 802.1AB LLDP frames to map adjacent switches and ports."
+msgstr "Пассивно принимать кадры IEEE 802.1AB LLDP для определения соседних коммутаторов и портов."
+
+msgid "Per-interface rate (packets/s)"
+msgstr "Скорость на интерфейс (пакетов/с)"
+
+msgid "Phone"
+msgstr "Телефон"
+
+msgid "Poll apcontroller status at most once every 2 minutes when installed. Credentials and key paths are never read or exposed."
+msgstr "Опрашивать статус apcontroller не чаще раза в 2 минуты, если пакет установлен. Учётные данные и пути к ключам никогда не читаются и не передаются."
+
+msgid "Printer"
+msgstr "Принтер"
+
+msgid "Probing"
+msgstr "Идёт обход"
+
+msgid "Random / locally administered MAC"
+msgstr "Случайный / локально назначенный MAC"
+
+msgid "Random MAC"
+msgstr "Случайный MAC"
+
+msgid "Refresh (%ds)"
+msgstr "Обновить (%d с)"
+
+msgid "Refresh deferred (%s, cooldown %ds)."
+msgstr "Обновление отложено (%s, пауза %d с)."
+
+msgid "Refresh failed: %s"
+msgstr "Ошибка обновления: %s"
+
+msgid "Refresh now"
+msgstr "Обновить сейчас"
+
+msgid "Refresh unavailable"
+msgstr "Обновление недоступно"
+
+msgid "Remote access points (apcontroller)"
+msgstr "Удалённые точки доступа (apcontroller)"
+
+msgid "Resolve IEEE hardware vendor names from /usr/share/arp-scan/ieee-oui.txt when installed. Locally administered (random) MACs are never mapped to a vendor."
+msgstr "Определять производителя оборудования по /usr/share/arp-scan/ieee-oui.txt, если файл установлен. Локально назначенные (случайные) MAC-адреса не сопоставляются производителю."
+
+msgid "Router"
+msgstr "Маршрутизатор"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Save failed: %s"
+msgstr "Ошибка сохранения: %s"
+
+msgid "Scanning..."
+msgstr "Сканирование..."
+
+msgid "Search devices"
+msgstr "Поиск устройств"
+
+msgid "Search name, IP, MAC, vendor, Wi-Fi..."
+msgstr "Поиск по имени, IP, MAC, производителю, Wi-Fi..."
+
+msgid "Send one ICMPv6 echo to ff02::1 per eligible interface per cycle to refresh NDP neighbors."
+msgstr "Отправлять один запрос ICMPv6 echo на ff02::1 по каждому разрешённому интерфейсу за цикл для обновления соседей NDP."
+
+msgid "Server"
+msgstr "Сервер"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Silent on ICMP (ARP only)"
+msgstr "Не отвечает на ICMP (только ARP)"
+
+msgid "Silent on ICMP / ARP only (%d)"
+msgstr "Не отвечают на ICMP / только ARP (%d)"
+
+msgid "Snapshot: %s"
+msgstr "Снимок: %s"
+
+msgid "Solid lines indicate active links; dashed lines indicate standby or down paths. Switch physical ports require LLDP."
+msgstr "Сплошные линии — активные каналы; пунктирные — резервные или неактивные пути. Определение физических портов коммутатора требует LLDP."
+
+msgid "Sources: %s"
+msgstr "Источники: %s"
+
+msgid "Standalone"
+msgstr "Одиночный"
+
+msgid "Standby (HA backup)"
+msgstr "Резерв (HA backup)"
+
+msgid "State: "
+msgstr "Состояние: "
+
+msgid "Static DHCP"
+msgstr "Статический DHCP"
+
+msgid "Static DHCP mismatches (%d)"
+msgstr "Расхождения статического DHCP (%d)"
+
+msgid "Switch"
+msgstr "Коммутатор"
+
+msgid "System load limit (1-min loadavg)"
+msgstr "Предел нагрузки системы (1-мин loadavg)"
+
+msgid "TV / Media"
+msgstr "ТВ / Медиа"
+
+msgid "Tablet"
+msgstr "Планшет"
+
+msgid "This is mine"
+msgstr "Это моё"
+
+msgid "UPS"
+msgstr "ИБП"
+
+msgid "Unknown"
+msgstr "Неизвестно"
+
+msgid "Unnamed device"
+msgstr "Устройство без имени"
+
+msgid "Unnamed devices (%d)"
+msgstr "Устройства без имени (%d)"
+
+msgid "Virtual machine"
+msgstr "Виртуальная машина"
+
+msgid "VoIP phone"
+msgstr "VoIP-телефон"
+
+msgid "When disabled, the daemon collects topology purely passively from netlink, netifd, and DHCP leases."
+msgstr "При отключении демон собирает топологию только пассивно из netlink, netifd и аренд DHCP."
+
+msgid "Wi-Fi clients (%d AP)"
+msgstr "Клиенты Wi-Fi (%d ТД)"
+
+msgid "WireGuard (%d)"
+msgstr "WireGuard (%d)"
+
+msgid "WireGuard peers"
+msgstr "Пиры WireGuard"
+
+msgid "WireGuard peers (public metadata only)"
+msgstr "Пиры WireGuard (только публичные метаданные)"
+
+msgid "bond: %s"
+msgstr "агрегация: %s"
+
+msgid "down"
+msgstr "отключён"
+
+msgid "never"
+msgstr "никогда"
+
+msgid "no gateway"
+msgstr "нет шлюза"
+
+msgid "none"
+msgstr "нет"
+
+msgid "port %s"
+msgstr "порт %s"
+
+msgid "ports: %s"
+msgstr "порты: %s"
+
+msgid "random MAC"
+msgstr "случайный MAC"
+
+msgid "up"
+msgstr "активен"
