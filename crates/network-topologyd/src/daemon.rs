@@ -1339,6 +1339,11 @@ impl Daemon {
             if let Some(parent) = p.parent() {
                 dirs.insert(parent.to_path_buf());
             }
+            if let Ok(real) = std::fs::canonicalize(p) {
+                if let Some(parent) = real.parent() {
+                    dirs.insert(parent.to_path_buf());
+                }
+            }
         }
         for dir in dirs {
             if let Ok(wd) = ino.add_watch(&dir) {
