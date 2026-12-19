@@ -50,6 +50,14 @@ cargo test
 
 ## Building the OpenWrt Package (`x86_64`)
 
+On WSL2 hosts, sanitize `PATH` first so Windows entries containing spaces do
+not break OpenWrt's `find -execdir`:
+
+```sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+```
+
 1. Link the local `openwrt/` directory into the SDK `feeds.conf`:
 
    ```sh

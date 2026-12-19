@@ -255,103 +255,27 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
   inheritable, ambient) so `AF_PACKET` ARP and optional ICMPv6 raw sockets work
   without root.
 - **Filesystem permissions:**
-  - `/tmp/network-topology` created by `init.d` owned by `ntopo:ntopo` (`0750`).
-  - `/etc/config/network-topology` owned `root:ntopo` (`0660`) — wait: to allow
-    atomic `rename` inside `/etc/config` without granting write access to all
-    of `/etc/config`, `set_alias`/`ack` either stores user overrides in a
-    dedicated `/etc/network-topology/aliases.uci` or `/etc/config/network-topology`
-    is updated via a dedicated directory `/etc/network-topology` (`ntopo:ntopo`)
-    OR if `/etc/config/network-topology` must be updated atomically by `ntopo`,
-    let's verify the exact non-root permission mechanics carefully:
-    - On Linux, `rename(tmp, /etc/config/network-topology)` requires write
-      permission on `/etc/config`, which `ntopo` MUST NOT have (otherwise
-      `ntopo` could touch `/etc/config/firewall` or `/etc/config/dropbear`!).
-    - Solution: keep `/etc/config/network-topology` as a symlink or keep user
-      overrides/config cleanly handled: wait — Goal 1 Step 10 specifically
-      requires:
-      "`set_alias` и `ack` пишут только `/etc/config/network-topology` атомарно (временный файл + rename, с проверкой входа: MAC, имя ≤ 40 символов без управляющих, тип из списка)."
-      Wait: how can non-root `ntopo` atomically rename onto
-      `/etc/config/network-topology` without having write permission on
-      `/etc/config/`?
-      If `/etc/config/network-topology` is a symlink to
-      `/etc/network-topology/network-topology` where `/etc/network-topology/` is
-      owned by `ntopo:ntopo` (`0750`), then:
-      1. OpenWrt's `uci get network-topology.main.enabled` and LuCI's CBI/UCI
-         follow `/etc/config/network-topology` transparently (Wait: let's test
-         whether OpenWrt's `uci commit network-topology` replaces symlinks!).
-      2. Wait: `uci commit` does `rename("/etc/config/.network-topology.uci-...", "/etc/config/network-topology")`, which WOULD replace a symlink with a regular file!
-      3. Let's analyze the real trade-off cleanly!
-         - Option 1: `/etc/network-topology/config` (`ntopo:ntopo`, `0750`) +
-           symlink from `/etc/config/network-topology` (breaks if `uci commit`
-           overwrites symlink).
-         - Option 2: `ntopo` writes `/etc/network-topology/state.uci` (atomic
-           temp + rename inside `/etc/network-topology/`, owned `ntopo:ntopo`,
-           `0750`), while `/etc/config/network-topology` holds admin UCI
-           settings (read-only for `ntopo`). Wait: Goal 1 Step 10 says
-           "`set_alias` и `ack` пишут только `/etc/config/network-topology`
-           атомарно (временный файл + rename...)" AND Goal 2 Step 5 says
-           "переименование сохраняется в UCI и переживает перезапуск демона".
-         - Option 3: `network-topologyd` resolves `/etc/config/network-topology`
-           via `realpath` when writing: if `/etc/config/network-topology` is a
-           regular file inside a directory writable by the process (e.g. unit
-           tests, root, or ACL/dir group), it performs `tmp + fsync + rename`
-           directly in that directory; on OpenWrt with `ntopo`, we check in the
-           QEMU VM whether `uci` supports `ntopo`-owned subdir or whether
-           `procd` + `ntopo` + `CAP_DAC_OVERRIDE` or a dedicated UCI file works
-           best — wait: NEVER grant `CAP_DAC_OVERRIDE` (that's effectively root
-           for the entire filesystem!). Instead, let's check how OpenWrt
-           packages (like `dnsmasq`, `odhcpd`, `rpcd`, or `topologifi`) handle
-           writing `/etc/config/<pkg>`!
-         - Wait: in `procd` / OpenWrt, `uci` CLI (used by LuCI settings) writes
-           `/etc/config/<pkg>` as `root` (via `rpcd`), whereas if `ntopo` needs
-           to atomically update `/etc/config/network-topology`, the ONLY clean
-           least-privilege Linux ways without `CAP_DAC_OVERRIDE` and without
-           giving `ntopo` write permission to `/etc/config` are:
-           (a) `openwrt/network-topology` keeps `/etc/config/network-topology`
-               as the admin UCI config (read-only to `ntopo`), AND stores
-               aliases/acks in `/etc/config/network-topology` ONLY when running
-               in a writable config dir, OR uses a dedicated
-               `/etc/network-topology/devices` directory (`ntopo:ntopo`, `0750`)
-               — wait: would LuCI `uci` see `/etc/config/network-topology` if
-               aliases are in `/etc/network-topology/`? No, `uci -c /etc/config`
-               only reads `/etc/config/`!
-           (b) What if we store aliases in `/etc/config/network-topology` when
-               parent dir is writable, AND on OpenWrt check how `/etc/config/network-topology`
-               permissions behave with `ntopo`? Wait: if `/etc/config/network-topology`
-               is `0660 root:ntopo`, `ntopo` can open it `O_WRONLY | O_TRUNC`
-               in-place, NOT `rename` in `/etc/config/` (since `/etc/config` is
-               `0755 root:root`). Whereas if `/etc/network-topology/` is `0750
-               ntopo:ntopo` and `/etc/config/network-topology` is a symlink ->
-               `/etc/network-topology/network-topology`, AND we test in QEMU
-               what `uci commit network-topology` does to a symlink!
-           Let's test `uci` behavior on OpenWrt 25.12.6 in our QEMU VM during
-           Step 11/12! And in `DESIGN.md` let's document the exact design:
-           daemon attempts atomic temp-file + `fsync` + `rename` in the
-           resolved parent directory of `config_path` (following a symlink if
-           `/etc/config/network-topology` points into `/etc/network-topology/`
-           owned by `ntopo:ntopo`, so `/etc/config` itself remains `0755
-           root:root` and `ntopo` NEVER gains write access to `/etc/config`!).
-           Wait — what if `uci commit network-topology` (in Goal 2 Settings
-           page) runs as root and replaces a symlink? We can put a tiny
-           `config_dir` check OR separate `/etc/config/network-topology`
-           (global settings, modified only by LuCI/UCI as root) vs
-           `/etc/config/network-topology-devices` (symlink into
-           `/etc/network-topology/devices`, NEVER touched by `uci commit
-           network-topology`!) — wait: Goal 1 Step 10 specifically says:
-           "`set_alias` и `ack` пишут только `/etc/config/network-topology`
-           атомарно (временный файл + rename...)"!
-           Let's double check! If `procd` init script restores the symlink on
-           `service_triggers` reload if `uci commit` replaced it (merging new
-           global options into `/etc/network-topology/network-topology` and
-           re-symlinking), OR if `uci commit` on OpenWrt actually preserves
-           symlinks (let's test in QEMU!). That gives us BOTH:
-           1. `ntopo` has ZERO write permissions on `/etc/config/`!
-           2. `set_alias` and `ack` atomically temp-file + `fsync` + `rename`
-              the target of `/etc/config/network-topology`!
-           3. `uci show network-topology` and `uci get network-topology.*`
-              work identically!
-           4. Re-checked live in OpenWrt 25.12.6 QEMU in Step 11/12!
-           That is SO clean and security-sound!
+  - `/tmp/network-topology` is created by `/etc/init.d/network-topology` owned
+    by `ntopo:ntopo` (`0750`) for the throttled warm-start `state.json`.
+  - `/etc/config/` remains `0755 root:root` and stock OpenWrt UCI configs
+    (`/etc/config/firewall`, `/etc/config/dhcp`, `/etc/config/ha-cluster`)
+    remain `0600 root:root`; `ntopo` never gets write access to `/etc/config/`
+    and never mounts `/etc/config/` inside its jail.
+  - At service start/reload, the init script atomically stages read-only copies
+    of `firewall`, `dhcp`, and a secret-filtered copy of `ha-cluster` (with any
+    `secret`/`password`/`key`/`psk` lines stripped) into
+    `/tmp/network-topology-ro/` (`0750 root:ntopo`, files `0640 root:ntopo`)
+    using temp-file + `chown`/`chmod` + `mv` so inotify never observes partial
+    or unreadable files.
+  - For atomic `set_alias` and `ack` persistence without granting `ntopo` write
+    access to `/etc/config/`, `/etc/network-topology/` is owned by `ntopo:ntopo`
+    (`0750`) and `/etc/config/network-topology` is maintained as a symlink to
+    `/etc/network-topology/network-topology`. The daemon writes via
+    `O_NOFOLLOW` temp file + `fsync` + `rename` inside `/etc/network-topology/`.
+    If an administrator edits settings via `uci commit network-topology` (which
+    replaces the symlink with a regular file as `root`), `service_triggers`
+    invokes `reload_service`, whose `prepare_storage()` moves the updated file
+    into `/etc/network-topology/network-topology` and restores the symlink.
 
 - **ubusd ACL (`/usr/share/acl.d/network-topology.json`):**
   Grants user `ntopo` ONLY:
@@ -360,13 +284,24 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
     (`status`)
   - `listen`: `["network.interface*"]`
   - `subscribe`: `[]` (expanded in Stage 2 for `hostapd.*`)
-- **`ujail` / seccomp:**
-  Evaluated in Step 11 on OpenWrt 25.12.6 QEMU. `AF_PACKET` + `NETLINK_ROUTE` +
-  `CAP_NET_RAW` + atomic write to the config target will be tested under
-  `procd_add_jail` with a minimal seccomp policy; if `ujail` blocks `AF_PACKET`
-  or `CAP_NET_RAW` ambient capabilities on 25.12.6, the daemon runs under
-  `procd` with dedicated `ntopo` user and `CAP_NET_RAW` capabilities file, and
-  the exact incompatibility will be documented here.
+
+- **`ujail` and seccomp (verified on OpenWrt 25.12.6 `x86_64`):**
+  - `procd_add_jail network-topologyd requirejail ronly ubus log procfs` with
+    `user/group ntopo`, `capabilities /etc/capabilities/network-topology.json`,
+    and `no_new_privs 1` works cleanly with `AF_PACKET` ARP, raw `ICMPv4`,
+    `ICMPv6 ff02::1`, `NETLINK_ROUTE`, and `ubusd`.
+  - In OpenWrt 25.12.6, `procd` only applies `/etc/capabilities/*.json` when a
+    jail is active; verified `/proc/<pid>/status` shows `Uid=Gid=32768 (ntopo)`,
+    `CapPrm=CapEff=CapAmb=0000000000002000` (`CAP_NET_RAW` only), `NoNewPrivs=1`,
+    and `/etc/config/*` absent from the jailed rootfs.
+  - OpenWrt's `procd-seccomp` (`ujail -S <json>`) works by injecting
+    `LD_PRELOAD=/lib/libpreload-seccomp.so` into dynamically linked binaries.
+    Because `network-topologyd` is a static musl binary (no dynamic linker,
+    avoiding `libubus`/`libubox` soname breakage per architecture), `LD_PRELOAD`
+    does not execute and `/proc/<pid>/status` reports `Seccomp: 0`. Therefore
+    the package does not ship a misleading no-op `procd-seccomp` JSON; native
+    in-process `seccomp(SECCOMP_SET_MODE_FILTER)` BPF can be evaluated as an
+    optional Stage 2 hardening enhancement if desired.
 
 ## 7. `unsafe` Policy
 

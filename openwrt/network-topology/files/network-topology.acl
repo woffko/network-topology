@@ -1,0 +1,16 @@
+{
+	"user": "ntopo",
+	"publish": [ "network-topology" ],
+	"access": {
+		"network.interface": {
+			"methods": [ "dump" ]
+		},
+		"dhcp": {
+			"methods": [ "ipv6leases" ]
+		},
+		"ha-cluster": {
+			"methods": [ "status" ]
+		}
+	},
+	"listen": [ "network.interface*" ]
+}
