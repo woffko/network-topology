@@ -306,6 +306,19 @@ impl ProbeScheduler {
         self.queues.iter().map(|q| q.targets.len()).sum()
     }
 
+    /// Return earliest monotonic timestamp (ms) when the next probe can be sent,
+    /// or `None` if all queues are empty. Pure read-only query.
+    #[must_use]
+    pub fn next_wake_ms(&self) -> Option<u64> {
+        let min_q = self
+            .queues
+            .iter()
+            .filter(|q| !q.targets.is_empty())
+            .map(|q| q.next_allowed_ms)
+            .min()?;
+        Some(min_q.max(self.next_global_ms))
+    }
+
     /// Immediately abort all pending targets on interface `ifindex` (called on link down).
     pub fn abort_interface(&mut self, ifindex: u32) {
         self.queues.retain(|q| q.ifindex != ifindex);
@@ -623,10 +636,10 @@ impl Icmpv4Socket {
 
         // Specify `IP_PKTINFO` with `ipi_spec_dst = src_ip` and `ipi_ifindex = ifindex`
         // so Linux strictly transmits from the verified non-VIP primary address.
-        let cmsg_space = unsafe {
-            libc::CMSG_SPACE(u32::try_from(std::mem::size_of::<libc::in_pktinfo>()).unwrap_or(12))
-        } as usize;
-        let mut cmsg_buf = vec![0u8; cmsg_space.max(64)];
+        let pktinfo_size = u32::try_from(std::mem::size_of::<libc::in_pktinfo>()).unwrap_or(12);
+        let cmsg_space_u32 = unsafe { libc::CMSG_SPACE(pktinfo_size) };
+        let cmsg_len_u32 = unsafe { libc::CMSG_LEN(pktinfo_size) };
+        let mut cmsg_buf = vec![0u8; (cmsg_space_u32 as usize).max(64)];
 
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = (&raw mut dst).cast::<libc::c_void>();
@@ -634,7 +647,14 @@ impl Icmpv4Socket {
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = cmsg_space;
+        #[cfg(target_env = "musl")]
+        {
+            msg.msg_controllen = cmsg_space_u32;
+        }
+        #[cfg(not(target_env = "musl"))]
+        {
+            msg.msg_controllen = cmsg_space_u32 as usize;
+        }
 
         // SAFETY: `msg` has a valid `msg_control` buffer sized with `CMSG_SPACE(sizeof(in_pktinfo))`.
         unsafe {
@@ -642,9 +662,14 @@ impl Icmpv4Socket {
             if !cmsg.is_null() {
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(
-                    u32::try_from(std::mem::size_of::<libc::in_pktinfo>()).unwrap_or(12),
-                ) as usize;
+                #[cfg(target_env = "musl")]
+                {
+                    (*cmsg).cmsg_len = cmsg_len_u32;
+                }
+                #[cfg(not(target_env = "musl"))]
+                {
+                    (*cmsg).cmsg_len = cmsg_len_u32 as usize;
+                }
                 let pktinfo = libc::in_pktinfo {
                     ipi_ifindex: i32::try_from(ifindex).unwrap_or(0),
                     ipi_spec_dst: libc::in_addr {
