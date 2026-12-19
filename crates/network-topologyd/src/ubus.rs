@@ -21,6 +21,8 @@ pub const MAX_INVOKE_DATA_LEN: usize = 16 * 1024;
 const UBUS_HDR_LEN: usize = 8;
 const BLOB_HDR_LEN: usize = 4;
 const MAX_NESTING_DEPTH: usize = 16;
+const MAX_RPC_DATA_FRAMES: usize = 64;
+const MAX_DEFERRED_INCOMING: usize = 256;
 
 // `blob_attr` header bit masks (big-endian on wire).
 const BLOB_ATTR_EXTENDED: u32 = 0x8000_0000;
@@ -708,7 +710,14 @@ impl UbusConn {
                     && (frame.msg_type == UBUS_MSG_DATA || frame.msg_type == UBUS_MSG_STATUS)
                 {
                     match frame.msg_type {
-                        UBUS_MSG_DATA => data_frames.push(frame),
+                        UBUS_MSG_DATA => {
+                            if data_frames.len() >= MAX_RPC_DATA_FRAMES {
+                                return Err(UbusError::Protocol(
+                                    "ubus RPC data frame limit exceeded",
+                                ));
+                            }
+                            data_frames.push(frame);
+                        }
                         UBUS_MSG_STATUS => {
                             let status = find_u32_attr(&frame.body, UBUS_ATTR_STATUS)
                                 .unwrap_or(UBUS_STATUS_UNKNOWN_ERROR);
@@ -717,7 +726,9 @@ impl UbusConn {
                         _ => {}
                     }
                 } else if let Some(ev) = self.classify_async_frame(&frame)? {
-                    self.deferred_incoming.push_back(ev);
+                    if self.deferred_incoming.len() < MAX_DEFERRED_INCOMING {
+                        self.deferred_incoming.push_back(ev);
+                    }
                 }
             }
 

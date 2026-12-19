@@ -25,8 +25,8 @@ stage_ro_file() {
 	fi
 
 	if [ "$filter_secrets" = "1" ]; then
-		# Strip any secret/password/key lines before exposing to ntopo.
-		grep -viE '^[[:space:]]*(option|list)[[:space:]]+[^[:space:]]*(secret|password|key|psk)' \
+		# Strip any secret/password/key/auth/token lines before exposing to ntopo.
+		grep -viE '^[[:space:]]*(option|list)[[:space:]]+[^[:space:]]*(secret|pass|key|psk|token|cred|auth)' \
 			"$src" > "$tmp" 2>/dev/null || : > "$tmp"
 	else
 		cp -f "$src" "$tmp"

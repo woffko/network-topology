@@ -185,11 +185,17 @@ pub fn merge_wireguard_state(
     }
 
     // Include any WireGuard interfaces known from NETLINK_ROUTE or UCI even if
-    // generic netlink returned EPERM (non-root without CAP_NET_ADMIN).
-    for ifname in route_wg_ifaces {
-        by_iface.entry(ifname.clone()).or_insert_with(|| {
+    // generic netlink returned EPERM (non-root without CAP_NET_ADMIN) or the
+    // kernel link is currently down.
+    let all_fallback_ifaces: Vec<&str> = route_wg_ifaces
+        .iter()
+        .map(String::as_str)
+        .chain(uci_by_iface.keys().copied())
+        .collect();
+    for ifname in all_fallback_ifaces {
+        by_iface.entry(ifname.to_owned()).or_insert_with(|| {
             let mut peers = Vec::new();
-            if let Some(list) = uci_by_iface.get(ifname.as_str()) {
+            if let Some(list) = uci_by_iface.get(ifname) {
                 for u in list.iter().take(MAX_WG_PEERS) {
                     peers.push(WireguardPeerView {
                         public_key_prefix: key_prefix(&u.public_key),
@@ -202,8 +208,13 @@ pub fn merge_wireguard_state(
                     });
                 }
             }
+            peers.sort_by(|a, b| {
+                a.description
+                    .cmp(&b.description)
+                    .then_with(|| a.public_key_prefix.cmp(&b.public_key_prefix))
+            });
             WireguardInterfaceView {
-                interface: ifname.clone(),
+                interface: ifname.to_owned(),
                 listen_port: None,
                 peers,
             }
@@ -286,7 +297,7 @@ fn resolve_genl_family(fd: &OwnedFd, family_name_nul: &[u8]) -> io::Result<u16> 
     let mut buf = vec![0u8; 4096];
     let n = recv_nl(fd, &mut buf)?;
     let family = parse_genl_family_id(&buf[..n]);
-    buf.fill(0);
+    zeroize_bytes(&mut buf[..n]);
     family.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "wireguard genl family not found"))
 }
 
@@ -324,8 +335,9 @@ fn dump_wg_device(
     for _ in 0..32 {
         let n = recv_nl(fd, &mut buf)?;
         let res = parse_wg_netlink_chunk(&buf[..n], family_id, &mut acc);
-        // Zero raw kernel bytes immediately so no transient key attributes linger in heap memory.
-        buf[..n].fill(0);
+        // Zero raw kernel bytes with volatile writes so the compiler cannot optimize
+        // away wiping transient key attributes from heap memory.
+        zeroize_bytes(&mut buf[..n]);
         match res {
             Ok(ChunkState::More(got)) => {
                 if got {
@@ -343,6 +355,16 @@ fn dump_wg_device(
     }
 
     Ok(seen_any.then_some(acc))
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid aligned mutable reference to a single byte in `buf`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn send_nl(fd: &OwnedFd, msg: &[u8]) -> io::Result<()> {

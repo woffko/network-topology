@@ -219,12 +219,12 @@ pub fn parse_lldp_tlvs(
         match tlv_type {
             TLV_END => break,
             TLV_CHASSIS_ID if val.len() >= 2 => {
-                let (id, mac) = decode_id_subtype(val[0], &val[1..]);
+                let (id, mac) = decode_id_subtype(true, val[0], &val[1..]);
                 chassis_id = id;
                 chassis_mac = mac;
             }
             TLV_PORT_ID if val.len() >= 2 => {
-                let (id, _) = decode_id_subtype(val[0], &val[1..]);
+                let (id, _) = decode_id_subtype(false, val[0], &val[1..]);
                 port_id = id;
             }
             TLV_TTL if val.len() >= 2 => {
@@ -333,19 +333,21 @@ pub fn parse_lldp_ubus_json(val: &Value, now_epoch: u64) -> Vec<LldpNeighbor> {
     out
 }
 
-fn decode_id_subtype(subtype: u8, data: &[u8]) -> (String, Option<MacAddr>) {
-    // Subtype 4 (chassis) / 3 (port): MAC address (6 bytes).
-    if (subtype == 4 || subtype == 3) && data.len() == 6 {
+fn decode_id_subtype(is_chassis: bool, subtype: u8, data: &[u8]) -> (String, Option<MacAddr>) {
+    // IEEE 802.1AB Table 8-2 (Chassis): 4=MAC, 5=Network address.
+    // IEEE 802.1AB Table 8-3 (Port):    3=MAC, 4=Network address.
+    let mac_subtype = if is_chassis { 4 } else { 3 };
+    let net_subtype = if is_chassis { 5 } else { 4 };
+    if subtype == mac_subtype && data.len() == 6 {
         let mac = MacAddr::new([data[0], data[1], data[2], data[3], data[4], data[5]]);
         let usable = mac.is_usable_unicast().then_some(mac);
         return (mac.to_string(), usable);
     }
-    // Network address subtype 5 (chassis) / 4 (port): 1-byte IANA family + addr.
-    if (subtype == 5 || subtype == 4) && data.len() >= 5 && data[0] == 1 {
+    if subtype == net_subtype && data.len() >= 5 && data[0] == 1 {
         let ip = Ipv4Addr::new(data[1], data[2], data[3], data[4]);
         return (ip.to_string(), None);
     }
-    if (subtype == 5 || subtype == 4) && data.len() >= 17 && data[0] == 2 {
+    if subtype == net_subtype && data.len() >= 17 && data[0] == 2 {
         let mut oct = [0u8; 16];
         oct.copy_from_slice(&data[1..17]);
         return (Ipv6Addr::from(oct).to_string(), None);

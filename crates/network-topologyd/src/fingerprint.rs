@@ -595,12 +595,12 @@ pub fn parse_ptr_response(pkt: &[u8], expected_txid: u16) -> Option<String> {
     }
     let qdcount = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
     let ancount = usize::from(u16::from_be_bytes([pkt[6], pkt[7]]));
-    if ancount == 0 {
+    if ancount == 0 || qdcount > 4 {
         return None;
     }
 
     let mut off = 12usize;
-    for _ in 0..qdcount.min(4) {
+    for _ in 0..qdcount {
         off = skip_dns_name(pkt, off)?;
         off = off.checked_add(4)?;
         if off > pkt.len() {
@@ -723,17 +723,30 @@ pub fn parse_http_response(raw: &[u8]) -> (Option<String>, Option<String>) {
 
     let body = header_end.map_or(text.as_ref(), |i| &text[i..]);
     let lower = body.to_ascii_lowercase();
-    let title = lower.find("<title").and_then(|start| {
-        let gt = lower[start..].find('>')?;
+    let title = find_html_title_open(&lower).and_then(|start| {
+        let gt = lower.get(start..)?.find('>')?;
         let content_start = start + gt + 1;
-        let end = lower[content_start..].find("</title>")?;
-        let raw_title = &body[content_start..content_start + end];
+        let end = lower.get(content_start..)?.find("</title>")?;
+        let raw_title = body.get(content_start..content_start + end)?;
         let collapsed: String = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
         let clean = sanitize_label(&collapsed, 80);
         (!clean.is_empty()).then_some(clean)
     });
 
     (title, server)
+}
+
+fn find_html_title_open(lower: &str) -> Option<usize> {
+    let mut off = 0usize;
+    while let Some(rel) = lower.get(off..)?.find("<title") {
+        let pos = off + rel;
+        let after = lower.as_bytes().get(pos + 6).copied();
+        if matches!(after, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(pos);
+        }
+        off = pos + 6;
+    }
+    None
 }
 
 /// Build a minimal standards-compliant TLS 1.2 `ClientHello` to elicit the server Certificate message.
@@ -798,10 +811,14 @@ pub fn parse_tls_server_cert_cn(raw: &[u8]) -> Option<String> {
             if h + 6 > hs.len() {
                 return None;
             }
-            // Skip 3-byte total certs length, read 3-byte leaf cert length.
+            let total_certs =
+                (usize::from(hs[h]) << 16) | (usize::from(hs[h + 1]) << 8) | usize::from(hs[h + 2]);
             let cert_len = (usize::from(hs[h + 3]) << 16)
                 | (usize::from(hs[h + 4]) << 8)
                 | usize::from(hs[h + 5]);
+            if total_certs < 3 || cert_len == 0 {
+                return None;
+            }
             let cert_start = h + 6;
             let cert_end = cert_start.saturating_add(cert_len).min(hs.len());
             return extract_der_common_name(&hs[cert_start..cert_end]);
