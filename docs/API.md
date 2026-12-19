@@ -1,0 +1,368 @@
+# API and Configuration Specification
+
+This document defines the `ubus` interface of `network-topologyd` (object
+`network-topology`) and its UCI configuration (`/etc/config/network-topology`).
+
+All examples below use RFC 5737 documentation IPv4 ranges (`192.0.2.0/24`,
+`198.51.100.0/24`, `203.0.113.0/24`) and locally administered documentation
+MAC addresses (`02:00:00:00:00:xx`).
+
+---
+
+## 1. `ubus` Object: `network-topology`
+
+### 1.1 `status`
+
+Returns lightweight daemon health, version, HA role, and active scan status.
+
+- **Request:** `{}` (no arguments)
+- **Response schema:**
+
+```json
+{
+  "schema_version": 1,
+  "daemon_version": "0.1.0",
+  "version": 42,
+  "uptime_sec": 3612,
+  "enabled": true,
+  "ha_role": "master",
+  "scan_state": "idle",
+  "last_scan_start": 1797650000,
+  "last_scan_end": 1797650026,
+  "next_scan_in_sec": 1774,
+  "refresh_cooldown_sec": 0,
+  "device_count": 12,
+  "segment_count": 2,
+  "finding_count": 2
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `schema_version` | `u32` | API schema version (currently `1`). |
+| `daemon_version` | `string` | `network-topologyd` version string. |
+| `version` | `u64` | Monotonic topology state version; increments on every model change. |
+| `uptime_sec` | `u64` | Seconds since daemon startup (monotonic clock). |
+| `enabled` | `bool` | Whether active probing is enabled in UCI. |
+| `ha_role` | `string` | One of `"standalone"`, `"master"`, `"backup"`, `"unknown"`. |
+| `scan_state` | `string` | One of `"idle"`, `"probing"`, `"deferred_load"`, `"standby_backup"`, `"disabled"`. |
+| `last_scan_start` | `u64 \| null` | UNIX epoch seconds when last active cycle started. |
+| `last_scan_end` | `u64 \| null` | UNIX epoch seconds when last active cycle finished. |
+| `next_scan_in_sec` | `u64 \| null` | Seconds until next scheduled cycle (`null` if disabled/standby). |
+| `refresh_cooldown_sec` | `u64` | Remaining cooldown before `refresh` is accepted (`0` = ready). |
+| `device_count` | `u32` | Number of tracked client devices (excluding router/VIP/peer IPs). |
+| `segment_count` | `u32` | Number of discovered L2/L3 segments. |
+| `finding_count` | `u32` | Number of active findings. |
+
+---
+
+### 1.2 `get`
+
+Returns the full topology snapshot, or a compact `unchanged` response when the
+caller already holds the latest version.
+
+- **Request:**
+  - `since` (`u64`, optional): caller's last observed `version`.
+
+- **Response when unchanged (`since == current version` and `since > 0`):**
+
+```json
+{
+  "unchanged": true,
+  "version": 42
+}
+```
+
+- **Response when changed (or `since` omitted / `0`):**
+
+```json
+{
+  "unchanged": false,
+  "schema_version": 1,
+  "version": 42,
+  "generated_at": 1797650030,
+  "status": {
+    "enabled": true,
+    "ha_role": "master",
+    "scan_state": "idle",
+    "last_scan_start": 1797650000,
+    "last_scan_end": 1797650026
+  },
+  "uplinks": [
+    {
+      "interface": "wan",
+      "device": "eth0",
+      "proto": "dhcp",
+      "zone": "wan",
+      "up": true,
+      "metric": 10,
+      "gateway_v4": "203.0.113.1",
+      "gateway_v6": null
+    }
+  ],
+  "nodes": [
+    {
+      "id": "self",
+      "hostname": "router-primary",
+      "role": "master",
+      "is_local": true,
+      "online": true,
+      "addresses": ["192.0.2.1", "198.51.100.1"],
+      "vips": ["192.0.2.5", "198.51.100.5"]
+    },
+    {
+      "id": "peer:192.0.2.2",
+      "hostname": "router-backup",
+      "role": "backup",
+      "is_local": false,
+      "online": true,
+      "addresses": ["192.0.2.2"],
+      "vips": []
+    }
+  ],
+  "segments": [
+    {
+      "id": "lan:192.0.2.0/24",
+      "interface": "lan",
+      "device": "br-lan",
+      "zone": "lan",
+      "is_wan": false,
+      "link_kind": "bridge",
+      "vlan_id": null,
+      "parent_device": null,
+      "bridge_ports": ["eth1", "eth2"],
+      "bond_slaves": [],
+      "oper_up": true,
+      "family": "ipv4",
+      "cidr": "192.0.2.0/24",
+      "router_ip": "192.0.2.1",
+      "probe_eligible": true,
+      "probe_skip_reason": null
+    }
+  ],
+  "devices": [
+    {
+      "mac": "02:00:00:00:00:10",
+      "locally_administered": true,
+      "vendor": null,
+      "alias": "Lab NAS",
+      "hostname": "nas-lab",
+      "kind": "nas",
+      "known": true,
+      "bridge_port": "eth1",
+      "first_seen": 1797640000,
+      "last_seen": 1797650025,
+      "sources": ["arp", "kea", "netlink", "uci_static"],
+      "addresses": [
+        {
+          "ip": "192.0.2.10",
+          "family": "ipv4",
+          "segment_id": "lan:192.0.2.0/24",
+          "device": "br-lan",
+          "neigh_state": "reachable",
+          "last_seen": 1797650025,
+          "static_lease": true,
+          "arp_seen": true,
+          "ping_ok": true
+        },
+        {
+          "ip": "198.51.100.10",
+          "family": "ipv4",
+          "segment_id": "lab2:198.51.100.0/24",
+          "device": "br-lan",
+          "neigh_state": "stale",
+          "last_seen": 1797650020,
+          "static_lease": false,
+          "arp_seen": true,
+          "ping_ok": null
+        }
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "kind": "static_mismatch_mac",
+      "severity": "warn",
+      "mac": "02:00:00:00:00:22",
+      "expected_mac": "02:00:00:00:00:21",
+      "ip": "192.0.2.21",
+      "expected_ip": null,
+      "hostname": "printer-lab",
+      "segment_id": "lan:192.0.2.0/24",
+      "locally_administered": true,
+      "detail": "Static host 'printer-lab' expects 02:00:00:00:00:21 on 192.0.2.21, but 02:00:00:00:00:22 answered"
+    }
+  ]
+}
+```
+
+#### Finding `kind` Values
+
+- `static_mismatch_mac`: A UCI `config host` binds `ip` to `expected_mac`, but
+  `mac` answered on `ip`.
+- `static_mismatch_ip`: A UCI `config host` binds `mac` to `expected_ip`, but
+  `mac` answered on `ip` instead.
+- `silent_icmp`: Device answered ARP (`arp_seen == true`) while an ICMP check
+  got no response (`ping_ok == false`).
+- `unnamed`: Active device has empty `alias` and empty `hostname`.
+- `new_device`: Active device has `known == false`.
+
+---
+
+### 1.3 `refresh`
+
+Triggers an immediate active probe cycle subject to safety gates (cooldown,
+`enabled`, HA role, and system load).
+
+- **Request:** `{}` (no arguments)
+- **Responses:**
+
+Accepted:
+```json
+{
+  "accepted": true,
+  "reason": "started",
+  "cooldown_sec": 300
+}
+```
+
+Rate-limited or blocked (returns `UBUS_STATUS_OK` with `accepted: false`):
+```json
+{
+  "accepted": false,
+  "reason": "cooldown",
+  "cooldown_sec": 184
+}
+```
+
+Possible `reason` values:
+- `"started"` — active probe cycle started immediately.
+- `"already_probing"` — a cycle is already in progress.
+- `"cooldown"` — fewer than 300 seconds since the previous `refresh`.
+- `"disabled"` — UCI `enabled` is `0`.
+- `"standby_backup"` — router is HA `BACKUP` / `FAULT` / `INIT`.
+- `"deferred_load"` — 1-minute load average exceeds `load_limit`.
+- `"no_eligible_segments"` — no non-WAN eligible segments to probe.
+
+---
+
+### 1.4 `set_alias`
+
+Assigns or clears a user-defined display name and device kind for a MAC address
+and persists the change atomically to `/etc/config/network-topology`.
+
+- **Request:**
+
+```json
+{
+  "mac": "02:00:00:00:00:10",
+  "name": "Lab NAS",
+  "kind": "nas"
+}
+```
+
+- **Validation rules:**
+  - `mac` (required, string): 6 colon-separated hex octets (case-insensitive,
+    canonicalized to lowercase `aa:bb:cc:dd:ee:ff`). Rejects broadcast
+    (`ff:ff:ff:ff:ff:ff`) and all-zero (`00:00:00:00:00:00`).
+  - `name` (optional, string): trimmed; length `<= 40` Unicode scalar values;
+    MUST NOT contain ASCII control characters (`0x00..=0x1F`, `0x7F`) or
+    Unicode control characters (`char::is_control()`). Empty string clears the
+    alias.
+  - `kind` (optional, string): MUST be empty (clears kind) or one of the fixed
+    allowlisted device kinds:
+    `"unknown"`, `"router"`, `"switch"`, `"ap"`, `"server"`, `"nas"`, `"vm"`,
+    `"pc"`, `"laptop"`, `"phone"`, `"tablet"`, `"printer"`, `"iot"`, `"tv"`,
+    `"camera"`, `"ups"`, `"kvm"`, `"phone_voip"`, `"other"`.
+  - Unknown or invalid input returns `UBUS_STATUS_INVALID_ARGUMENT`.
+
+- **Response:**
+
+```json
+{
+  "ok": true,
+  "mac": "02:00:00:00:00:10",
+  "name": "Lab NAS",
+  "kind": "nas",
+  "version": 43
+}
+```
+
+---
+
+### 1.5 `ack`
+
+Marks one or more MAC addresses as known (`known = true`), clearing
+`new_device` findings, and persists atomically to
+`/etc/config/network-topology`.
+
+- **Request:**
+
+```json
+{
+  "macs": ["02:00:00:00:00:10", "02:00:00:00:00:11"]
+}
+```
+
+- **Validation rules:**
+  - `macs` (required, array of strings): `1..=256` entries; every entry must
+    pass canonical MAC validation (non-zero, non-broadcast). Any invalid entry
+    fails the entire call with `UBUS_STATUS_INVALID_ARGUMENT` before writing.
+
+- **Response:**
+
+```json
+{
+  "ok": true,
+  "acknowledged": 2,
+  "version": 44
+}
+```
+
+---
+
+## 2. UCI Configuration: `/etc/config/network-topology`
+
+```uci
+config global 'main'
+	option enabled '1'
+	option interval '1800'
+	option rate '10'
+	option total_rate '20'
+	option ipv6_probe '1'
+	option fingerprint '0'
+	option load_limit '0'
+	# list exclude 'guest'
+	# list exclude '198.51.100.0/24'
+
+config device 'd_020000000010'
+	option mac '02:00:00:00:00:10'
+	option name 'Lab NAS'
+	option kind 'nas'
+	option known '1'
+```
+
+### Global Options (`config global 'main'`)
+
+| Option | Type | Default | Range / Notes |
+|---|---|---|---|
+| `enabled` | bool (`0`/`1`) | `1` | Enables active probing (`0` = passive only). |
+| `interval` | integer (sec) | `1800` | Clamped to `600..=86400` (10 min … 24 h). |
+| `rate` | integer (pps) | `10` | Per-interface ARP rate; clamped to `1..=50`. |
+| `total_rate` | integer (pps) | `20` | Global ARP rate across all interfaces; clamped to `1..=50`. |
+| `exclude` | list of string | empty | Firewall zone names, logical/Linux interface names, or IPv4/IPv6 CIDRs excluded from active probing. |
+| `ipv6_probe` | bool (`0`/`1`) | `1` | Send one link-local ICMPv6 echo to `ff02::1` per eligible interface per cycle. |
+| `fingerprint` | bool (`0`/`1`) | `0` | Reserved for Stage 2 SSH/HTTP/PTR identification; disabled by default. |
+| `load_limit` | float | `0` | 1-minute loadavg ceiling above which active cycles are deferred; `0` means automatic `2.0 * nproc`. |
+
+### Device Override Sections (`config device '<section>'`)
+
+Written atomically by `set_alias` and `ack` using section name
+`d_<12-hex-mac-digits>`:
+
+| Option | Type | Description |
+|---|---|---|
+| `mac` | string | Canonical lowercase MAC address (`aa:bb:cc:dd:ee:ff`). |
+| `name` | string | Optional user alias (`<= 40` chars, no control chars). |
+| `kind` | string | Optional device kind from the fixed allowlist. |
+| `known` | bool (`0`/`1`) | `'1'` when acknowledged by the user. |
