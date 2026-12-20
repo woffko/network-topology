@@ -47,8 +47,9 @@ function nodeInfo(n, age) {
 			[_('Upstream'), d.upstream && d.upstream.length ? d.upstream : null],
 			[_('Subnets'), d.subnets && d.subnets.length ? d.subnets : null]
 		]));
-		const bindings = d.port_bindings || [];
-		if (bindings.length || d.ports > 0) {
+		const bindings = (d.port_bindings || []).filter(b => !d.only_linked || b.port != null);
+		const showFreePorts = !d.only_linked && d.ports > 0 && d.free_ports && d.free_ports.length > 0;
+		if (bindings.length || showFreePorts) {
 			const byPort = new Map();
 			for (const b of bindings) {
 				const k = b.port != null ? b.port : 0;
@@ -81,7 +82,7 @@ function nodeInfo(n, age) {
 				num.textContent = pk > 0 ? _('Port %d').format(pk) : _('Unassigned port');
 				tbl.appendChild(E('div', { 'class': 'nt-port-row' }, [num, itemsWrap]));
 			}
-			if (d.ports > 0 && d.free_ports && d.free_ports.length > 0) {
+			if (showFreePorts) {
 				const freeEl = E('div', { 'class': 'nt-port-free' });
 				freeEl.textContent = d.ports <= 48
 					? _('Free ports (%d): %s').format(d.free_ports.length, d.free_ports.join(', '))

@@ -381,6 +381,7 @@ function build(snap) {
 
 	for (const rec of switchRecs.values()) {
 		const d = rec.dev;
+		const onlyLinked = !!(d.switch_only_linked || d.switch_sealed);
 		const seenRouterKeys = new Set();
 		const addPort = (map, k, p) => {
 			if (p == null) return;
@@ -391,6 +392,7 @@ function build(snap) {
 			const parsed = parseLinkTarget(rawTarget);
 			const target = parsed.base;
 			const port = parsed.port;
+			if (onlyLinked && port == null) continue;
 			if (port != null) rec.usedPorts.add(port);
 
 			if (target.startsWith('router:')) {
@@ -634,9 +636,9 @@ function build(snap) {
 				childOwnedSegs.add(sid);
 		rec.edgeSegIds = new Set(Array.from(rec.directSegIds).filter(sid => !childOwnedSegs.has(sid)));
 
-		const attachedCount = (d.links || []).length;
 		const ports = Number(d.switch_ports) || 0;
 		const onlyLinked = !!(d.switch_only_linked || d.switch_sealed);
+		const attachedCount = onlyLinked ? rec.portBindings.length : (d.links || []).length;
 		const usedPorts = rec.usedPorts.size;
 		const freePorts = [];
 		if (ports > 0) {

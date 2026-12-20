@@ -890,7 +890,7 @@ msgstr ""
 msgid "Select on map"
 msgstr ""
 
-msgid "Show only connected devices"
+msgid "Show only connected devices in diagram view"
 msgstr ""
 
 msgid "Standalone devices"

@@ -560,11 +560,12 @@ return view.extend({
 			const recordMap = new Map(records.map(d => [d.mac, d]));
 			const byPort = new Map();
 			for (const b of selectedSwitch.portBindings || []) {
-				const pk = b.port != null ? b.port : 0;
+				if (b.port == null) continue;
+				const pk = b.port;
 				if (!byPort.has(pk)) byPort.set(pk, []);
 				byPort.get(pk).push(b);
 			}
-			const portKeys = Array.from(byPort.keys()).sort((a, b) => (a === 0 ? 9999 : a) - (b === 0 ? 9999 : b));
+			const portKeys = Array.from(byPort.keys()).sort((a, b) => a - b);
 			const shownMacs = new Set();
 			for (const pk of portKeys) {
 				const entries = byPort.get(pk);
@@ -616,7 +617,7 @@ return view.extend({
 				renderDeviceGrid(grid, portDevs, gKey, undefined, pk > 0 ? pk : null);
 				const totalHere = extraCards.length + portDevs.length;
 				const head = E('summary', { 'class': 'ntopo-seg-head' }, [
-					textEl('span', { 'class': 'ntopo-seg-title' }, pk > 0 ? _('Port %d').format(pk) : _('Unassigned port')),
+					textEl('span', { 'class': 'ntopo-seg-title' }, _('Port %d').format(pk)),
 					textEl('span', { 'class': 'ntopo-seg-count' }, _('%d connected').format(totalHere))
 				]);
 				const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
@@ -1191,7 +1192,7 @@ return view.extend({
 			let linkCount = 0;
 			const usedSet = new Set();
 			for (const pset of selectedPorts.values()) {
-				linkCount += Math.max(1, pset.size);
+				linkCount += onlyLinkedCheck.checked ? pset.size : Math.max(1, pset.size);
 				for (const num of pset) usedSet.add(num);
 			}
 			const base = ports > 0
@@ -1348,7 +1349,7 @@ return view.extend({
 
 		const onlyLinkedLabel = E('label', { 'class': 'nt-sw-sealed' }, [
 			onlyLinkedCheck,
-			textEl('span', {}, _('Show only connected devices'))
+			textEl('span', {}, _('Show only connected devices in diagram view'))
 		]);
 		switchBox.append(
 			textEl('label', { for: 'nt-sw-ports' }, _('Switch ports')),

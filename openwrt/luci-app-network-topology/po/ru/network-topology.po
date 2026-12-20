@@ -895,8 +895,8 @@ msgstr "Выберите хотя бы одно устройство."
 msgid "Select on map"
 msgstr "Показать на карте"
 
-msgid "Show only connected devices"
-msgstr "Показывать только подключённые устройства"
+msgid "Show only connected devices in diagram view"
+msgstr "Показывать только подключённые устройства на диаграмме"
 
 msgid "Standalone devices"
 msgstr "Отдельные устройства"

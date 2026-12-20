@@ -299,11 +299,15 @@ try {
 	await pickTarget('group:g_proxmox_01', 4);
 	await pickTarget('dev:02:00:00:00:00:04', 2);
 	await pickTarget('ap:ap-1', 3);
+	// Also link dev 08 WITHOUT assigning a port to verify Unassigned port visibility vs hiding when Show only connected devices in diagram view is enabled.
+	await page.locator('.nt-link-list input[value="dev:02:00:00:00:00:08"]').check();
+	// Verify checkbox label text.
+	assert.ok((await page.locator('.nt-sw-sealed').textContent()).includes('Show only connected devices in diagram view'));
 	// Verify both P2 and P4 chips appeared on Proxmox-01 in the switch modal.
 	const hostRow = page.locator('.nt-link-list input[value="group:g_proxmox_01"]').locator('xpath=ancestor::div[contains(@class,"nt-link-row")]');
 	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="2"]').count(), 1);
 	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="4"]').count(), 1);
-	// Leave "Show only connected devices" UNCHECKED -> must still show ALL subnet devices, with "Ports: 2, 4" badge on Proxmox-01!
+	// Leave "Show only connected devices in diagram view" UNCHECKED -> must still show ALL subnet devices, Unassigned port & Free ports, with "Ports: 2, 4" badge on Proxmox-01!
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForSelector('[data-type=switch]');
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
@@ -312,21 +316,27 @@ try {
 	assert.ok((await page.locator('#nt-details').textContent()).includes('All subnet devices'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 2'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 4'));
+	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Unassigned port'));
+	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Free ports'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Proxmox-01'));
 	assert.ok((await page.locator('.ntopo-host-card[data-group-id="g_proxmox_01"]').textContent()).includes('Ports: 2, 4'));
 	assert.equal(await page.locator('.ntopo-tools strong').textContent(), '52 devices');
 	await page.locator('[data-type=switch]').press('Escape');
-	// Now check "Show only connected devices" -> clicking switch shows ONLY connected items grouped by Port 1, Port 2, Port 3, Port 4 (Proxmox-01 appears under BOTH Port 2 and Port 4!).
+	// Now check "Show only connected devices in diagram view" -> clicking switch shows ONLY port-assigned items (Port 1..4), hiding Unassigned port & Free ports and not leaking unassigned dev 08!
 	await swRow.getByText('Edit', { exact: true }).click();
 	await page.locator('#nt-sw-only-linked').check();
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('Connected only'));
 	await page.locator('[data-type=switch]').click();
 	assert.ok((await page.locator('#nt-details').textContent()).includes('Connected devices only'));
+	assert.equal((await page.locator('#nt-details .nt-port-table').textContent()).includes('Unassigned port'), false);
+	assert.equal((await page.locator('#nt-details .nt-port-table').textContent()).includes('Free ports'), false);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 1' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 2' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 3' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 4' }).count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Unassigned port' }).count(), 0);
+	assert.equal(await page.locator('#nt-results .ntopo-dev[data-mac="02:00:00:00:00:08"]').count(), 0);
 	assert.equal(await page.locator('#nt-results .ntopo-port-node').count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-host-card[data-group-id="g_proxmox_01"]').count(), 2);
 	// Clicking Internet flows through the wired switch too.
