@@ -1142,12 +1142,7 @@ fn finalize_devices(
             });
         let fingerprint = inputs
             .fingerprints
-            .and_then(|eng| {
-                addresses
-                    .iter()
-                    .filter_map(|a| a.ip.parse::<IpAddr>().ok())
-                    .find_map(|ip| eng.get(ip, mac, inputs.now_epoch).cloned())
-            })
+            .and_then(|eng| merge_device_fingerprints(eng, &addresses, mac, inputs.now_epoch))
             .or_else(|| {
                 peer_rec
                     .and_then(|r| r.fingerprint.as_ref())
@@ -1259,6 +1254,44 @@ fn uplink_ha_base(name: &str) -> &str {
     name.strip_suffix("_6")
         .or_else(|| name.strip_suffix("_4"))
         .unwrap_or(name)
+}
+
+fn merge_device_fingerprints(
+    eng: &FingerprintEngine,
+    addresses: &[DeviceAddressView],
+    mac: MacAddr,
+    now_epoch: u64,
+) -> Option<HostFingerprint> {
+    let mut merged: Option<HostFingerprint> = None;
+    for ip in addresses.iter().filter_map(|a| a.ip.parse::<IpAddr>().ok()) {
+        let Some(fp) = eng.get(ip, mac, now_epoch) else {
+            continue;
+        };
+        match &mut merged {
+            None => merged = Some(fp.clone()),
+            Some(dst) => {
+                if dst.ptr.is_none() {
+                    dst.ptr.clone_from(&fp.ptr);
+                }
+                if dst.ssh_banner.is_none() {
+                    dst.ssh_banner.clone_from(&fp.ssh_banner);
+                }
+                if dst.http_title.is_none() {
+                    dst.http_title.clone_from(&fp.http_title);
+                }
+                if dst.http_server.is_none() {
+                    dst.http_server.clone_from(&fp.http_server);
+                }
+                if dst.https_cn.is_none() {
+                    dst.https_cn.clone_from(&fp.https_cn);
+                }
+                dst.http_ok |= fp.http_ok;
+                dst.https_ok |= fp.https_ok;
+                dst.updated_at = dst.updated_at.max(fp.updated_at);
+            }
+        }
+    }
+    merged
 }
 
 fn build_uplinks(inputs: &BuildInputs<'_>, peer_uplinks: &[HaUplinkSnapshot]) -> Vec<UplinkView> {
@@ -2276,6 +2309,7 @@ mod tests {
                 kind_source: None,
                 kind_confidence: None,
                 fingerprint: None,
+                web_checked: true,
                 addresses: vec![crate::ha_sync::HaDeviceAddress {
                     ip: "192.0.2.2".into(),
                     segment_id: Some("lan:192.0.2.0/24".into()),
@@ -2303,8 +2337,11 @@ mod tests {
                     http_title: None,
                     http_server: None,
                     https_cn: None,
+                    http_ok: false,
+                    https_ok: false,
                     updated_at: 950,
                 }),
+                web_checked: true,
                 addresses: vec![crate::ha_sync::HaDeviceAddress {
                     ip: "192.0.2.10".into(),
                     segment_id: Some("lan:192.0.2.0/24".into()),
@@ -2327,6 +2364,7 @@ mod tests {
                 kind_source: Some("oui".into()),
                 kind_confidence: Some("low".into()),
                 fingerprint: None,
+                web_checked: true,
                 addresses: vec![crate::ha_sync::HaDeviceAddress {
                     ip: "192.0.2.20".into(),
                     segment_id: Some("lan:192.0.2.0/24".into()),

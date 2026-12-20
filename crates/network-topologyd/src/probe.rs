@@ -207,7 +207,7 @@ pub fn build_probe_plans(
                 {
                     return false;
                 }
-                // Skip addresses already REACHABLE/STALE in kernel neighbor table newer than `interval`.
+                // Skip addresses already REACHABLE/PERMANENT in kernel neighbor table newer than `interval`.
                 if let Some(neigh) = ctx.netlink.neighbors.get(&(ifindex, ip_addr)) {
                     if neigh.state.is_probe_fresh()
                         && neigh.mac.is_some_and(MacAddr::is_usable_unicast)
@@ -1062,6 +1062,16 @@ mod tests {
                 updated_mono_sec: 90,
             },
         );
+        nl.neighbors.insert(
+            (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
+            NeighEntry {
+                ifindex: 10,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+                mac: Some(MacAddr::new([0x02, 0, 0, 0, 0, 0x11])),
+                state: NeighState::Stale,
+                updated_mono_sec: 95,
+            },
+        );
         let (zones, ha) = sample_zones_and_ha(&nl);
         let cfg = DaemonConfig::default();
         let ctx = ProbeContext {
@@ -1111,6 +1121,7 @@ mod tests {
         assert!(!plans[0].targets.contains(&Ipv4Addr::new(192, 0, 2, 2)));
         assert!(!plans[0].targets.contains(&Ipv4Addr::new(192, 0, 2, 5)));
         assert!(!plans[0].targets.contains(&Ipv4Addr::new(192, 0, 2, 10)));
+        assert!(plans[0].targets.contains(&Ipv4Addr::new(192, 0, 2, 11)));
         assert_eq!(plans[0].targets.len(), 250);
     }
 

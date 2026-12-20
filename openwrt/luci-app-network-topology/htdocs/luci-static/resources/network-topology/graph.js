@@ -12,6 +12,27 @@ function svg(tag, attrs, text) {
 	return el;
 }
 
+function isValidIpv4(ip) {
+	if (typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return false;
+	return ip.split('.').every(p => Number(p) <= 255);
+}
+
+function webLinksFor(ip, fp) {
+	if (!isValidIpv4(ip) || !fp) return [];
+	const hasHttps = !!(fp.https_ok || fp.https_cn);
+	const hasHttp = !!(fp.http_ok || fp.http_title || fp.http_server);
+	const out = [];
+	if (hasHttps) out.push({ label: 'HTTPS', proto: 'https', url: 'https://' + ip + '/' });
+	if (hasHttp) out.push({ label: 'HTTP', proto: 'http', url: 'http://' + ip + '/' });
+	return out;
+}
+
+function deviceWebLinks(dev) {
+	if (!dev || !dev.fingerprint) return [];
+	const v4 = (dev.addresses || []).find(a => isValidIpv4(a.ip));
+	return v4 ? webLinksFor(v4.ip, dev.fingerprint) : [];
+}
+
 function join(parts) {
 	return parts.filter(v => v != null && v !== '').join(' · ');
 }
@@ -235,7 +256,10 @@ function build(snap) {
 	const primaryRouter = routerNodes.find(r => r.isPrimary) || routerNodes[0] || null;
 	const routerPortByMac = new Map();
 	for (const r of routerNodes) {
-		for (const p of (r.raw && r.raw.ports) || []) {
+		const rawPorts = (r.raw && r.raw.ports) || [];
+		let lanIp = null;
+		let matchedFp = null;
+		for (const p of rawPorts) {
 			if (!p || !p.mac) continue;
 			const mac = String(p.mac).toLowerCase();
 			if (!routerPortByMac.has(mac)) {
@@ -251,6 +275,33 @@ function build(snap) {
 					online: r.raw ? r.raw.online !== false : true
 				});
 			}
+			if (!p.is_wan) {
+				const v4 = (p.ips || []).find(isValidIpv4);
+				if (v4 && (!lanIp || (p.interface === 'lan' && !lanIp))) lanIp = v4;
+				const devRec = allDevices.get(mac);
+				if (devRec && devRec.fingerprint && !matchedFp) matchedFp = devRec.fingerprint;
+			}
+		}
+		if (!lanIp) lanIp = (r.raw && r.raw.addresses || []).find(isValidIpv4) || null;
+		if (!matchedFp && lanIp && byIp.has(lanIp)) {
+			for (const m of byIp.get(lanIp)) {
+				const devRec = allDevices.get(m);
+				if (devRec && devRec.fingerprint) {
+					matchedFp = devRec.fingerprint;
+					break;
+				}
+			}
+		}
+		r.webLinks = matchedFp && lanIp ? webLinksFor(lanIp, matchedFp) : [];
+		if (!r.webLinks.length && r.raw && r.raw.is_local && isValidIpv4(lanIp) &&
+			typeof window !== 'undefined' && window.location &&
+			(window.location.protocol === 'https:' || window.location.protocol === 'http:')) {
+			const isHttps = window.location.protocol === 'https:';
+			r.webLinks = [{
+				label: isHttps ? 'HTTPS' : 'HTTP',
+				proto: isHttps ? 'https' : 'http',
+				url: (isHttps ? 'https://' : 'http://') + lanIp + '/'
+			}];
 		}
 	}
 
@@ -709,6 +760,7 @@ function build(snap) {
 		node.devicePort = rec.devicePort;
 		node.groupPort = rec.groupPort;
 		node.switchPorts = ports;
+		node.webLinks = deviceWebLinks(d);
 		rec.node = node;
 
 		if (rec.linkedRouters.length > 0) {
@@ -768,6 +820,7 @@ function build(snap) {
 		n.bands = bands;
 		const candidates = byIp.get(ap.ip);
 		const owner = candidates && candidates.size === 1 ? devices.get(candidates.values().next().value) : null;
+		n.webLinks = owner ? webLinksFor(ap.ip, owner.fingerprint) : [];
 		const sameChassis = !!(owner && ap.mac && sameChassisMac(ap.mac, owner.mac));
 		n.mismatch = !!(owner && ap.mac && !sameChassis);
 		n.mgmtMac = (owner && ap.mac && sameChassis && ap.mac.toLowerCase() !== owner.mac.toLowerCase()) ? owner.mac : null;
@@ -803,6 +856,15 @@ function build(snap) {
 		const members = devices.has(n.chassis_mac) ? new Set([n.chassis_mac]) : null;
 		const node = add(4, 'lldp', id, n, n.sys_name || n.chassis_id,
 			['LLDP · ' + n.local_interface + ' → ' + n.port_id, n.port_desc], members, true, 'neutral');
+		if (n.mgmt_ip && byIp.has(n.mgmt_ip)) {
+			for (const m of byIp.get(n.mgmt_ip)) {
+				const ld = allDevices.get(m);
+				if (ld && ld.fingerprint) {
+					node.webLinks = webLinksFor(n.mgmt_ip, ld.fingerprint);
+					break;
+				}
+			}
+		}
 		const ports = segments.filter(s => s.device === n.local_interface || (s.bridge_ports || []).includes(n.local_interface));
 		if (ports.length === 1)
 			edges.push({ from: key('segment', ports[0].id), to: node.key, kind: 'ok' });
@@ -921,7 +983,7 @@ function render(root, model, selected, select, width) {
 			diagram.appendChild(h);
 			for (const node of list) {
 				const text = [node.title, ...node.lines];
-				const el = E('button', { type: 'button', 'class': 'nt-node nt-tone-' + node.tone });
+				const el = E('div', { role: 'button', tabindex: 0, 'class': 'nt-node nt-tone-' + node.tone });
 				el.setAttribute('data-nt-key', node.key);
 				el.setAttribute('data-type', node.type);
 				if (node.onFlowPath) el.setAttribute('data-nt-flow', '1');
@@ -933,7 +995,30 @@ function render(root, model, selected, select, width) {
 					p.textContent = line;
 					el.appendChild(p);
 				});
+				if (node.webLinks && node.webLinks.length) {
+					const row = E('div', { 'class': 'nt-web-btn-row' });
+					for (const wl of node.webLinks) {
+						const a = E('a', {
+							href: wl.url,
+							target: '_blank',
+							rel: 'noopener noreferrer',
+							'class': 'nt-web-btn',
+							'aria-label': _('Open web interface') + ' (' + wl.url + ')'
+						});
+						a.textContent = wl.label + ' ↗';
+						a.addEventListener('click', ev => ev.stopPropagation());
+						a.addEventListener('keydown', ev => ev.stopPropagation());
+						row.appendChild(a);
+					}
+					el.appendChild(row);
+				}
 				el.addEventListener('click', () => select(node.key));
+				el.addEventListener('keydown', ev => {
+					if (ev.key === 'Enter' || ev.key === ' ') {
+						ev.preventDefault();
+						if (!ev.repeat) select(node.key);
+					}
+				});
 				diagram.appendChild(el);
 				if (old === node.key) restore = el;
 			}
@@ -1021,6 +1106,8 @@ function render(root, model, selected, select, width) {
 				dy += j ? 16 : 19;
 			}
 		});
+		if (node.webLinks && node.webLinks.length)
+			dy += 22;
 		node._pad = pad;
 		node._wrapped = wrapped;
 		node._h = Math.max(52, dy);
@@ -1040,6 +1127,30 @@ function render(root, model, selected, select, width) {
 		const tx = node._pad || 12;
 		for (const item of node._wrapped)
 			el.appendChild(svg('text', { x: tx, y: item.y, 'class': item.title ? 'nt-title' : 'nt-sub' }, item.part));
+
+		if (node.webLinks && node.webLinks.length) {
+			let lx = tx;
+			const ly = cardH - 25;
+			for (const wl of node.webLinks) {
+				const lbl = wl.label + ' ↗';
+				ctx.font = 'bold 10.5px sans-serif';
+				const bw = Math.ceil(ctx.measureText(lbl).width) + 14;
+				if (lx + bw > cardW - tx + 2) break;
+				const a = svg('a', {
+					href: wl.url,
+					target: '_blank',
+					rel: 'noopener noreferrer',
+					'class': 'nt-web-link',
+					'aria-label': _('Open web interface') + ' (' + wl.url + ')'
+				});
+				a.appendChild(svg('rect', { x: lx, y: ly, width: bw, height: 18, rx: 9 }));
+				a.appendChild(svg('text', { x: lx + bw / 2, y: ly + 12.5, 'text-anchor': 'middle' }, lbl));
+				a.addEventListener('click', ev => ev.stopPropagation());
+				a.addEventListener('keydown', ev => ev.stopPropagation());
+				el.appendChild(a);
+				lx += bw + 6;
+			}
+		}
 
 		node.pos = {
 			xLeft: x, xRight: x + cardW, xMid: x + cardW / 2,

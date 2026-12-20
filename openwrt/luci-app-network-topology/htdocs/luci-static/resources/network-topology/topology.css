@@ -12,6 +12,8 @@
 	--nt-warn: var(--error-color-medium, #c92a2a);
 	--nt-warn-bg: rgba(201, 42, 42, 0.08);
 	--nt-ok-bg: rgba(21, 115, 71, 0.09);
+	--nt-ok-card: color-mix(in srgb, var(--nt-ok) 9%, var(--nt-panel));
+	--nt-warn-card: color-mix(in srgb, var(--nt-warn) 8%, var(--nt-panel));
 	color: var(--nt-ink);
 	max-width: 100%;
 	box-sizing: border-box;
@@ -29,6 +31,8 @@
 		--nt-warn: var(--error-color-high, #ff6b6b);
 		--nt-warn-bg: rgba(255, 107, 107, 0.14);
 		--nt-ok-bg: rgba(63, 185, 80, 0.14);
+		--nt-ok-card: color-mix(in srgb, var(--nt-ok) 15%, var(--nt-panel));
+		--nt-warn-card: color-mix(in srgb, var(--nt-warn) 15%, var(--nt-panel));
 	}
 }
 
@@ -44,6 +48,8 @@ body.dark .ntopo-root {
 	--nt-warn: var(--error-color-high, #ff6b6b);
 	--nt-warn-bg: rgba(255, 107, 107, 0.14);
 	--nt-ok-bg: rgba(63, 185, 80, 0.14);
+	--nt-ok-card: color-mix(in srgb, var(--nt-ok) 15%, var(--nt-panel));
+	--nt-warn-card: color-mix(in srgb, var(--nt-warn) 15%, var(--nt-panel));
 }
 
 .ntopo-root *,
@@ -239,7 +245,7 @@ body.dark .ntopo-root {
 }
 
 .nt-sync-pill.ok rect {
-	fill: color-mix(in srgb, var(--nt-ok) 14%, var(--nt-panel));
+	fill: var(--nt-ok-card);
 	stroke: var(--nt-ok);
 }
 
@@ -269,15 +275,83 @@ body.dark .ntopo-root {
 }
 
 .nt-node.nt-tone-ok rect {
-	fill: var(--nt-ok-bg);
+	fill: var(--nt-ok-card);
 	stroke: var(--nt-ok);
 	stroke-width: 1.7;
 }
 
 .nt-node.nt-tone-warn rect {
-	fill: var(--nt-warn-bg);
+	fill: var(--nt-warn-card);
 	stroke: var(--nt-warn);
 	stroke-width: 1.7;
+}
+
+.nt-web-link {
+	cursor: pointer;
+	text-decoration: none;
+}
+
+.nt-web-link rect {
+	fill: color-mix(in srgb, var(--nt-accent) 14%, var(--nt-panel)) !important;
+	stroke: var(--nt-accent) !important;
+	stroke-width: 1.1 !important;
+	filter: none !important;
+}
+
+.nt-web-link text {
+	font: bold 10.5px sans-serif;
+	fill: var(--nt-accent);
+	pointer-events: none;
+}
+
+.nt-web-link:hover rect,
+.nt-web-link:focus-visible rect {
+	fill: var(--nt-accent) !important;
+}
+
+.nt-web-link:hover text,
+.nt-web-link:focus-visible text {
+	fill: #ffffff;
+}
+
+.nt-web-links {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.nt-web-btn-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 4px;
+}
+
+.nt-web-btn,
+.ntopo-web-btn {
+	display: inline-flex;
+	align-items: center;
+	text-decoration: none;
+	font-weight: 600;
+	border-color: color-mix(in srgb, var(--nt-accent) 48%, var(--nt-line));
+	color: var(--nt-accent);
+}
+
+.nt-web-btn {
+	font-size: 11px;
+	line-height: 1.2;
+	padding: 2px 8px;
+	border: 1px solid color-mix(in srgb, var(--nt-accent) 55%, var(--nt-line));
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--nt-accent) 12%, var(--nt-panel));
+}
+
+.nt-web-btn:hover,
+.ntopo-web-btn:hover {
+	background: var(--nt-accent);
+	border-color: var(--nt-accent);
+	color: #ffffff;
+	text-decoration: none;
 }
 
 .nt-node.nt-tone-standby rect {
@@ -309,7 +383,7 @@ body.dark .ntopo-root {
 
 .nt-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px; }
 .nt-branches h4 { grid-column: 1 / -1; margin: 12px 0 0; }
-.nt-branches button.nt-node {
+.nt-branches .nt-node {
 	display: grid;
 	align-content: start;
 	gap: 4px;
@@ -326,11 +400,11 @@ body.dark .ntopo-root {
 	white-space: normal;
 	overflow-wrap: anywhere;
 }
-.nt-branches button.nt-tone-hot { border-left-color: var(--nt-accent); background: color-mix(in srgb, var(--nt-accent) 7%, var(--nt-panel)); }
-.nt-branches button.nt-tone-ok { border-left-color: var(--nt-ok); }
-.nt-branches button.nt-tone-warn { border-left-color: var(--nt-warn); }
-.nt-branches button.nt-tone-standby { border-style: dashed; }
-.nt-branches button.nt-node[aria-pressed="true"] { border-color: var(--nt-accent); background: var(--nt-bg); }
+.nt-branches .nt-tone-hot { border-left-color: var(--nt-accent); background: color-mix(in srgb, var(--nt-accent) 7%, var(--nt-panel)); }
+.nt-branches .nt-tone-ok { border-left-color: var(--nt-ok); }
+.nt-branches .nt-tone-warn { border-left-color: var(--nt-warn); }
+.nt-branches .nt-tone-standby { border-style: dashed; }
+.nt-branches .nt-node[aria-pressed="true"] { border-color: var(--nt-accent); background: var(--nt-bg); }
 .nt-branches button.nt-offline { border-style: dashed; }
 
 .nt-panel {

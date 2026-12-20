@@ -709,11 +709,24 @@ return view.extend({
 			]),
 			E('div', { 'class': 'ntopo-tags' }, tags)
 		];
-		if (entry.key && this.model.nodes.has(entry.key)) {
-			children.push(E('div', { 'class': 'ntopo-dev-actions' }, [
-				button(_('Select on map'), () => this.selectNode(entry.key, true), 'btn ntopo-dev-btn')
-			]));
+		const portActions = [];
+		const linkedNode = entry.key && this.model.nodes.get(entry.key);
+		if (linkedNode) {
+			portActions.push(button(_('Select on map'), () => this.selectNode(entry.key, true), 'btn ntopo-dev-btn'));
+			for (const wl of linkedNode.webLinks || []) {
+				const a = E('a', {
+					href: wl.url,
+					target: '_blank',
+					rel: 'noopener noreferrer',
+					'class': 'btn ntopo-dev-btn ntopo-web-btn',
+					'aria-label': _('Open web interface') + ' (' + wl.url + ')'
+				});
+				a.textContent = wl.label + ' ↗';
+				portActions.push(a);
+			}
 		}
+		if (portActions.length)
+			children.push(E('div', { 'class': 'ntopo-dev-actions' }, portActions));
 		return E('div', { 'class': 'ntopo-dev ntopo-port-node' }, children);
 	},
 
@@ -993,6 +1006,19 @@ return view.extend({
 				'class': 'btn cbi-button-positive ntopo-dev-btn',
 				click: function () { self.ackDevices([dev.mac]); }
 			}, _('This is mine')));
+		}
+		var webLinks = details.deviceWebLinks(dev, group);
+		for (var wi = 0; wi < webLinks.length; wi++) {
+			var wl = webLinks[wi];
+			var linkEl = E('a', {
+				href: wl.url,
+				target: '_blank',
+				rel: 'noopener noreferrer',
+				'class': 'btn ntopo-dev-btn ntopo-web-btn',
+				'aria-label': _('Open web interface') + ' (' + wl.url + ')'
+			});
+			linkEl.textContent = wl.label + ' ↗';
+			actionBtns.push(linkEl);
 		}
 
 		var rowChildren = [

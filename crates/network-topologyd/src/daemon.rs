@@ -1248,6 +1248,9 @@ impl Daemon {
             }
         }
 
+        let now_epoch = unix_epoch_secs();
+        self.credit_fresh_reachable_neighbors(now_mono, now_epoch);
+
         let now_ms = monotonic_millis();
         let total_targets: usize = plans.iter().map(|p| p.targets.len()).sum();
         let sched = ProbeScheduler::new(
@@ -1259,7 +1262,7 @@ impl Daemon {
         );
         self.scheduler = Some(sched);
         self.scan_state = ScanState::Probing;
-        self.last_scan_start = Some(unix_epoch_secs());
+        self.last_scan_start = Some(now_epoch);
         if manual {
             self.last_refresh_mono_sec = Some(now_mono);
         }
@@ -1269,6 +1272,71 @@ impl Daemon {
         ));
         let _ = self.probe_timer.arm_oneshot_ms(10);
         (true, "started")
+    }
+
+    /// Record kernel-verified `REACHABLE`/`PERMANENT` LAN neighbors skipped by `build_probe_plans`
+    /// into `arp_seen` and the ICMP reachability queue so live hosts never flip offline when Linux
+    /// ages `REACHABLE -> STALE` moments later.
+    fn credit_fresh_reachable_neighbors(&mut self, now_mono: u64, now_epoch: u64) {
+        let fresh: Vec<(u32, Ipv4Addr, MacAddr)> = self
+            .netlink_state
+            .neighbors
+            .values()
+            .filter_map(|n| {
+                let (IpAddr::V4(ip), Some(mac)) = (n.ip, n.mac) else {
+                    return None;
+                };
+                if n.state.is_probe_fresh()
+                    && mac.is_usable_unicast()
+                    && now_mono.saturating_sub(n.updated_mono_sec) < self.cfg.interval_sec
+                {
+                    Some((n.ifindex, ip, mac))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut changed = false;
+        for (ifindex, target_ip, mac) in fresh {
+            let Some(src_ip) = select_cycle_source_ip(&self.cycle_src_subnets, ifindex, target_ip)
+            else {
+                continue;
+            };
+            if !self.target_allowed(ifindex, src_ip, target_ip) {
+                continue;
+            }
+            let ip = IpAddr::V4(target_ip);
+            let prev = self.arp_seen.get(&ip).copied();
+            if self.arp_seen.len() >= MAX_ARP_OBSERVATIONS && prev.is_none() {
+                continue;
+            }
+            self.arp_seen.insert(
+                ip,
+                ArpObservation {
+                    mac,
+                    ifindex,
+                    last_seen_epoch: now_epoch,
+                },
+            );
+            if prev.map_or(true, |p| p.mac != mac || p.ifindex != ifindex) {
+                self.ping_results.remove(&ip);
+                changed = true;
+            }
+            if self.icmp_sock.is_some()
+                && !self.icmp_sent_in_cycle.contains(&target_ip)
+                && self.icmp_queue.len() < 1024
+            {
+                self.icmp_sent_in_cycle.insert(target_ip);
+                self.icmp_queue.push_back(PendingIcmp {
+                    ifindex,
+                    src_ip,
+                    target_ip,
+                });
+            }
+        }
+        if changed {
+            self.defer_publication();
+        }
     }
 
     fn step_active_probe(&mut self) {
@@ -2043,8 +2111,9 @@ impl Daemon {
             changed |= n != table.len();
         }
         let before = self.arp_seen.len();
+        let arp_ttl = self.cfg.interval_sec.saturating_add(300);
         self.arp_seen
-            .retain(|_, o| now.saturating_sub(o.last_seen_epoch) <= self.cfg.interval_sec);
+            .retain(|_, o| now.saturating_sub(o.last_seen_epoch) <= arp_ttl);
         self.ping_results
             .retain(|ip, _| self.arp_seen.contains_key(ip));
         changed |= before != self.arp_seen.len();
@@ -2483,6 +2552,9 @@ impl Daemon {
                 let now_mono = monotonic_secs();
                 let now_epoch = unix_epoch_secs();
                 for (&mac, rec) in &map {
+                    if !rec.web_checked {
+                        continue;
+                    }
                     if let Some(fp) = &rec.fingerprint {
                         for a in &rec.addresses {
                             if let Ok(IpAddr::V4(v4)) = a.ip.parse::<IpAddr>() {

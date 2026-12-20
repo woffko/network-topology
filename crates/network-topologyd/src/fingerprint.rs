@@ -41,6 +41,10 @@ pub struct HostFingerprint {
     pub http_title: Option<String>,
     pub http_server: Option<String>,
     pub https_cn: Option<String>,
+    #[serde(default)]
+    pub http_ok: bool,
+    #[serde(default)]
+    pub https_ok: bool,
     pub updated_at: u64,
 }
 
@@ -52,6 +56,8 @@ impl HostFingerprint {
             && self.http_title.is_none()
             && self.http_server.is_none()
             && self.https_cn.is_none()
+            && !self.http_ok
+            && !self.https_ok
     }
 }
 
@@ -457,18 +463,33 @@ impl FingerprintEngine {
                 }
             }
             ProbeKind::Http => {
-                let (title, server) = parse_http_response(&probe.rx_buf);
-                if title.is_some() && fp.http_title != title {
-                    fp.http_title = title;
+                let valid = is_valid_http_response(&probe.rx_buf);
+                if valid && !fp.http_ok {
+                    fp.http_ok = true;
                     changed = true;
                 }
-                if server.is_some() && fp.http_server != server {
-                    fp.http_server = server;
-                    changed = true;
+                if valid {
+                    let (title, server) = parse_http_response(&probe.rx_buf);
+                    if title.is_some() && fp.http_title != title {
+                        fp.http_title = title;
+                        changed = true;
+                    }
+                    if server.is_some() && fp.http_server != server {
+                        fp.http_server = server;
+                        changed = true;
+                    }
                 }
             }
             ProbeKind::Https => {
+                if is_valid_tls_response(&probe.rx_buf) && !fp.https_ok {
+                    fp.https_ok = true;
+                    changed = true;
+                }
                 if let Some(cn) = parse_tls_server_cert_cn(&probe.rx_buf) {
+                    if !fp.https_ok {
+                        fp.https_ok = true;
+                        changed = true;
+                    }
                     if fp.https_cn.as_deref() != Some(cn.as_str()) {
                         fp.https_cn = Some(cn);
                         changed = true;
@@ -492,7 +513,11 @@ fn probe_response_complete(probe: &ActiveProbe) -> bool {
             let lower = String::from_utf8_lossy(&probe.rx_buf).to_ascii_lowercase();
             lower.contains("</title>")
         }
-        ProbeKind::Https => parse_tls_server_cert_cn(&probe.rx_buf).is_some(),
+        ProbeKind::Https => {
+            parse_tls_server_cert_cn(&probe.rx_buf).is_some()
+                || (probe.rx_buf.first() == Some(&0x15) && is_valid_tls_response(&probe.rx_buf))
+                || tls_has_server_hello_done(&probe.rx_buf)
+        }
     }
 }
 
@@ -832,21 +857,111 @@ fn find_html_title_open(lower: &str) -> Option<usize> {
     None
 }
 
-/// Build a minimal standards-compliant TLS 1.2 `ClientHello` to elicit the server Certificate message.
+/// Return `true` if `raw` begins with a valid HTTP response status line (`HTTP/x.y NNN`).
+#[must_use]
+pub fn is_valid_http_response(raw: &[u8]) -> bool {
+    if raw.len() < 12 || !raw.starts_with(b"HTTP/") {
+        return false;
+    }
+    let Some(sp_rel) = raw[5..raw.len().min(10)].iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let ver = &raw[5..5 + sp_rel];
+    if ver.is_empty() || !ver.iter().all(|b| b.is_ascii_digit() || *b == b'.') {
+        return false;
+    }
+    let code_start = 5 + sp_rel + 1;
+    let Some(code_bytes) = raw.get(code_start..code_start + 3) else {
+        return false;
+    };
+    if !code_bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let code = u16::from(code_bytes[0] - b'0') * 100
+        + u16::from(code_bytes[1] - b'0') * 10
+        + u16::from(code_bytes[2] - b'0');
+    let after = raw.get(code_start + 3).copied();
+    (100..=599).contains(&code) && matches!(after, None | Some(b' ' | b'\r' | b'\n'))
+}
+
+/// Return `true` if `raw` starts with a valid TLS server Handshake (`0x16`) or Alert (`0x15`) record.
+#[must_use]
+pub fn is_valid_tls_response(raw: &[u8]) -> bool {
+    if raw.len() < 5 || raw[1] != 0x03 || raw[2] > 0x04 {
+        return false;
+    }
+    let rlen = usize::from(u16::from_be_bytes([raw[3], raw[4]]));
+    match raw[0] {
+        0x16 => {
+            (4..=16_384).contains(&rlen)
+                && raw
+                    .get(5)
+                    .map_or(true, |&htype| matches!(htype, 0x02 | 0x0b | 0x0c | 0x0e))
+        }
+        0x15 => rlen == 2 && raw.len() >= 7 && matches!(raw[5], 1 | 2),
+        _ => false,
+    }
+}
+
+fn tls_has_server_hello_done(raw: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 5 <= raw.len() {
+        let ctype = raw[off];
+        let rlen = usize::from(u16::from_be_bytes([raw[off + 3], raw[off + 4]]));
+        off += 5;
+        if off + rlen > raw.len() {
+            break;
+        }
+        if ctype == 0x16 {
+            let mut h = off;
+            let end = off + rlen;
+            while h + 4 <= end {
+                let htype = raw[h];
+                let hlen = (usize::from(raw[h + 1]) << 16)
+                    | (usize::from(raw[h + 2]) << 8)
+                    | usize::from(raw[h + 3]);
+                if htype == 0x0e && hlen == 0 {
+                    return true;
+                }
+                h = h.saturating_add(4 + hlen);
+            }
+        }
+        off += rlen;
+    }
+    false
+}
+
+/// Build a minimal standards-compliant TLS 1.2 `ClientHello` with ECDHE/signature extensions
+/// to elicit the server `ServerHello` / `Certificate` message across modern and embedded servers.
 #[must_use]
 pub fn build_tls12_client_hello() -> Vec<u8> {
-    // Cipher suites: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-    // TLS_RSA_WITH_AES_128_GCM_SHA256, TLS_RSA_WITH_AES_128_CBC_SHA.
-    let ciphers: [u8; 8] = [0xc0, 0x2f, 0xc0, 0x2b, 0x00, 0x9c, 0x00, 0x2f];
-    let mut body = Vec::with_capacity(64);
+    // Cipher suites: ECDHE-RSA/ECDSA AES-128/256-GCM, RSA AES-128-GCM, RSA AES-128-CBC-SHA.
+    let ciphers: [u8; 12] = [
+        0xc0, 0x2f, 0xc0, 0x2b, 0xc0, 0x30, 0xc0, 0x2c, 0x00, 0x9c, 0x00, 0x2f,
+    ];
+    let mut exts = Vec::with_capacity(40);
+    // supported_groups (0x000a): x25519 (0x001d), secp256r1 (0x0017), secp384r1 (0x0018).
+    exts.extend_from_slice(&[
+        0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18,
+    ]);
+    // ec_point_formats (0x000b): uncompressed (0x00).
+    exts.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // signature_algorithms (0x000d): ECDSA P-256/P-384, RSA-PSS SHA256/384, RSA-PKCS1 SHA256/SHA1.
+    exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x0e, 0x00, 0x0c, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05, 0x04,
+        0x01, 0x02, 0x01,
+    ]);
+
+    let mut body = Vec::with_capacity(64 + exts.len());
     body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
     body.extend_from_slice(&[0x11u8; 32]); // client random (non-secret probe)
     body.push(0); // session_id len = 0
-    body.extend_from_slice(&(u16::try_from(ciphers.len()).unwrap_or(8)).to_be_bytes());
+    body.extend_from_slice(&(u16::try_from(ciphers.len()).unwrap_or(12)).to_be_bytes());
     body.extend_from_slice(&ciphers);
     body.push(1); // compression methods len
     body.push(0); // null compression
-    body.extend_from_slice(&[0x00, 0x00]); // extensions len = 0
+    body.extend_from_slice(&(u16::try_from(exts.len()).unwrap_or(0)).to_be_bytes());
+    body.extend_from_slice(&exts);
 
     let hs_len = body.len();
     let mut record = Vec::with_capacity(5 + 4 + hs_len);
@@ -1014,6 +1129,22 @@ mod tests {
             parse_tls_server_cert_cn(&tls).as_deref(),
             Some("switch-lab.local")
         );
+        assert!(is_valid_tls_response(&tls));
+        // TLS Alert (e.g. TLS 1.3-only server responding to TLS 1.2 ClientHello) still confirms HTTPS.
+        assert!(is_valid_tls_response(&[
+            0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46
+        ]));
+        assert!(!is_valid_tls_response(b"HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(!is_valid_tls_response(b"SSH-2.0-OpenSSH\r\n"));
+        // HTTP 302 redirect without Server/title still confirms HTTP web UI.
+        assert!(is_valid_http_response(
+            b"HTTP/1.1 302 Found\r\nLocation: https://192.0.2.1/\r\n\r\n"
+        ));
+        assert!(is_valid_http_response(
+            b"HTTP/1.0 200 OK\r\n\r\n<script>var x=1;</script>"
+        ));
+        assert!(!is_valid_http_response(b"SSH-2.0-OpenSSH_9.6\r\n"));
+        assert!(!is_valid_http_response(b"HTTP/1.1 999 Bad\r\n"));
     }
 
     #[test]

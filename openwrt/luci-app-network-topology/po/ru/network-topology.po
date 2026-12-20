@@ -921,3 +921,9 @@ msgstr "Порты роутеров"
 
 msgid "WAN devices"
 msgstr "WAN-устройства"
+
+msgid "Web UI"
+msgstr "Веб-интерфейс"
+
+msgid "Open web interface"
+msgstr "Открыть веб-интерфейс"

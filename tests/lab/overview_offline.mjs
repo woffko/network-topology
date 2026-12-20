@@ -76,6 +76,8 @@ try {
 				kind_confidence: i === 20 ? 'low' : null,
 				vendor: i === 20 ? 'Espressif Inc.' : null,
 				vendor_source: i === 20 ? 'oui_builtin' : null,
+				fingerprint: i === 5 ? { http_ok: true, https_ok: true, updated_at: 1780300800 }
+					: (i === 1 ? { https_ok: true, updated_at: 1780300800 } : null),
 				hostname:i ? 'Lab '+i : '<img src=x onerror=alert(1)>',
 				addresses:[{ip:'192.0.2.'+(i+1),segment_id:'s0'},...(i ? [] : [{ip:'2001:db8:1::1', segment_id:'s1'}])],
 				wifi: i<13 ? {ap:ap.name, ap_id:ap.id, band:i%2 ? '2.4':'5', signal_dbm:-55} : null
@@ -317,7 +319,19 @@ try {
 	await page.waitForSelector('[data-type=switch]');
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
 	assert.equal(await page.locator('.nt-link[data-from=\'["router","local"]\'][data-to=\'["segment","s0"]\']').count(), 0);
+	// Verify Web UI links render directly on SVG AP card (Studio 2 -> https://192.0.2.2/) and on device tiles below (dev 05 -> https & http 192.0.2.6).
+	assert.equal(await page.locator('[data-type=access_point] a.nt-web-link[href="https://192.0.2.2/"]').count(), 1);
+	assert.equal(await page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"] a.ntopo-web-btn[href="https://192.0.2.6/"][rel="noopener noreferrer"][target="_blank"]').count(), 1);
+	assert.equal(await page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"] a.ntopo-web-btn[href="http://192.0.2.6/"][rel="noopener noreferrer"][target="_blank"]').count(), 1);
+	// Verify green SVG cards have opaque fill so flow lines stay strictly behind cards.
+	const okFill = await page.locator('.nt-node.nt-tone-ok rect').first().evaluate(el => getComputedStyle(el).fill);
+	assert.ok(!okFill.startsWith('rgba(') || okFill.endsWith(', 1)'), 'expected opaque fill, got ' + okFill);
 	await page.locator('[data-type=switch]').click();
+	// Verify Web UI links render directly on the Switch SVG card and in #nt-details.
+	assert.equal(await page.locator('[data-type=switch] a.nt-web-link[href="https://192.0.2.6/"]').count(), 1);
+	assert.equal(await page.locator('[data-type=switch] a.nt-web-link[href="http://192.0.2.6/"]').count(), 1);
+	assert.equal(await page.locator('#nt-details a.nt-web-btn[href="https://192.0.2.6/"]').count(), 1);
+	assert.equal(await page.locator('#nt-details a.nt-web-btn[href="http://192.0.2.6/"]').count(), 1);
 	assert.ok((await page.locator('#nt-details').textContent()).includes('All subnet devices'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 2'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 4'));

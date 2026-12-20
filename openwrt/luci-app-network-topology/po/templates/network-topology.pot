@@ -916,3 +916,9 @@ msgstr ""
 
 msgid "WAN devices"
 msgstr ""
+
+msgid "Web UI"
+msgstr ""
+
+msgid "Open web interface"
+msgstr ""

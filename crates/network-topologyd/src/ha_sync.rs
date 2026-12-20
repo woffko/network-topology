@@ -126,6 +126,8 @@ pub struct HaDeviceRecord {
     pub kind_confidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<HostFingerprint>,
+    #[serde(default)]
+    pub web_checked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<HaDeviceAddress>,
 }
@@ -203,6 +205,7 @@ impl HaInventoryPayload {
                 h.update_opt_str(fp.http_title.as_deref());
                 h.update_opt_str(fp.http_server.as_deref());
                 h.update_opt_str(fp.https_cn.as_deref());
+                h.update(&[u8::from(fp.http_ok), u8::from(fp.https_ok)]);
                 h.update(&fp.updated_at.to_be_bytes());
             } else {
                 h.update(&[0]);
@@ -471,6 +474,7 @@ pub fn build_ha_inventory(
             kind_source: d.kind_source.clone(),
             kind_confidence: d.kind_confidence.clone(),
             fingerprint,
+            web_checked: true,
             addresses: lan_addrs,
         });
         if devices.len() >= MAX_DEVICES {
@@ -912,6 +916,12 @@ fn sanitize_payload(mut raw: HaInventoryPayload) -> HaInventoryPayload {
                 .https_cn
                 .map(|s| sanitize_label(&s, 128))
                 .filter(|s| !s.is_empty());
+            if fp.http_title.is_some() || fp.http_server.is_some() {
+                fp.http_ok = true;
+            }
+            if fp.https_cn.is_some() {
+                fp.https_ok = true;
+            }
             (!fp.is_empty()).then_some(fp)
         });
         let mut clean_addrs = Vec::new();
@@ -1142,8 +1152,11 @@ mod tests {
                     http_title: Some("Synology DiskStation".into()),
                     http_server: None,
                     https_cn: Some("nas-lab.lan".into()),
+                    http_ok: true,
+                    https_ok: true,
                     updated_at: 1_699_999_000,
                 }),
+                web_checked: true,
                 addresses: vec![HaDeviceAddress {
                     ip: "192.0.2.10".into(),
                     segment_id: Some("lan:192.0.2.0/24".into()),

@@ -3,6 +3,46 @@
 
 /* SPDX-License-Identifier: Apache-2.0 */
 
+function isValidIpv4(ip) {
+	if (typeof ip !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return false;
+	return ip.split('.').every(p => Number(p) <= 255);
+}
+
+function webLinksFor(ip, fp) {
+	if (!isValidIpv4(ip) || !fp) return [];
+	const hasHttps = !!(fp.https_ok || fp.https_cn);
+	const hasHttp = !!(fp.http_ok || fp.http_title || fp.http_server);
+	const out = [];
+	if (hasHttps) out.push({ label: 'HTTPS', proto: 'https', url: 'https://' + ip + '/' });
+	if (hasHttp) out.push({ label: 'HTTP', proto: 'http', url: 'http://' + ip + '/' });
+	return out;
+}
+
+function deviceWebLinks(dev, preferredSegment) {
+	if (!dev || !dev.fingerprint) return [];
+	const addrs = (dev.addresses || []).slice().sort((a, b) =>
+		Number(b.segment_id === preferredSegment) - Number(a.segment_id === preferredSegment)
+	);
+	const v4 = addrs.find(a => isValidIpv4(a.ip));
+	return v4 ? webLinksFor(v4.ip, dev.fingerprint) : [];
+}
+
+function webLinksEl(links) {
+	if (!links || !links.length) return null;
+	const wrap = E('span', { 'class': 'nt-web-links' });
+	for (const wl of links) {
+		const a = E('a', {
+			href: wl.url,
+			target: '_blank',
+			rel: 'noopener noreferrer',
+			'class': 'nt-web-btn'
+		});
+		a.textContent = wl.url + ' ↗';
+		wrap.appendChild(a);
+	}
+	return wrap;
+}
+
 function facts(rows) {
 	const list = E('dl', { 'class': 'nt-facts' });
 	for (let [name, value] of rows) {
@@ -10,7 +50,8 @@ function facts(rows) {
 		if (value == null || value === '') continue;
 		const dt = E('dt'), dd = E('dd');
 		dt.textContent = name;
-		dd.textContent = String(value);
+		if (value instanceof Node) dd.appendChild(value);
+		else dd.textContent = String(value);
 		list.append(dt, dd);
 	}
 	return list;
@@ -40,6 +81,7 @@ function nodeInfo(n, age) {
 		wrap.appendChild(facts([
 			[_('Status'), up(d.up)],
 			['IP', d.ips && d.ips.length ? d.ips : null],
+			[_('Web UI'), webLinksEl(n.webLinks)],
 			['MAC', d.mac],
 			[_('Vendor'), d.vendor],
 			[_('Ports'), portSummary],
@@ -120,6 +162,7 @@ function nodeInfo(n, age) {
 		const rows = [
 			[_('Role'), d.role === 'unknown' ? _('Unknown') : (d.role || '').toUpperCase()], [_('Status'), up(d.online)],
 			[_('Addresses'), d.addresses], ['VIP', d.vips],
+			[_('Web UI'), webLinksEl(n.webLinks)],
 			[_('Ports'), ports],
 			[_('HA state'), d.ha_state],
 			['VRRP', vrrp],
@@ -139,7 +182,7 @@ function nodeInfo(n, age) {
 	case 'access_point':
 		return facts([
 			[_('Status'), up(d.online)], [_('Model'), d.model], [_('Firmware'), d.software],
-			[_('Uptime (s)'), d.uptime_sec], ['IP', d.ip], ['MAC', d.mac],
+			[_('Uptime (s)'), d.uptime_sec], ['IP', d.ip], [_('Web UI'), webLinksEl(n.webLinks)], ['MAC', d.mac],
 			[_('Management MAC'), n.mgmtMac], ['SSID', d.ssid],
 			[_('Interface'), d.interface], [_('Source'), d.source], [_('Radio'), n.bands],
 			[_('Reported clients'), d.client_count], [_('Matched clients'), n.members.size],
@@ -192,10 +235,11 @@ function deviceInfo(d, kindLabel, date) {
 		rows.push(['LLDP', [d.lldp.local_interface, d.lldp.sys_name, d.lldp.port_id, d.lldp.port_desc].filter(Boolean)]);
 	if (d.fingerprint) {
 		const fp = d.fingerprint;
-		rows.push(['PTR', fp.ptr], ['SSH', fp.ssh_banner], ['HTTP', fp.http_title], ['Server', fp.http_server],
+		rows.push([_('Web UI'), webLinksEl(deviceWebLinks(d))],
+			['PTR', fp.ptr], ['SSH', fp.ssh_banner], ['HTTP', fp.http_title], ['Server', fp.http_server],
 			['TLS CN', fp.https_cn], [_('Last identification'), date(fp.updated_at)]);
 	}
 	return facts(rows);
 }
 
-return baseclass.extend({ nodeInfo, deviceInfo, presence });
+return baseclass.extend({ nodeInfo, deviceInfo, presence, webLinksFor, deviceWebLinks });

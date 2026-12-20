@@ -228,12 +228,11 @@ impl NeighState {
     }
 
     /// True if fresh enough to skip active ARP probing when within the scan interval.
+    /// `Stale` is intentionally excluded because Linux retains stale neighbor entries for
+    /// offline hosts and initial netlink dumps timestamp pre-existing stale entries at boot.
     #[must_use]
     pub const fn is_probe_fresh(self) -> bool {
-        matches!(
-            self,
-            Self::Reachable | Self::Stale | Self::Delay | Self::Permanent
-        )
+        matches!(self, Self::Reachable | Self::Permanent)
     }
 }
 
