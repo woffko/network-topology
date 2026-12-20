@@ -82,9 +82,9 @@ caller already holds the latest version.
   - `cursor` (optional unsigned integer) requests a page. Start at `0`.
   - `snapshot_version` (optional unsigned integer) is required on continuation pages.
 
-For large snapshots, send `{"since":0,"cursor":0}`. Append the eight arrays
+For large snapshots, send `{"since":0,"cursor":0}`. Append the nine arrays
 (`uplinks`, `nodes`, `segments`, `access_points`, `wireguard`, `lldp_neighbors`,
-`devices`, `findings`) independently. Each page contains complete rows. Use the
+`groups`, `devices`, `findings`) independently. Each page contains complete rows. Use the
 returned `next_cursor` as an opaque offset, pass the first page's `version` as
 `snapshot_version` and keep `since` at zero on continuation requests. Stop at
 `next_cursor: null`. A daemon without paging can omit this field. On
@@ -392,9 +392,9 @@ string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding fie
   "mac": "02:00:00:00:00:10",
   "name": "Core Switch",
   "kind": "switch",
-  "links": ["router:router-primary", "ap:apcontroller:ap1", "dev:02:00:00:00:00:11"],
+  "links": ["router:router-primary@p1", "group:g_proxmox_01@p2", "dev:02:00:00:00:00:11@p2", "ap:apcontroller:ap1@p4"],
   "switch_ports": 8,
-  "switch_sealed": false
+  "switch_only_linked": true
 }
 ```
 
@@ -413,13 +413,15 @@ string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding fie
     `"camera"`, `"ups"`, `"kvm"`, `"phone_voip"`, `"other"`.
   - `links` (optional, array of strings): `0..=256` unique targets; each item
     must match `router:<hostname>`, `ap:<ap_id>` (non-empty, `<= 96` chars, no
-    control chars), or `dev:<unicast-mac>` (canonicalized to lowercase; self-MAC
-    rejected).
+    control chars), `group:<group_id>` (`[a-z][a-z0-9_]{0,39}`), or
+    `dev:<unicast-mac>` (canonicalized to lowercase; self-MAC rejected), each
+    optionally suffixed with `@p<1..=256>` to assign a specific switch port
+    (multiple targets may share the same port).
   - `switch_ports` (optional, integer): `0..=256` (`0` = unspecified).
-  - `switch_sealed` (optional, bool): when `true` ("Nothing else connected") or
-    when `switch_ports > 0` and `links.length >= switch_ports`, clicking the
-    switch on the topology map filters strictly to linked devices; otherwise all
-    devices in derived subnets are shown.
+  - `switch_only_linked` (optional, bool; also accepts legacy `switch_sealed`):
+    when `true`, clicking the switch on the topology map filters the list below
+    to connected devices grouped by port; when `false`, all devices in derived
+    subnets are shown.
   - Unknown or invalid input returns `UBUS_STATUS_INVALID_ARGUMENT`.
 
 - **Response:**
@@ -430,9 +432,9 @@ string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding fie
   "mac": "02:00:00:00:00:10",
   "name": "Core Switch",
   "kind": "switch",
-  "links": ["ap:apcontroller:ap1", "dev:02:00:00:00:00:11", "router:router-primary"],
+  "links": ["ap:apcontroller:ap1@p4", "dev:02:00:00:00:00:11@p2", "group:g_proxmox_01@p2", "router:router-primary@p1"],
   "switch_ports": 8,
-  "switch_sealed": false,
+  "switch_only_linked": true,
   "version": 43
 }
 ```
@@ -516,6 +518,63 @@ On standalone routers (`ha-cluster` absent) or when `ha_state_sync` is `0`:
 
 ---
 
+### 1.7 `set_group`
+
+Creates, updates, or deletes a manual **physical host / device group**
+(`config group '<id>'`) in `/etc/config/network-topology` (automatically synced
+across HA pairs via `owsync`). Each MAC may belong to at most one group; adding
+a MAC already in another group moves it cleanly, and deleting a group also
+removes stale `group:<id>` switch links.
+
+- **Request (create / update):**
+
+```json
+{
+  "id": "",
+  "name": "Proxmox-01",
+  "kind": "server",
+  "primary_mac": "02:00:00:00:00:10",
+  "members": ["02:00:00:00:00:10", "02:00:00:00:00:21", "02:00:00:00:00:22"],
+  "delete": false
+}
+```
+
+- **Request (delete):**
+
+```json
+{
+  "id": "g_proxmox_01",
+  "delete": true
+}
+```
+
+- **Validation rules:**
+  - `id` (optional string): `""` generates a unique `g_<slug>` ID; otherwise must
+    match `[a-z][a-z0-9_]{0,39}` (max 64 groups total).
+  - `name` (required on create): `1..=40` chars without control characters.
+  - `kind` (optional string): allowlisted device kind or `""`.
+  - `primary_mac` (optional string): unicast MAC or `""` (automatically included
+    in `members` when non-empty).
+  - `members` (optional array): `0..=128` unicast MACs; passing `[]` on an
+    existing group deletes it.
+  - `delete` (optional bool): removes `id` and cleans stale `group:<id>` links.
+
+- **Response:**
+
+```json
+{
+  "ok": true,
+  "id": "g_proxmox_01",
+  "deleted": false,
+  "name": "Proxmox-01",
+  "kind": "server",
+  "members": ["02:00:00:00:00:10", "02:00:00:00:00:21", "02:00:00:00:00:22"],
+  "version": 45
+}
+```
+
+---
+
 ## 2. UCI Configuration: `/etc/config/network-topology`
 
 ```uci
@@ -578,5 +637,16 @@ Written atomically by `set_alias` and `ack` using section name
 | `kind` | string | Optional device kind from the fixed allowlist. |
 | `known` | bool (`0`/`1`) | `'1'` when acknowledged by the user. |
 | `switch_ports` | integer (`0..=256`) | Optional physical port count for `switch` devices (`0` = unspecified). |
-| `switch_sealed` | bool (`0`/`1`) | `'1'` when "Nothing else connected" is enabled for a switch. |
-| `link_to` | list of string | Optional manual topology links (`router:<hostname>`, `ap:<ap_id>`, `dev:<mac>`, up to 256). |
+| `switch_only_linked` | bool (`0`/`1`) | `'1'` when "Show only connected devices" is enabled for a switch (also reads legacy `switch_sealed`). |
+| `link_to` | list of string | Optional manual topology links (`router:<hostname>`, `ap:<ap_id>`, `group:<id>`, `dev:<mac>`, optional `@p<1..=256>`, up to 256). |
+
+### Physical Host Group Sections (`config group '<id>'`)
+
+Written atomically by `set_group`:
+
+| Option | Type | Description |
+|---|---|---|
+| `name` | string | Display name of the physical host (`1..=40` chars, no control chars). |
+| `kind` | string | Optional device kind from the fixed allowlist. |
+| `primary_mac` | string | Optional canonical MAC of the primary physical host interface. |
+| `member_mac` | list of string | Member unicast MAC addresses belonging to this physical host (`1..=128`). |

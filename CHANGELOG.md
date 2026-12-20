@@ -2,6 +2,18 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r7] - 2026-12-20
+
+### Per-Port Switch Assignments, Explicit Connected-Only Filter, and Physical Host Grouping
+- **Per-port switch assignments & explicit connected-only mode (`uci.rs`, `model.rs`, `daemon.rs`, `graph.js`, `details.js`, `overview.js`)**:
+  - Removed the automatic port-count-full filtering rule; replaced `Nothing else connected` (`switch_sealed`) with the explicit **`Show only connected devices`** (`option switch_only_linked '1'`, backward-compatible with legacy `switch_sealed`).
+  - Extended `list link_to` with optional switch port numbers `@p<1..=256>` (`router:<hostname>@p1`, `ap:<ap_id>@p4`, `group:<id>@p2`, `dev:<mac>@p2`) so multiple devices or entire physical hosts can share the same switch port (such as a trunk or hypervisor uplink).
+  - Clicking a switch on the topology map now shows a structured **Port assignments** table + free ports summary inside `#nt-details`, and when **`Show only connected devices`** is enabled, groups the list below the diagram by switch port (`Port 1`, `Port 2`, ..., `Unassigned port`) with cards for linked routers, APs, physical hosts, and devices.
+- **Manual physical host / device grouping (`uci.rs`, `model.rs`, `daemon.rs`, `overview.js`, `topology.css`, `po/ru`)**:
+  - Added UCI `config group '<id>'` sections (`name`, `kind`, `primary_mac`, `list member_mac`, max 64 groups / 128 MACs per group, unique MAC membership) persisted via the new `ubus call network-topology set_group` RPC (added to `rpcd` ACL) and automatically synced across HA pairs via `owsync`.
+  - Added `Physical hosts` manager modal and per-device `Physical host` selector in LuCI Edit Device, plus **`By physical host`** grouping mode and support for assigning an entire physical host (`group:<id>@p<N>`) to a switch port in one click.
+  - Grouped devices collapse into compact, click-to-expand physical host cards (`open=false` by default, auto-expanding on search match) showing primary IP, online count, switch port badge, and nested host/VM cards.
+
 ## [0.1.0-r6] (LuCI) - 2026-12-20
 
 - **Single-row `LAN & VPN` layout (`graph.js`)**: Dynamically fits up to 8 LAN & VPN tiles on a single horizontal row (down to `132 px` card width with compact `10 px` gaps and `9 px` inner text padding on narrow cards), eliminating unnecessary 2-row wrapping and crossed wires when 5–8 subnets/VPNs are present on desktop screens.

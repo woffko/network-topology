@@ -69,11 +69,13 @@ spawning external commands or a shell:
   green = online links/LANs/APs, dashed = standby/offline/inferred), clickable
   **`Internet`** pill that highlights and animates live downstream traffic flow
   (`Internet -> active WANs -> active MASTER -> Switches -> active LANs -> online APs`),
-  manual **Switch** wiring with port presets (`5/8/16/32/48` or custom),
-  **"Nothing else connected"** filter mode, and automatic subnet inference from
-  linked devices/APs (synced across HA via `owsync`), detail inspector,
-  collapsible IP-sorted device groups (by segment, AP, type, or flat list),
-  search & filters, device editor (`set_alias`), batch confirmation (`ack`),
+  manual **Switch** per-port wiring (`5/8/16/32/48` or custom port counts,
+  multiple devices or whole physical hosts per port, explicit **"Show only
+  connected devices"** per-port breakdown, and automatic subnet inference),
+  manual **Physical host** grouping (compact collapsible cards bundling VMs,
+  containers, and multi-NIC interfaces under one physical machine — synced
+  across HA via `owsync`), detail inspector, collapsible IP-sorted device
+  groups (by segment, physical host, AP, type, or flat list), search & filters, device editor (`set_alias`), batch confirmation (`ack`),
   discrepancy findings, Settings view, light & dark LuCI themes, responsive
   mobile layout (`>= 360 px`), and full Russian localization.
 
@@ -85,8 +87,8 @@ OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r5.apk \
-  /tmp/luci-app-network-topology-0.1.0-r5.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r7.apk \
+  /tmp/luci-app-network-topology-0.1.0-r7.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup
