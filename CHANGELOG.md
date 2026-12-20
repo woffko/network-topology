@@ -2,6 +2,12 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r10] (LuCI) - 2026-12-20
+
+- **Multi-port switch assignments for all device types (`overview.js`)**:
+  - Enabled multi-port selection (`P2 ×`, `P4 ×`, `+ Port`) for every target category inside the switch editor (routers, physical hosts, router ports, access points, child switches, regular LAN/WAN devices, and offline saved targets), with matching `Ports: ...` badges on device cards and per-port listing under every assigned port.
+  - Aligned the switch device card's linked-count badge with `Show only connected devices in diagram view` so unassigned-port entries are excluded from the count when enabled.
+
 ## [0.1.0-r9] - 2026-12-20
 
 ### Router Ports & WAN Nodes in Physical Hosts, Switch Connected-Only Polish

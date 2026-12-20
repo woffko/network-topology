@@ -89,7 +89,7 @@ OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
 ```sh
 # Install daemon + LuCI UI + optional Russian translation
 apk add --allow-untrusted /tmp/network-topology-0.1.0-r9.apk \
-  /tmp/luci-app-network-topology-0.1.0-r9.apk \
+  /tmp/luci-app-network-topology-0.1.0-r10.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup

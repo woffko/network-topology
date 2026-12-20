@@ -940,15 +940,21 @@ return view.extend({
 			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New')));
 		}
 		if (Array.isArray(dev.links) && dev.links.length > 0) {
+			var onlyLinked = !!(dev.switch_only_linked || dev.switch_sealed);
 			var usedPortSet = new Set();
+			var assignedCount = 0;
 			dev.links.forEach(function (l) {
 				var p = parseLinkTarget(l).port;
-				if (p) usedPortSet.add(p);
+				if (p) {
+					usedPortSet.add(p);
+					assignedCount++;
+				}
 			});
+			var linkTotal = onlyLinked ? assignedCount : dev.links.length;
 			var swTag = dev.switch_ports > 0
-				? _('Ports: %d/%d').format(usedPortSet.size, dev.switch_ports) + ' · ' + _('%d linked').format(dev.links.length)
-				: _('Linked: %d').format(dev.links.length);
-			if (dev.switch_only_linked || dev.switch_sealed) swTag += ' · ' + _('Connected only');
+				? _('Ports: %d/%d').format(usedPortSet.size, dev.switch_ports) + ' · ' + _('%d linked').format(linkTotal)
+				: _('Linked: %d').format(linkTotal);
+			if (onlyLinked) swTag += ' · ' + _('Connected only');
 			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, swTag));
 		}
 		if (extraIps.length > 0) {
@@ -1152,35 +1158,24 @@ return view.extend({
 				const pset = active ? selectedPorts.get(p.value) : null;
 				const chosen = pset ? Array.from(pset).sort((a, b) => a - b) : [];
 				p.control.disabled = !active;
-				if (p.multi) {
-					const opts = [option('', '+ ' + _('Port'))];
-					for (let i = 1; i <= maxOpt; i++) {
-						if (!pset || !pset.has(i))
-							opts.push(option(String(i), 'P' + i));
-					}
-					p.control.replaceChildren(...opts);
-					p.control.value = '';
-					p.chips.replaceChildren(...chosen.map(num => textEl('button', {
-						type: 'button',
-						'class': 'nt-port-chip-btn',
-						'data-port': String(num),
-						title: _('Remove port %d').format(num),
-						click: () => {
-							if (selectedPorts.has(p.value))
-								selectedPorts.get(p.value).delete(num);
-							syncSwitchUi();
-						}
-					}, 'P' + num + ' ×')));
-				} else {
-					const cur = chosen.length ? chosen[0] : null;
-					const opts = [option('', '—')];
-					for (let i = 1; i <= maxOpt; i++)
+				const opts = [option('', '+ ' + _('Port'))];
+				for (let i = 1; i <= maxOpt; i++) {
+					if (!pset || !pset.has(i))
 						opts.push(option(String(i), 'P' + i));
-					if (cur && cur > maxOpt)
-						opts.push(option(String(cur), 'P' + cur));
-					p.control.replaceChildren(...opts);
-					p.control.value = cur ? String(cur) : '';
 				}
+				p.control.replaceChildren(...opts);
+				p.control.value = '';
+				p.chips.replaceChildren(...chosen.map(num => textEl('button', {
+					type: 'button',
+					'class': 'nt-port-chip-btn',
+					'data-port': String(num),
+					title: _('Remove port %d').format(num),
+					click: () => {
+						if (selectedPorts.has(p.value))
+							selectedPorts.get(p.value).delete(num);
+						syncSwitchUi();
+					}
+				}, 'P' + num + ' ×')));
 			}
 		};
 
@@ -1225,31 +1220,23 @@ return view.extend({
 		select.addEventListener('change', syncSwitchUi);
 
 		const knownTargets = new Set();
-		const addGroup = (title, entries, multiPort) => {
+		const addGroup = (title, entries) => {
 			if (!entries.length) return;
 			const groupEl = E('div', { 'class': 'nt-link-group' }, [textEl('div', { 'class': 'nt-link-group-title' }, title)]);
 			const rows = [];
 			for (const entry of entries) {
 				knownTargets.add(entry.value);
-				const multi = !!multiPort || (selectedPorts.has(entry.value) && selectedPorts.get(entry.value).size > 1);
 				const cb = E('input', { type: 'checkbox', value: entry.value });
 				cb.checked = selectedPorts.has(entry.value);
 				const portSel = E('select', {
-					'class': multi ? 'nt-port-pick nt-port-add' : 'nt-port-pick',
+					'class': 'nt-port-pick nt-port-add',
 					'aria-label': _('Port') + ' · ' + entry.label
 				});
-				const chips = multi ? E('div', { 'class': 'nt-port-chips' }) : null;
+				const chips = E('div', { 'class': 'nt-port-chips' });
 				portSel.addEventListener('change', () => {
 					const pv = parseInt(portSel.value, 10);
-					if (selectedPorts.has(entry.value)) {
-						const pset = selectedPorts.get(entry.value);
-						if (multi) {
-							if (Number.isInteger(pv) && pv > 0) pset.add(pv);
-						} else {
-							pset.clear();
-							if (Number.isInteger(pv) && pv > 0) pset.add(pv);
-						}
-					}
+					if (selectedPorts.has(entry.value) && Number.isInteger(pv) && pv > 0)
+						selectedPorts.get(entry.value).add(pv);
 					syncSwitchUi();
 				});
 				cb.addEventListener('change', () => {
@@ -1261,10 +1248,10 @@ return view.extend({
 					}
 					syncSwitchUi();
 				});
-				portPickers.push({ value: entry.value, control: portSel, multi, chips });
+				portPickers.push({ value: entry.value, control: portSel, chips });
 				const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, entry.label)]);
-				const rightCtrl = multi ? E('div', { 'class': 'nt-port-multi' }, [chips, portSel]) : portSel;
-				const rowEl = E('div', { 'class': multi ? 'nt-link-row nt-link-row-multi' : 'nt-link-row' }, [opt, rightCtrl]);
+				const rightCtrl = E('div', { 'class': 'nt-port-multi' }, [chips, portSel]);
+				const rowEl = E('div', { 'class': 'nt-link-row nt-link-row-multi' }, [opt, rightCtrl]);
 				rows.push({ el: rowEl, search: entry.search });
 				groupEl.appendChild(rowEl);
 			}
@@ -1279,13 +1266,13 @@ return view.extend({
 				const lbl = r.title + (ip ? ' (' + ip + ')' : '');
 				return { value: 'router:' + r.raw.hostname, label: lbl, search: lbl.toLowerCase() };
 			});
-		addGroup(_('Router / HA'), routerEntries, true);
+		addGroup(_('Router / HA'), routerEntries);
 
 		const hostEntries = Array.from(this.model.groupsById ? this.model.groupsById.values() : []).map(grp => {
 			const lbl = [grp.name, grp.kind && kindLabel(grp.kind), _('%d devices').format((grp.members || []).length)].filter(Boolean).join(' · ');
 			return { value: 'group:' + grp.id, label: lbl, search: lbl.toLowerCase() };
 		});
-		addGroup(_('Physical hosts'), hostEntries, true);
+		addGroup(_('Physical hosts'), hostEntries);
 
 		const rpMap = this.model.routerPortByMac || new Map();
 		const routerPortEntries = Array.from(rpMap.values())
@@ -1298,13 +1285,13 @@ return view.extend({
 				const lbl = [rp.hostname, ifacePart, alias, ipStr, rp.is_wan ? 'WAN' : null, rp.mac].filter(Boolean).join(' · ');
 				return { value: 'dev:' + rp.mac, label: lbl, search: lbl.toLowerCase() };
 			});
-		addGroup(_('Router ports'), routerPortEntries, false);
+		addGroup(_('Router ports'), routerPortEntries);
 
 		const apEntries = (this.snapshot && this.snapshot.access_points || []).map(ap => {
 			const lbl = [ap.name, ap.model, ap.ip].filter(Boolean).join(' · ');
 			return { value: 'ap:' + ap.id, label: lbl, search: (lbl + ' ' + (ap.mac || '')).toLowerCase() };
 		});
-		addGroup(_('Access points'), apEntries, false);
+		addGroup(_('Access points'), apEntries);
 
 		const infraRank = k => ['switch', 'router', 'ap', 'server', 'nas', 'ups', 'kvm', 'printer', 'camera'].includes(k) ? 0 : 1;
 		const allDevSource = this.model.allDevices || this.model.devices;

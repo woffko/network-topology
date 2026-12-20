@@ -297,17 +297,22 @@ try {
 	await pickTarget('router:Gateway', 1);
 	await pickTarget('group:g_proxmox_01', 2);
 	await pickTarget('group:g_proxmox_01', 4);
+	// Any regular device can also be assigned to multiple switch ports (e.g. P2 and P4).
 	await pickTarget('dev:02:00:00:00:00:04', 2);
+	await pickTarget('dev:02:00:00:00:00:04', 4);
 	await pickTarget('ap:ap-1', 3);
 	// Also link dev 08 WITHOUT assigning a port to verify Unassigned port visibility vs hiding when Show only connected devices in diagram view is enabled.
 	await page.locator('.nt-link-list input[value="dev:02:00:00:00:00:08"]').check();
 	// Verify checkbox label text.
 	assert.ok((await page.locator('.nt-sw-sealed').textContent()).includes('Show only connected devices in diagram view'));
-	// Verify both P2 and P4 chips appeared on Proxmox-01 in the switch modal.
+	// Verify both P2 and P4 chips appeared on BOTH Proxmox-01 and regular device 04 in the switch modal.
 	const hostRow = page.locator('.nt-link-list input[value="group:g_proxmox_01"]').locator('xpath=ancestor::div[contains(@class,"nt-link-row")]');
 	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="2"]').count(), 1);
 	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="4"]').count(), 1);
-	// Leave "Show only connected devices in diagram view" UNCHECKED -> must still show ALL subnet devices, Unassigned port & Free ports, with "Ports: 2, 4" badge on Proxmox-01!
+	const dev04Row = page.locator('.nt-link-list input[value="dev:02:00:00:00:00:04"]').locator('xpath=ancestor::div[contains(@class,"nt-link-row")]');
+	assert.equal(await dev04Row.locator('.nt-port-chip-btn[data-port="2"]').count(), 1);
+	assert.equal(await dev04Row.locator('.nt-port-chip-btn[data-port="4"]').count(), 1);
+	// Leave "Show only connected devices in diagram view" UNCHECKED -> must still show ALL subnet devices, Unassigned port & Free ports, with "Ports: 2, 4" badge on Proxmox-01 AND dev 04!
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForSelector('[data-type=switch]');
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
@@ -320,6 +325,7 @@ try {
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Free ports'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Proxmox-01'));
 	assert.ok((await page.locator('.ntopo-host-card[data-group-id="g_proxmox_01"]').textContent()).includes('Ports: 2, 4'));
+	assert.ok((await page.locator('.ntopo-dev[data-mac="02:00:00:00:00:04"]').textContent()).includes('Ports: 2, 4'));
 	assert.equal(await page.locator('.ntopo-tools strong').textContent(), '52 devices');
 	await page.locator('[data-type=switch]').press('Escape');
 	// Now check "Show only connected devices in diagram view" -> clicking switch shows ONLY port-assigned items (Port 1..4), hiding Unassigned port & Free ports and not leaking unassigned dev 08!
@@ -337,6 +343,7 @@ try {
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 4' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Unassigned port' }).count(), 0);
 	assert.equal(await page.locator('#nt-results .ntopo-dev[data-mac="02:00:00:00:00:08"]').count(), 0);
+	assert.equal(await page.locator('#nt-results .ntopo-dev[data-mac="02:00:00:00:00:04"]').count(), 2);
 	assert.equal(await page.locator('#nt-results .ntopo-port-node').count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-host-card[data-group-id="g_proxmox_01"]').count(), 2);
 	// Clicking Internet flows through the wired switch too.
