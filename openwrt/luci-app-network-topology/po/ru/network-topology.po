@@ -609,3 +609,63 @@ msgstr "никогда"
 
 msgid "port %s"
 msgstr "порт %s"
+
+msgid "%d/%d active"
+msgstr "активно %d/%d"
+
+msgid "Config sync"
+msgstr "Синхронизация конфига"
+
+msgid "HA VRRP / sync"
+msgstr "HA VRRP / синхронизация"
+
+msgid "HA mode"
+msgstr "Режим HA"
+
+msgid "HA peer (offline)"
+msgstr "HA-узел (офлайн)"
+
+msgid "HA peer (online)"
+msgstr "HA-узел (онлайн)"
+
+msgid "HA peer · Active path"
+msgstr "HA-узел · Активный путь"
+
+msgid "HA role"
+msgstr "Роль HA"
+
+msgid "HA state"
+msgstr "Состояние HA"
+
+msgid "IP: %s"
+msgstr "IP: %s"
+
+msgid "Internet"
+msgstr "Интернет"
+
+msgid "LAN & VPN"
+msgstr "Сегменты LAN и VPN"
+
+msgid "Local router"
+msgstr "Локальный роутер"
+
+msgid "Local router · Active path"
+msgstr "Локальный роутер · Активный путь"
+
+msgid "Local router · Standby"
+msgstr "Локальный роутер · Резерв"
+
+msgid "Router / HA"
+msgstr "Роутер / HA"
+
+msgid "Solid blue arrows show the active HA traffic path; green lines show online uplinks; dashed lines show standby, offline, or inferred paths. Select any node for details and device filtering."
+msgstr "Сплошные синие стрелки — активный путь трафика HA; зелёные линии — работающие аплинки; пунктир — резерв, офлайн или предполагаемая связь. Нажмите на любой узел для деталей и фильтрации устройств."
+
+msgid "WAN uplinks"
+msgstr "Аплинки WAN"
+
+msgid "active on MASTER"
+msgstr "активен на MASTER"
+
+msgid "standby (MASTER only)"
+msgstr "резерв (только на MASTER)"

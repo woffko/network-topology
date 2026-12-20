@@ -604,3 +604,63 @@ msgstr ""
 
 msgid "port %s"
 msgstr ""
+
+msgid "%d/%d active"
+msgstr ""
+
+msgid "Config sync"
+msgstr ""
+
+msgid "HA VRRP / sync"
+msgstr ""
+
+msgid "HA mode"
+msgstr ""
+
+msgid "HA peer (offline)"
+msgstr ""
+
+msgid "HA peer (online)"
+msgstr ""
+
+msgid "HA peer · Active path"
+msgstr ""
+
+msgid "HA role"
+msgstr ""
+
+msgid "HA state"
+msgstr ""
+
+msgid "IP: %s"
+msgstr ""
+
+msgid "Internet"
+msgstr ""
+
+msgid "LAN & VPN"
+msgstr ""
+
+msgid "Local router"
+msgstr ""
+
+msgid "Local router · Active path"
+msgstr ""
+
+msgid "Local router · Standby"
+msgstr ""
+
+msgid "Router / HA"
+msgstr ""
+
+msgid "Solid blue arrows show the active HA traffic path; green lines show online uplinks; dashed lines show standby, offline, or inferred paths. Select any node for details and device filtering."
+msgstr ""
+
+msgid "WAN uplinks"
+msgstr ""
+
+msgid "active on MASTER"
+msgstr ""
+
+msgid "standby (MASTER only)"
+msgstr ""

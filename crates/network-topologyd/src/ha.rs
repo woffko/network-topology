@@ -51,11 +51,25 @@ pub struct HaPeer {
     pub online: bool,
 }
 
+/// Per-uplink HA tracking reported by `ha-cluster` (`uplinks[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaUplinkState {
+    pub interface: String,
+    pub mode: Option<String>,
+    pub role: Option<String>,
+    pub vrrp_instance: Option<String>,
+    pub desired: Option<String>,
+    pub state: Option<String>,
+}
+
 /// Parsed snapshot of one `ubus call ha-cluster status` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HaStatusPayload {
     pub role: HaRole,
+    pub cluster_state: Option<String>,
+    pub config_last_sync: Option<u64>,
     pub instances: BTreeMap<String, String>,
+    pub uplinks: BTreeMap<String, HaUplinkState>,
     pub peers: Vec<HaPeer>,
     pub vips: BTreeSet<IpAddr>,
 }
@@ -65,6 +79,10 @@ pub struct HaStatusPayload {
 pub struct HaState {
     pub ha_present: bool,
     pub role: HaRole,
+    pub cluster_state: Option<String>,
+    pub config_last_sync: Option<u64>,
+    pub instances: BTreeMap<String, String>,
+    pub uplinks: BTreeMap<String, HaUplinkState>,
     pub ubus_available: bool,
     pub last_ubus_mono_sec: Option<u64>,
     pub last_ubus_role: Option<HaRole>,
@@ -78,6 +96,10 @@ impl Default for HaState {
         Self {
             ha_present: false,
             role: HaRole::Standalone,
+            cluster_state: None,
+            config_last_sync: None,
+            instances: BTreeMap::new(),
+            uplinks: BTreeMap::new(),
             ubus_available: false,
             last_ubus_mono_sec: None,
             last_ubus_role: None,
@@ -122,6 +144,10 @@ impl HaState {
             self.last_ubus_mono_sec = Some(now_mono_sec);
             self.last_ubus_role = Some(payload.role);
             self.role = payload.role;
+            self.cluster_state.clone_from(&payload.cluster_state);
+            self.config_last_sync = payload.config_last_sync;
+            self.instances.clone_from(&payload.instances);
+            self.uplinks.clone_from(&payload.uplinks);
             for &vip in &payload.vips {
                 vips.insert(vip);
             }
@@ -133,6 +159,9 @@ impl HaState {
             // A missed RPC must never promote a former HA node to standalone.
             self.ha_present = true;
             self.ubus_available = false;
+            self.cluster_state = None;
+            self.instances.clear();
+            self.uplinks.clear();
             vips.extend(&self.vips);
             peer_addrs.extend(&self.peer_addresses);
             self.role = match (self.last_ubus_mono_sec, self.last_ubus_role) {
@@ -147,6 +176,10 @@ impl HaState {
             // Standalone router without `ha-cluster`.
             self.ha_present = false;
             self.ubus_available = false;
+            self.cluster_state = None;
+            self.config_last_sync = None;
+            self.instances.clear();
+            self.uplinks.clear();
             self.role = HaRole::Standalone;
         }
 
@@ -278,16 +311,73 @@ pub fn parse_ha_cluster_status(val: &Value) -> Option<HaStatusPayload> {
         }
     }
 
+    let cluster_state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_label(s, 32))
+        .filter(|s| !s.is_empty());
+
+    let config_last_sync = obj
+        .get("sync")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("config_last_sync"))
+        .and_then(Value::as_u64)
+        .filter(|&ts| ts > 0);
+
+    let uplinks = parse_ha_uplinks(obj);
+
     if role == HaRole::Unknown && instances.is_empty() && peers.is_empty() && vips.is_empty() {
         return None;
     }
 
     Some(HaStatusPayload {
         role,
+        cluster_state,
+        config_last_sync,
         instances,
+        uplinks,
         peers,
         vips,
     })
+}
+
+fn parse_ha_uplinks(obj: &serde_json::Map<String, Value>) -> BTreeMap<String, HaUplinkState> {
+    let mut uplinks = BTreeMap::new();
+    let Some(arr) = obj.get("uplinks").and_then(Value::as_array) else {
+        return uplinks;
+    };
+    for item in arr.iter().take(32) {
+        let Some(uobj) = item.as_object() else {
+            continue;
+        };
+        let Some(iface) = uobj
+            .get("interface")
+            .or_else(|| uobj.get("name"))
+            .and_then(Value::as_str)
+            .map(|s| sanitize_label(s, 32))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let field = |k: &str| {
+            uobj.get(k)
+                .and_then(Value::as_str)
+                .map(|s| sanitize_label(s, 32))
+                .filter(|s| !s.is_empty())
+        };
+        uplinks.insert(
+            iface.clone(),
+            HaUplinkState {
+                interface: iface,
+                mode: field("mode"),
+                role: field("role"),
+                vrrp_instance: field("vrrp_instance"),
+                desired: field("desired"),
+                state: field("state"),
+            },
+        );
+    }
+    uplinks
 }
 
 fn role_from_str(raw: &str) -> HaRole {
@@ -427,5 +517,33 @@ mod tests {
         assert!(ha.is_forbidden_probe_source(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)), 10, &nl));
         assert!(ha.is_forbidden_probe_source(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6)), 10, &nl));
         assert!(ha.is_forbidden_probe_source(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 10, &nl));
+    }
+
+    #[test]
+    fn parses_ha_health_sync_and_per_uplink_state() {
+        let payload = parse_ha_cluster_status(&serde_json::json!({
+            "role": "MASTER",
+            "state": "HEALTHY",
+            "instances": { "lan": "MASTER", "wanb": "MASTER" },
+            "peers": [{ "name": "backup", "address": "192.0.2.2", "online": true }],
+            "uplinks": [{
+                "name": "wan",
+                "interface": "wan",
+                "mode": "master",
+                "vrrp_instance": "lan",
+                "role": "MASTER",
+                "desired": "up",
+                "state": "up"
+            }],
+            "sync": { "config_last_sync": 1_797_694_762_u64 }
+        }))
+        .expect("parsed");
+        assert_eq!(payload.role, HaRole::Master);
+        assert_eq!(payload.cluster_state.as_deref(), Some("HEALTHY"));
+        assert_eq!(payload.config_last_sync, Some(1_797_694_762));
+        let wan = payload.uplinks.get("wan").expect("wan uplink");
+        assert_eq!(wan.mode.as_deref(), Some("master"));
+        assert_eq!(wan.role.as_deref(), Some("MASTER"));
+        assert_eq!(wan.state.as_deref(), Some("up"));
     }
 }

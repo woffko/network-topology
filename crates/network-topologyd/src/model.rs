@@ -82,6 +82,14 @@ pub struct UplinkView {
     pub mwan3_uptime: Option<u64>,
     #[serde(default)]
     pub mwan3_online_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_vrrp_instance: Option<String>,
 }
 
 /// Router or HA peer infrastructure node.
@@ -94,6 +102,12 @@ pub struct NodeView {
     pub online: bool,
     pub addresses: Vec<String>,
     pub vips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_last_sync: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vrrp_instances: BTreeMap<String, String>,
 }
 
 /// Logical L2/L3 network segment.
@@ -1018,6 +1032,12 @@ fn set_hostname_with_prio(accum: &mut DeviceAccum, name: &str, prio: u8) {
     }
 }
 
+fn uplink_ha_base(name: &str) -> &str {
+    name.strip_suffix("_6")
+        .or_else(|| name.strip_suffix("_4"))
+        .unwrap_or(name)
+}
+
 fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
     let mut out = Vec::new();
     for iface in inputs.netifd {
@@ -1029,6 +1049,34 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
             .get(&iface.name)
             .map_or_else(|| "wan".to_owned(), |z| z.zone_name.clone());
         let mw = inputs.mwan3.get(&iface.name);
+        let base = uplink_ha_base(&iface.name);
+        let ha_up = inputs
+            .ha
+            .uplinks
+            .get(&iface.name)
+            .or_else(|| inputs.ha.uplinks.get(base));
+        let (ha_mode, ha_role, ha_state, ha_vrrp_instance) = if let Some(u) = ha_up {
+            (
+                u.mode.clone(),
+                u.role.clone(),
+                u.state.clone(),
+                u.vrrp_instance.clone(),
+            )
+        } else if let Some((inst_name, inst_role)) = inputs
+            .ha
+            .instances
+            .get_key_value(&iface.name)
+            .or_else(|| inputs.ha.instances.get_key_value(base))
+        {
+            (
+                Some("vrrp".to_owned()),
+                Some(inst_role.clone()),
+                None,
+                Some(inst_name.clone()),
+            )
+        } else {
+            (None, None, None, None)
+        };
         out.push(UplinkView {
             interface: iface.name.clone(),
             device: iface.effective_device().map(str::to_owned),
@@ -1043,6 +1091,10 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
             mwan3_score: mw.and_then(|m| m.score),
             mwan3_uptime: mw.and_then(|m| m.uptime_sec),
             mwan3_online_sec: mw.and_then(|m| m.online_sec),
+            ha_mode,
+            ha_role,
+            ha_state,
+            ha_vrrp_instance,
         });
     }
     out
@@ -1065,18 +1117,41 @@ fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> 
         online: true,
         addresses: non_vip_local,
         vips,
+        ha_state: inputs.ha.cluster_state.clone(),
+        config_last_sync: inputs.ha.config_last_sync,
+        vrrp_instances: inputs.ha.instances.clone(),
     });
 
+    let cluster_healthy = inputs.ha.ubus_available
+        && inputs.ha.peers.len() == 1
+        && inputs
+            .ha
+            .cluster_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("HEALTHY"));
+
     for peer in &inputs.ha.peers {
-        // A local role alone says nothing about a peer during failover.
+        // Only infer peer role in a 2-node cluster explicitly reported HEALTHY with peer online.
+        let peer_role = if cluster_healthy && peer.online {
+            match inputs.ha.role {
+                HaRole::Master => HaRole::Backup,
+                HaRole::Backup => HaRole::Master,
+                _ => HaRole::Unknown,
+            }
+        } else {
+            HaRole::Unknown
+        };
         nodes.push(NodeView {
             id: format!("peer:{}", peer.address),
             hostname: peer.name.clone(),
-            role: HaRole::Unknown,
+            role: peer_role,
             is_local: false,
             online: peer.online,
             addresses: vec![peer.address.to_string()],
             vips: Vec::new(),
+            ha_state: None,
+            config_last_sync: None,
+            vrrp_instances: BTreeMap::new(),
         });
     }
     nodes

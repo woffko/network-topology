@@ -437,7 +437,7 @@ return view.extend({
 			]), details.nodeInfo(n, formatAge));
 			if (buttonFocused) this.panel.querySelector('button').focus({ preventScroll: true });
 		} else {
-			this.panel.replaceChildren(textEl('span', {}, _('Select a node for details. Dashed links are inferred.')));
+			this.panel.replaceChildren(textEl('span', {}, _('Solid blue arrows show the active HA traffic path; green lines show online uplinks; dashed lines show standby, offline, or inferred paths. Select any node for details and device filtering.')));
 		}
 		this.updateList();
 	},

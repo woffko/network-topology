@@ -2050,6 +2050,10 @@ impl Daemon {
 
     fn refresh_ha_state(&mut self) -> bool {
         let prev_role = self.ha_state.role;
+        let prev_state = self.ha_state.cluster_state.clone();
+        let prev_sync = self.ha_state.config_last_sync;
+        let prev_instances = self.ha_state.instances.clone();
+        let prev_uplinks = self.ha_state.uplinks.clone();
         let prev_vips = self.ha_state.vips.clone();
         let prev_peers = self.ha_state.peers.clone();
         let prev_peer_addrs = self.ha_state.peer_addresses.clone();
@@ -2079,6 +2083,10 @@ impl Daemon {
             }
         }
         prev_role != self.ha_state.role
+            || prev_state != self.ha_state.cluster_state
+            || prev_sync != self.ha_state.config_last_sync
+            || prev_instances != self.ha_state.instances
+            || prev_uplinks != self.ha_state.uplinks
             || prev_vips != self.ha_state.vips
             || prev_peers != self.ha_state.peers
             || prev_peer_addrs != self.ha_state.peer_addresses

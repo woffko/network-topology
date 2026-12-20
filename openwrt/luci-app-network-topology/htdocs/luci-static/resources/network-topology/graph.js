@@ -6,7 +6,7 @@
 function svg(tag, attrs, text) {
 	const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
 	for (const [k, v] of Object.entries(attrs))
-		el.setAttribute(k, String(v));
+		if (v != null) el.setAttribute(k, String(v));
 	if (text != null)
 		el.textContent = text;
 	return el;
@@ -28,6 +28,19 @@ function addMember(index, id, mac) {
 	if (!index.has(id))
 		index.set(id, new Set());
 	index.get(id).add(mac);
+}
+
+function roleLabel(role) {
+	switch (role) {
+	case 'master': return 'MASTER';
+	case 'backup': return 'BACKUP';
+	case 'standalone': return _('Standalone');
+	default: return _('Unknown');
+	}
+}
+
+function uplinkActiveLocal(u) {
+	return !!(u.up && u.mwan3_status !== 'offline' && u.mwan3_status !== 'disabled');
 }
 
 function radios(ap, clients) {
@@ -55,10 +68,13 @@ function build(snap) {
 	const lan = new Set(segments.map(s => s.id));
 	const wan = new Set(snap.segments.filter(s => s.is_wan).map(s => s.id));
 	const devices = new Map(), bySegment = new Map(), byAp = new Map(), byIp = new Map();
-	const nodes = new Map(), columns = [[], [], []], edges = [];
+	const nodes = new Map(), edges = [];
 	const unmapped = new Set(), problems = new Map(), uplinkOnly = new Set();
 	const wanAddresses = new Map();
 	const interfaces = new Map(snap.segments.filter(s => s.is_wan).map(s => [s.id, s.interface]));
+
+	// Lanes: 0 = WAN uplinks, 1 = HA Router nodes, 2 = LAN segments & WireGuard, 3 = AP & LLDP.
+	const columns = [[], [], [], []];
 
 	for (const d of snap.devices) {
 		const addresses = d.addresses || [];
@@ -89,91 +105,162 @@ function build(snap) {
 		for (const mac of [f.mac, f.expected_mac])
 			if (mac) addMember(problems, mac, f.kind);
 
-	function add(col, type, id, raw, title, lines, members, up) {
-		const n = { type, id, raw, title, lines: lines.filter(Boolean), members, up, key: key(type, id) };
+	function add(col, type, id, raw, title, lines, members, up, tone) {
+		const n = { type, id, raw, title, lines: lines.filter(Boolean), members, up, tone: tone || 'neutral', key: key(type, id) };
 		nodes.set(n.key, n);
 		columns[col].push(n);
 		return n;
 	}
 
-	const local = snap.nodes.find(r => r.is_local);
-	function connectLocal(node) {
-		if (local)
-			edges.push([key('router', local.id), node.key, false]);
+	// Sort router nodes so active MASTER (or local standalone) always sits on top.
+	const rawNodes = (snap.nodes || []).slice().sort((a, b) => {
+		const pa = a.role === 'master' || (a.is_local && a.role === 'standalone') ? 0 : (a.is_local ? 1 : 2);
+		const pb = b.role === 'master' || (b.is_local && b.role === 'standalone') ? 0 : (b.is_local ? 1 : 2);
+		return pa - pb;
+	});
+	const routerNodes = [];
+	let haHealth = null;
+	for (const r of rawNodes) {
+		const isPrimary = r.role === 'master' || (r.is_local && r.role === 'standalone');
+		if (r.ha_state) haHealth = r.ha_state;
+		const nonLl = (r.addresses || []).filter(a => !a.startsWith('fe80:'));
+		const tone = r.online === false ? 'warn' : (isPrimary ? 'hot' : 'neutral');
+		const sub = r.is_local
+			? (r.role === 'master' ? _('Local router · Active path') : r.role === 'backup' ? _('Local router · Standby') : _('Local router'))
+			: (r.online ? (r.role === 'master' ? _('HA peer · Active path') : _('HA peer (online)')) : _('HA peer (offline)'));
+		const node = add(1, 'router', r.id, r, (r.hostname || _('Router')) + ' · ' + roleLabel(r.role), [
+			sub,
+			nonLl.length ? _('IP: %s').format(nonLl.slice(0, 3).join(', ')) : null,
+			(r.vips && r.vips.length) ? 'VIP: ' + r.vips.slice(0, 3).join(', ') : null,
+			r.ha_state ? 'HA: ' + r.ha_state : null
+		], null, r.online, tone);
+		node.isPrimary = isPrimary;
+		routerNodes.push(node);
 	}
+	const primaryRouter = routerNodes.find(r => r.isPrimary) || routerNodes[0] || null;
 
-	for (const r of snap.nodes) {
-		const node = add(0, 'router', r.id, r, r.hostname || _('Router'), [
-			join([r.role === 'unknown' ? _('Unknown') : (r.role || '').toUpperCase(), status(r.online)]),
-			...(r.vips || []).map(ip => 'VIP: ' + ip)
-		], null, r.online);
-		if (!r.is_local) connectLocal(node);
-	}
-
-	for (const u of snap.uplinks) {
+	// Avoid duplicating a WireGuard interface in the WAN column when already rendered as a WireGuard node.
+	const wgIfaces = new Set((snap.wireguard || []).map(w => w.interface));
+	const uplinkNodes = [];
+	for (const u of snap.uplinks || []) {
+		if (u.proto === 'wireguard' && wgIfaces.has(u.interface))
+			continue;
 		const subnets = snap.segments.filter(s => s.is_wan && s.interface === u.interface);
-		const node = add(0, 'uplink', u.interface, u, u.interface, [
-			join([u.proto, status(u.up), u.device]),
-			u.mwan3_status && 'mwan3: ' + u.mwan3_status,
-			...subnets.map(s => join([s.cidr, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]))
-		], null, u.up);
+		const active = uplinkActiveLocal(u);
+		const isHaStandby = !active && (u.ha_role === 'BACKUP' || u.mwan3_status === 'disabled');
+		const tone = active ? 'ok' : (isHaStandby ? 'standby' : 'warn');
+		const title = u.device && u.device !== u.interface ? u.interface + ' (' + u.device + ')' : u.interface;
+		const stLine = u.mwan3_status
+			? 'mwan3: ' + u.mwan3_status + (u.metric != null ? ' · m' + u.metric : '')
+			: join([u.proto, status(u.up)]);
+		let haLine = null;
+		if (u.ha_role) {
+			const modeText = u.ha_mode === 'master'
+				? (u.ha_role === 'MASTER' ? _('active on MASTER') : _('standby (MASTER only)'))
+				: (u.ha_mode === 'vrrp' ? 'VRRP' : u.ha_mode);
+			haLine = join(['HA: ' + u.ha_role, modeText]);
+		}
+		const gw = u.gateway_v4 || u.gateway_v6;
+		const node = add(0, 'uplink', u.interface, u, title, [
+			stLine,
+			haLine,
+			gw ? 'GW: ' + gw : null,
+			...subnets.slice(0, 2).map(s => join([s.cidr, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]))
+		], null, active, tone);
 		node.subnets = subnets;
 		node.addresses = Array.from(wanAddresses.get(u.interface) || []);
-		connectLocal(node);
+		node.activeLocal = active;
+		uplinkNodes.push(node);
+
+		for (const r of routerNodes) {
+			let kind = 'dashed';
+			if (r.raw.is_local) {
+				if (active && r.isPrimary) kind = 'active';
+				else if (active) kind = 'standby-up';
+			} else if (r.raw.online) {
+				if (r.isPrimary && (u.ha_mode === 'master' || active)) kind = 'active';
+				else if (!r.isPrimary && u.ha_mode === 'vrrp') kind = 'standby-up';
+			}
+			edges.push({ from: node.key, to: r.key, kind });
+		}
 	}
 
-	for (const wg of snap.wireguard || [])
-		connectLocal(add(0, 'wireguard', wg.interface, wg, 'WireGuard · ' + wg.interface, [
-			_('Peers %d').format(wg.peers.length),
-			wg.runtime_available === false ? _('Configuration only') : null
-		], null));
-
+	// Column 2: LAN segments + WireGuard tunnels.
+	const segmentNodes = [];
 	for (const s of segments) {
 		const members = bySegment.get(s.id) || new Set();
-		connectLocal(add(1, 'segment', s.id, s, s.cidr, [
+		const node = add(2, 'segment', s.id, s, s.cidr, [
 			join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]),
 			join([status(s.oper_up), _('%d devices').format(members.size)])
-		], members, s.oper_up));
+		], members, s.oper_up, s.oper_up === false ? 'warn' : 'neutral');
+		segmentNodes.push(node);
+		for (const r of routerNodes)
+			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
 	}
 
+	for (const wg of snap.wireguard || []) {
+		const activePeers = (wg.peers || []).filter(p => p.active).length;
+		const node = add(2, 'wireguard', wg.interface, wg, 'WireGuard · ' + wg.interface, [
+			wg.runtime_available === true
+				? _('%d/%d active').format(activePeers, wg.peers.length)
+				: _('Peers %d').format(wg.peers.length),
+			wg.runtime_available === false ? _('Configuration only') : null
+		], null, null, 'neutral');
+		for (const r of routerNodes)
+			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
+	}
+
+	// Column 3: Access points (every AP individually!) + LLDP neighbors.
 	for (const ap of snap.access_points || []) {
 		const members = byAp.get(ap.id) || new Set();
 		const bands = radios(ap, Array.from(members, m => devices.get(m)));
-		const n = add(2, 'access_point', ap.id, ap, ap.name, [
+		const n = add(3, 'access_point', ap.id, ap, ap.name, [
 			join([status(ap.online), _('%d Wi-Fi').format(members.size)]),
 			join([ap.model, ap.ip]), ...bands
-		], members, ap.online);
+		], members, ap.online, ap.online === false ? 'warn' : 'ok');
 		n.bands = bands;
 		const candidates = byIp.get(ap.ip);
 		const owner = candidates && candidates.size === 1 ? devices.get(candidates.values().next().value) : null;
 		n.mismatch = !!(owner && ap.mac && ap.mac !== owner.mac);
+		let linked = false;
 		if (ap.source === 'hostapd') {
-			connectLocal(n);
+			if (primaryRouter) {
+				edges.push({ from: primaryRouter.key, to: n.key, kind: 'active' });
+				linked = true;
+			}
 		} else if (owner) {
 			const management = owner.addresses.find(a => a.ip === ap.ip && lan.has(a.segment_id));
-			if (management)
-				edges.push([key('segment', management.segment_id), n.key, !ap.mac || n.mismatch]);
+			if (management) {
+				edges.push({ from: key('segment', management.segment_id), to: n.key, kind: (!ap.mac || n.mismatch) ? 'inferred' : 'ok' });
+				linked = true;
+			}
 		}
-		n.unlinked = !edges.some(edge => edge[1] === n.key);
-		if (n.unlinked) n.lines.push(_('Connection unknown'));
+		if (!linked) {
+			n.unlinked = true;
+			n.lines.push(_('Connection unknown'));
+			if (primaryRouter)
+				edges.push({ from: primaryRouter.key, to: n.key, kind: 'inferred' });
+		}
 		if (n.mismatch) n.lines.push(_('Management MAC differs'));
 	}
 
 	for (const n of snap.lldp_neighbors || []) {
 		const id = [n.local_interface, n.chassis_id, n.port_id];
 		const members = devices.has(n.chassis_mac) ? new Set([n.chassis_mac]) : null;
-		const node = add(2, 'lldp', id, n, n.sys_name || n.chassis_id,
-			['LLDP · ' + n.local_interface + ' → ' + n.port_id, n.port_desc], members);
+		const node = add(3, 'lldp', id, n, n.sys_name || n.chassis_id,
+			['LLDP · ' + n.local_interface + ' → ' + n.port_id, n.port_desc], members, true, 'neutral');
 		const ports = segments.filter(s => s.device === n.local_interface || (s.bridge_ports || []).includes(n.local_interface));
 		if (ports.length === 1)
-			edges.push([key('segment', ports[0].id), node.key, false]);
-		else
-			connectLocal(node);
+			edges.push({ from: key('segment', ports[0].id), to: node.key, kind: 'ok' });
+		else if (primaryRouter)
+			edges.push({ from: primaryRouter.key, to: node.key, kind: 'ok' });
 	}
-	return { nodes, columns, edges, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
+
+	return { nodes, columns, edges, routerNodes, uplinkNodes, haHealth, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
 }
 
 function mark(root, selected, hover) {
+	const focusKey = hover || selected;
 	root.querySelectorAll('[data-nt-key]').forEach(el => {
 		const active = el.dataset.ntKey === selected;
 		el.setAttribute('aria-pressed', String(active));
@@ -181,7 +268,9 @@ function mark(root, selected, hover) {
 	});
 	root.querySelectorAll('.nt-link').forEach(path => {
 		const ends = [path.dataset.from, path.dataset.to];
-		path.classList.toggle('nt-related', ends.includes(selected) || ends.includes(hover));
+		const hit = (selected && ends.includes(selected)) || (hover && ends.includes(hover));
+		path.classList.toggle('nt-related', !!hit);
+		path.classList.toggle('nt-dim', !!(focusKey && !hit));
 	});
 }
 
@@ -200,89 +289,242 @@ function wrap(ctx, text, width) {
 	return lines;
 }
 
+function bezier(x1, y1, x2, y2) {
+	const dx = Math.max(24, Math.abs(x2 - x1) * 0.48);
+	return 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + dx) + ' ' + y1 + ', ' + (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2;
+}
+
 function render(root, model, selected, select, width) {
-	const labels = [_('Router and links'), _('LAN segments'), _('AP and LLDP')];
+	const labels = [_('WAN uplinks'), _('Router / HA'), _('LAN & VPN'), _('AP and LLDP')];
 	const scrollTop = root.scrollTop;
 	const old = root.contains(document.activeElement) && document.activeElement.dataset.ntKey;
 	const mobile = width < 750;
 	const diagram = mobile ? E('div', { 'class': 'nt-branches' }) :
 		svg('svg', { 'class': 'ntopo-svg', role: 'group', 'aria-label': _('Network topology') });
-	const links = svg('g', { 'aria-hidden': 'true', 'pointer-events': 'none' });
-	const ctx = document.createElement('canvas').getContext('2d');
-	const gap = 34, size = Math.floor((width - gap * 2 - 20) / 3);
-	let height = 0, restore;
-	if (!mobile) diagram.appendChild(links);
-	model.columns.forEach((column, i) => {
-		if (!column.length) return;
-		const x = 10 + i * (size + gap);
-		let y = 36;
-		const label = mobile ? E('h4') : svg('text', { x, y: 19, 'class': 'nt-lane' });
-		label.textContent = labels[i] + ' · ' + column.length;
-		diagram.appendChild(label);
-		for (const node of column) {
-			const text = [node.title, ...node.lines];
-			const el = mobile ? E('button', { type: 'button' }) :
-				svg('g', { tabindex: 0, role: 'button', transform: 'translate(' + x + ' ' + y + ')' });
-			el.setAttribute('class', 'nt-node');
-			el.setAttribute('data-nt-key', node.key);
-			el.setAttribute('data-type', node.type);
-			el.setAttribute('aria-label', text.join(', '));
-			el.setAttribute('aria-controls', 'nt-details nt-results');
-			if (node.up === false) el.classList.add('nt-offline');
-			if (mobile) {
+	let restore;
+
+	if (mobile) {
+		model.columns.forEach((column, i) => {
+			if (!column.length) return;
+			const h = E('h4');
+			h.textContent = labels[i] + ' · ' + column.length;
+			diagram.appendChild(h);
+			for (const node of column) {
+				const text = [node.title, ...node.lines];
+				const el = E('button', { type: 'button', 'class': 'nt-node nt-tone-' + node.tone });
+				el.setAttribute('data-nt-key', node.key);
+				el.setAttribute('data-type', node.type);
+				el.setAttribute('aria-label', text.join(', '));
+				el.setAttribute('aria-controls', 'nt-details nt-results');
+				if (node.up === false) el.classList.add('nt-offline');
 				text.forEach((line, j) => {
 					const p = E(j ? 'span' : 'strong');
 					p.textContent = line;
 					el.appendChild(p);
 				});
-			} else {
-				const rect = svg('rect', { width: size, rx: 9 });
-				el.appendChild(rect);
-				let dy = 23;
-				text.forEach((line, j) => {
-					ctx.font = j ? '13px sans-serif' : 'bold 14px sans-serif';
-					for (const part of wrap(ctx, line, size - 34)) {
-						el.appendChild(svg('text', { x: 16, y: dy, 'class': j ? 'nt-sub' : 'nt-title' }, part));
-						dy += j ? 18 : 21;
-					}
-				});
-				rect.setAttribute('height', dy - 3);
-				node.pos = { x, y: y + (dy - 3) / 2 };
-				y += dy + 8;
+				el.addEventListener('click', () => select(node.key));
+				diagram.appendChild(el);
+				if (old === node.key) restore = el;
 			}
+		});
+		root.replaceChildren(diagram);
+		root.scrollTop = scrollTop;
+		root.selected = selected;
+		mark(root, selected);
+		if (restore) restore.focus({ preventScroll: true });
+		return;
+	}
+
+	// Desktop SVG: structural left-to-right HA topology flow with smooth Bézier curves.
+	const defs = svg('defs', {});
+	for (const [id, cls] of [['nt-arrow-active', 'nt-arrow-active'], ['nt-arrow-ok', 'nt-arrow-ok']]) {
+		const m = svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+		m.appendChild(svg('path', { d: 'M 0 1 L 10 5 L 0 9 z', 'class': cls }));
+		defs.appendChild(m);
+	}
+	diagram.appendChild(defs);
+
+	const links = svg('g', { 'aria-hidden': 'true', 'pointer-events': 'none' });
+	const boxes = svg('g', {});
+	diagram.appendChild(links);
+	diagram.appendChild(boxes);
+
+	const hasInet = model.columns[0].length > 0;
+	const activeCols = model.columns.map((c, idx) => ({ idx, items: c })).filter(c => c.items.length > 0);
+	const gap = width >= 1050 ? 44 : 28;
+	const inetW = hasInet ? (width >= 1050 ? 84 : 72) : 0;
+	const inetGap = hasInet ? (width >= 1050 ? 30 : 20) : 0;
+	const padX = 12;
+	const avail = Math.max(400, width - padX * 2 - inetW - inetGap - gap * Math.max(0, activeCols.length - 1));
+	const weights = [0.92, 1.08, 1.0, 1.08];
+	const weightSum = activeCols.reduce((s, c) => s + weights[c.idx], 0) || 1;
+	const colWidths = new Map();
+	const colXs = new Map();
+	let cursorX = padX + inetW + inetGap;
+	for (const c of activeCols) {
+		const w = Math.max(150, Math.floor(avail * (weights[c.idx] / weightSum)));
+		colWidths.set(c.idx, w);
+		colXs.set(c.idx, cursorX);
+		cursorX += w + gap;
+	}
+	const svgW = Math.max(width, cursorX - gap + padX);
+
+	const ctx = document.createElement('canvas').getContext('2d');
+	const nodeGapY = 12;
+	const routerGapY = 58; // Extra room for vertical HA VRRP / sync link and badge.
+	const colHeights = new Map();
+
+	// First pass: measure card heights so shorter columns can be centered vertically.
+	for (const c of activeCols) {
+		const w = colWidths.get(c.idx);
+		const vGap = c.idx === 1 ? routerGapY : nodeGapY;
+		let totalH = 0;
+		for (const node of c.items) {
+			const text = [node.title, ...node.lines];
+			const wrapped = [];
+			let dy = 22;
+			text.forEach((line, j) => {
+				ctx.font = j ? '12.5px sans-serif' : 'bold 13.5px sans-serif';
+				for (const part of wrap(ctx, line, w - 26)) {
+					wrapped.push({ part, y: dy, title: j === 0 });
+					dy += j ? 17 : 20;
+				}
+			});
+			node._wrapped = wrapped;
+			node._h = Math.max(54, dy - 1);
+			totalH += node._h + vGap;
+		}
+		if (c.items.length) totalH -= vGap;
+		colHeights.set(c.idx, totalH);
+	}
+
+	const headerH = 34;
+	const maxColH = Math.max(120, ...Array.from(colHeights.values()));
+	const svgH = headerH + maxColH + 20;
+
+	// Second pass: place cards centered vertically in each column.
+	for (const c of activeCols) {
+		const x = colXs.get(c.idx);
+		const w = colWidths.get(c.idx);
+		const vGap = c.idx === 1 ? routerGapY : nodeGapY;
+		const label = svg('text', { x, y: 19, 'class': 'nt-lane' });
+		label.textContent = labels[c.idx] + ' · ' + c.items.length;
+		boxes.appendChild(label);
+
+		let y = headerH + Math.round((maxColH - colHeights.get(c.idx)) / 2);
+		for (const node of c.items) {
+			const h = node._h;
+			const el = svg('g', { tabindex: 0, role: 'button', transform: 'translate(' + x + ' ' + y + ')' });
+			el.setAttribute('class', 'nt-node nt-tone-' + node.tone + (node.up === false ? ' nt-offline' : ''));
+			el.setAttribute('data-nt-key', node.key);
+			el.setAttribute('data-type', node.type);
+			el.setAttribute('aria-label', [node.title, ...node.lines].join(', '));
+			el.setAttribute('aria-controls', 'nt-details nt-results');
+
+			el.appendChild(svg('rect', { width: w, height: h, rx: node.type === 'router' ? 12 : 10 }));
+			for (const item of node._wrapped)
+				el.appendChild(svg('text', { x: 13, y: item.y, 'class': item.title ? 'nt-title' : 'nt-sub' }, item.part));
+
+			node.pos = { xLeft: x, xRight: x + w, xMid: x + w / 2, yTop: y, yBot: y + h, yMid: y + h / 2 };
+			y += h + vGap;
+
 			el.addEventListener('click', () => select(node.key));
-			if (!mobile) el.addEventListener('keydown', ev => {
+			el.addEventListener('keydown', ev => {
 				if (ev.key === 'Enter' || ev.key === ' ') {
 					ev.preventDefault();
 					if (!ev.repeat) select(node.key);
 				}
 			});
-			for (const event of ['mouseenter','focus'])
+			for (const event of ['mouseenter', 'focus'])
 				el.addEventListener(event, () => mark(root, root.selected, node.key));
-			for (const event of ['mouseleave','blur'])
+			for (const event of ['mouseleave', 'blur'])
 				el.addEventListener(event, () => mark(root, root.selected));
-			diagram.appendChild(el);
+			boxes.appendChild(el);
 			if (old === node.key) restore = el;
 		}
-		height = Math.max(height, y);
-	});
-	if (!mobile) {
-		diagram.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
-		diagram.setAttribute('height', height);
-		for (const [from, to, inferred] of model.edges) {
-			const a = model.nodes.get(from).pos, b = model.nodes.get(to).pos;
-			const same = a.x === b.x;
-			const start = same ? a.x : a.x + size, middle = same ? a.x - 7 : start + gap / 2;
-			let d = 'M ' + start + ' ' + a.y + ' H ' + middle;
-			if (b.x > a.x + size + gap) {
-				// Cross the middle lane in its header gap, outside the cards.
-				d += ' V 28 H ' + (b.x - gap / 2);
-			}
-			d += ' V ' + b.y + ' H ' + b.x;
-			links.appendChild(svg('path', { d, 'data-from': from, 'data-to': to,
-				'class': 'nt-link' + (inferred ? ' nt-inferred' : '') }));
+	}
+
+	// Decorative Internet pill + smooth curves to each WAN uplink.
+	if (hasInet && model.uplinkNodes.length) {
+		const firstU = model.uplinkNodes[0].pos, lastU = model.uplinkNodes[model.uplinkNodes.length - 1].pos;
+		const inetH = 44;
+		const inetY = Math.round((firstU.yTop + lastU.yBot) / 2 - inetH / 2);
+		const inetG = svg('g', { 'class': 'nt-inet', transform: 'translate(' + padX + ' ' + inetY + ')' });
+		inetG.appendChild(svg('rect', { width: inetW, height: inetH, rx: 22 }));
+		inetG.appendChild(svg('text', { x: inetW / 2, y: 27, 'text-anchor': 'middle', 'class': 'nt-title' }, _('Internet')));
+		boxes.appendChild(inetG);
+
+		const ix = padX + inetW, iy = inetY + inetH / 2;
+		for (const u of model.uplinkNodes) {
+			const cls = u.activeLocal ? 'nt-link nt-edge-ok' : 'nt-link nt-edge-dashed';
+			links.appendChild(svg('path', {
+				d: bezier(ix, iy, u.pos.xLeft, u.pos.yMid),
+				'data-from': 'internet',
+				'data-to': u.key,
+				'class': cls
+			}));
 		}
 	}
+
+	// Vertical HA VRRP / sync link between MASTER and BACKUP router nodes.
+	if (model.routerNodes.length >= 2) {
+		const top = model.routerNodes[0], bot = model.routerNodes[1];
+		const mx = top.pos.xMid, y1 = top.pos.yBot, y2 = bot.pos.yTop;
+		const healthy = model.haHealth && model.haHealth.toUpperCase() === 'HEALTHY' && bot.raw.online !== false;
+		links.appendChild(svg('path', {
+			d: 'M ' + mx + ' ' + y1 + ' L ' + mx + ' ' + y2,
+			'data-from': top.key,
+			'data-to': bot.key,
+			'class': 'nt-link ' + (healthy ? 'nt-edge-ok' : 'nt-edge-sync')
+		}));
+		const syncText = model.haHealth ? 'HA VRRP · ' + model.haHealth : _('HA VRRP / sync');
+		ctx.font = 'bold 11.5px sans-serif';
+		const tw = Math.ceil(ctx.measureText(syncText).width) + 16;
+		const midY = Math.round((y1 + y2) / 2);
+		const pill = svg('g', { 'class': 'nt-sync-pill' + (healthy ? ' ok' : '') });
+		pill.appendChild(svg('rect', { x: mx - tw / 2, y: midY - 11, width: tw, height: 22, rx: 11 }));
+		pill.appendChild(svg('text', { x: mx, y: midY + 4, 'text-anchor': 'middle' }, syncText));
+		boxes.appendChild(pill);
+	}
+
+	// Draw all graph edges with smooth Bézier curves (active edges on top of standby/dashed edges).
+	const sortedEdges = model.edges.slice().sort((a, b) => {
+		const order = { dashed: 0, inferred: 1, 'standby-up': 2, ok: 3, active: 4 };
+		return (order[a.kind] || 0) - (order[b.kind] || 0);
+	});
+	for (const e of sortedEdges) {
+		const aNode = model.nodes.get(e.from), bNode = model.nodes.get(e.to);
+		if (!aNode || !bNode || !aNode.pos || !bNode.pos) continue;
+		const a = aNode.pos, b = bNode.pos;
+		let d;
+		if (b.xLeft > a.xRight + gap + 40) {
+			// Spanning across an intermediate column (e.g., router -> hostapd AP): arc neatly through top lane gap.
+			const topY = 27;
+			d = 'M ' + a.xRight + ' ' + a.yMid +
+				' C ' + (a.xRight + 22) + ' ' + a.yMid + ', ' + (a.xRight + 22) + ' ' + topY + ', ' + (a.xRight + 40) + ' ' + topY +
+				' L ' + (b.xLeft - 32) + ' ' + topY +
+				' C ' + (b.xLeft - 14) + ' ' + topY + ', ' + (b.xLeft - 14) + ' ' + b.yMid + ', ' + b.xLeft + ' ' + b.yMid;
+		} else {
+			d = bezier(a.xRight, a.yMid, b.xLeft, b.yMid);
+		}
+		const clsMap = {
+			active: 'nt-link nt-edge-active',
+			ok: 'nt-link nt-edge-ok',
+			'standby-up': 'nt-link nt-edge-standby-up',
+			inferred: 'nt-link nt-edge-dashed nt-inferred',
+			dashed: 'nt-link nt-edge-dashed'
+		};
+		links.appendChild(svg('path', {
+			d,
+			'data-from': e.from,
+			'data-to': e.to,
+			'class': clsMap[e.kind] || 'nt-link nt-edge-dashed',
+			'marker-end': e.kind === 'active' ? 'url(#nt-arrow-active)' : null
+		}));
+	}
+
+	diagram.setAttribute('viewBox', '0 0 ' + svgW + ' ' + svgH);
+	diagram.setAttribute('height', svgH);
 	root.replaceChildren(diagram);
 	root.scrollTop = scrollTop;
 	root.selected = selected;

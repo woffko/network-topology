@@ -280,8 +280,11 @@ conn.publish('ha-cluster', {
         call: function() {
             return {
                 role: 'MASTER',
-                instances: { lan: 'MASTER' },
+                state: 'HEALTHY',
+                instances: { lan: 'MASTER', wan: 'MASTER' },
                 peers: [{ name: 'router-backup', address: '192.0.2.2', online: true }],
+                uplinks: [{ name: 'wan', interface: 'wan', mode: 'master', vrrp_instance: 'lan', role: 'MASTER', desired: 'up', state: 'up' }],
+                sync: { config_last_sync: 1797694762 },
                 vips: ['192.0.2.254']
             };
         }
@@ -402,11 +405,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r3.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r2.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r3.apk",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(

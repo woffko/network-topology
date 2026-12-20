@@ -27,6 +27,8 @@ function nodeInfo(n, age) {
 		return facts([
 			[_('Interface'), d.interface], [_('Device'), d.device], [_('Zone'), d.zone],
 			[_('Status'), up(d.up)], [_('Protocol'), d.proto], [_('Metric'), d.metric],
+			[_('HA role'), d.ha_role], [_('HA mode'), d.ha_mode], [_('HA state'), d.ha_state],
+			['VRRP', d.ha_vrrp_instance],
 			[_('Gateway'), [d.gateway_v4, d.gateway_v6].filter(Boolean)],
 			...n.subnets.map(s => [s.cidr, [s.router_ip, s.device, ...(s.bridge_ports || [])].filter(Boolean)]),
 			[_('WAN neighbours'), n.addresses],
@@ -34,11 +36,18 @@ function nodeInfo(n, age) {
 			[_('Uptime (s)'), d.mwan3_uptime], [_('Online (s)'), d.mwan3_online_sec]
 		]);
 	case 'router': {
+		const vrrp = d.vrrp_instances && Object.keys(d.vrrp_instances).length
+			? Object.entries(d.vrrp_instances).map(([k, v]) => k + ': ' + v)
+			: null;
 		const rows = [
 			[_('Role'), d.role === 'unknown' ? _('Unknown') : (d.role || '').toUpperCase()], [_('Status'), up(d.online)],
-			[_('Addresses'), d.addresses], ['VIP', d.vips]
+			[_('Addresses'), d.addresses], ['VIP', d.vips],
+			[_('HA state'), d.ha_state],
+			['VRRP', vrrp],
+			[_('Config sync'), d.config_last_sync ? age(d.config_last_sync) : null]
 		];
-		if (d.role && d.role !== 'standalone') rows.push([_('HA sync'), _('Unknown')]);
+		if (d.role && d.role !== 'standalone' && !d.ha_state && !d.config_last_sync)
+			rows.push([_('HA sync'), _('Unknown')]);
 		return facts(rows);
 	}
 	case 'segment':

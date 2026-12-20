@@ -287,8 +287,11 @@ The compact unchanged response is available for both initial request forms.
 - `channels_6g` is optional. AP client counts use distinct station MACs.
   A device has one current association. During roaming, reported AP counts
   may exceed the number of devices linked to that AP.
-- A peer's HA role is `unknown` when only the local router's role is available.
-  The API carries no verified HA synchronization state.
+- A peer's HA role is inferred (`backup` / `master`) only in a 2-node cluster
+  explicitly reported `HEALTHY` by `ha-cluster` with the peer online; otherwise
+  it remains `unknown`. When reported by `ha-cluster`, `nodes[]` carries optional
+  `ha_state`, `config_last_sync`, and `vrrp_instances`, and `uplinks[]` carries
+  optional `ha_mode`, `ha_role`, `ha_state`, and `ha_vrrp_instance`.
 - WireGuard `public_key_prefix` stays empty for compatibility. With
   `runtime_available: false`, the peer list comes from configuration.
   Handshakes, byte counters and peer activity are unavailable.
