@@ -43,6 +43,10 @@ function uplinkActiveLocal(u) {
 	return !!(u.up && u.mwan3_status !== 'offline' && u.mwan3_status !== 'disabled');
 }
 
+function uplinkActivePeer(u) {
+	return !!(u.peer_up && u.peer_mwan3_status !== 'offline' && u.peer_mwan3_status !== 'disabled');
+}
+
 function parseMac(s) {
 	if (!s || typeof s !== 'string') return null;
 	const parts = s.trim().split(':');
@@ -225,12 +229,19 @@ function build(snap) {
 			continue;
 		const subnets = snap.segments.filter(s => s.is_wan && s.interface === u.interface);
 		const active = uplinkActiveLocal(u);
-		const isHaStandby = !active && (u.ha_role === 'BACKUP' || u.mwan3_status === 'disabled');
-		const tone = active ? 'ok' : (isHaStandby ? 'standby' : 'warn');
-		const title = u.device && u.device !== u.interface ? u.interface + ' (' + u.device + ')' : u.interface;
-		const stLine = u.mwan3_status
-			? 'mwan3: ' + u.mwan3_status + (u.metric != null ? ' · m' + u.metric : '')
-			: join([u.proto, status(u.up)]);
+		const peerActive = uplinkActivePeer(u);
+		const remoteMasterActive = !active && u.ha_mode === 'master' && peerActive;
+		const isHaStandby = !active && !remoteMasterActive && (u.ha_role === 'BACKUP' || u.mwan3_status === 'disabled');
+		const tone = (active || remoteMasterActive) ? 'ok' : (isHaStandby ? 'standby' : 'warn');
+		const devName = active ? u.device : (u.peer_device || u.device);
+		const title = devName && devName !== u.interface ? u.interface + ' (' + devName + ')' : u.interface;
+		const stLine = remoteMasterActive
+			? (u.peer_mwan3_status
+				? _('MASTER: %s').format(u.peer_mwan3_status) + (u.peer_metric != null ? ' · m' + u.peer_metric : '')
+				: _('MASTER: %s').format(_('Online')))
+			: (u.mwan3_status
+				? 'mwan3: ' + u.mwan3_status + (u.metric != null ? ' · m' + u.metric : '')
+				: join([u.proto, status(u.up)]));
 		let haLine = null;
 		if (u.ha_role) {
 			const modeText = u.ha_mode === 'master'
@@ -238,13 +249,16 @@ function build(snap) {
 				: (u.ha_mode === 'vrrp' ? 'VRRP' : u.ha_mode);
 			haLine = join(['HA: ' + u.ha_role, modeText]);
 		}
-		const gw = u.gateway_v4 || u.gateway_v6;
+		const gw = u.gateway_v4 || u.gateway_v6 || (remoteMasterActive ? (u.peer_gateway_v4 || u.peer_gateway_v6) : null);
+		const cidrLines = subnets.length
+			? subnets.slice(0, 1).map(s => join([s.cidr, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]))
+			: (remoteMasterActive && u.peer_cidrs && u.peer_cidrs.length ? u.peer_cidrs.slice(0, 1) : []);
 		const node = add(0, 'uplink', u.interface, u, title, [
 			stLine,
 			haLine,
 			gw ? 'GW: ' + gw : null,
-			...subnets.slice(0, 1).map(s => join([s.cidr, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]))
-		], null, active, tone);
+			...cidrLines
+		], null, active || remoteMasterActive, tone);
 		node.subnets = subnets;
 		node.addresses = Array.from(wanAddresses.get(u.interface) || []);
 		node.activeLocal = active;
@@ -257,8 +271,13 @@ function build(snap) {
 				if (active && r.isPrimary) kind = 'active';
 				else if (active) kind = 'standby-up';
 			} else if (r.raw.online) {
-				if (r.isPrimary && (u.ha_mode === 'master' || active)) kind = 'active';
-				else if (!r.isPrimary && u.ha_mode === 'vrrp') kind = 'standby-up';
+				if (u.peer_up != null) {
+					if (r.isPrimary && peerActive) kind = 'active';
+					else if (!r.isPrimary && peerActive) kind = 'standby-up';
+				} else {
+					if (r.isPrimary && (u.ha_mode === 'master' || active)) kind = 'active';
+					else if (!r.isPrimary && u.ha_mode === 'vrrp') kind = 'standby-up';
+				}
 			}
 			if (kind === 'active') node.activeOnMaster = true;
 			edges.push({ from: node.key, to: r.key, kind });
@@ -356,19 +375,63 @@ function build(snap) {
 			edges.push({ from: primaryRouter.key, to: node.key, kind: 'ok' });
 	}
 
-	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
+	const internetKey = key('internet', 'flow');
+	if (uplinkNodes.length) {
+		for (const u of uplinkNodes)
+			u.onFlowPath = routerNodes.length ? !!u.activeOnMaster : !!u.activeLocal;
+		if (primaryRouter) primaryRouter.onFlowPath = true;
+		for (const n of columns[2])
+			n.onFlowPath = (n.type === 'segment' && n.up !== false) || (n.type === 'wireguard' && n.tone === 'ok');
+		for (const n of columns[3])
+			n.onFlowPath = (n.type === 'access_point' || n.type === 'lldp') && n.up !== false;
+
+		const activeUplinks = uplinkNodes.filter(u => u.onFlowPath);
+		const activeSegments = columns[2].filter(n => n.type === 'segment' && n.onFlowPath);
+		const onlineAps = columns[3].filter(n => n.type === 'access_point' && n.onFlowPath);
+		nodes.set(internetKey, {
+			type: 'internet',
+			id: 'flow',
+			key: internetKey,
+			title: _('Internet'),
+			lines: [],
+			members: null,
+			up: activeUplinks.length > 0,
+			tone: 'neutral',
+			onFlowPath: true,
+			raw: {
+				active_router: primaryRouter ? primaryRouter.title : null,
+				active_uplinks: activeUplinks.map(u => u.title),
+				lan_segments: activeSegments.length,
+				access_points: onlineAps.length
+			}
+		});
+	}
+
+	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, internetKey, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
 }
 
 function mark(root, selected, hover) {
+	const internetKey = key('internet', 'flow');
+	const flowMode = selected === internetKey;
+	root.classList.toggle('nt-flow-active', flowMode);
 	const focusKey = hover || selected;
 	root.querySelectorAll('[data-nt-key]').forEach(el => {
 		const active = el.dataset.ntKey === selected;
 		el.setAttribute('aria-pressed', String(active));
 		el.classList.toggle('nt-related', el.dataset.ntKey === hover);
+		const onFlow = el.dataset.ntFlow === '1';
+		el.classList.toggle('nt-flow-node', flowMode && onFlow);
+		el.classList.toggle('nt-node-dim', flowMode && !onFlow);
 	});
 	// Keep every edge's semantic color (blue = active route, green = online, dashed = standby);
 	// only emphasize opacity/stroke weight for connected paths and dim unrelated ones.
 	root.querySelectorAll('.nt-link').forEach(path => {
+		if (flowMode) {
+			const hit = path.dataset.flow === '1';
+			path.classList.toggle('nt-related', hit);
+			path.classList.toggle('nt-dim', !hit);
+			return;
+		}
 		const ends = [path.dataset.from, path.dataset.to, path.dataset.via].filter(Boolean);
 		const hit = (selected && ends.includes(selected)) || (hover && ends.includes(hover));
 		path.classList.toggle('nt-related', !!hit);
@@ -424,6 +487,7 @@ function render(root, model, selected, select, width) {
 				const el = E('button', { type: 'button', 'class': 'nt-node nt-tone-' + node.tone });
 				el.setAttribute('data-nt-key', node.key);
 				el.setAttribute('data-type', node.type);
+				if (node.onFlowPath) el.setAttribute('data-nt-flow', '1');
 				el.setAttribute('aria-label', text.join(', '));
 				el.setAttribute('aria-controls', 'nt-details nt-results');
 				if (node.up === false) el.classList.add('nt-offline');
@@ -456,8 +520,10 @@ function render(root, model, selected, select, width) {
 	diagram.appendChild(defs);
 
 	const links = svg('g', { 'aria-hidden': 'true', 'pointer-events': 'none' });
+	const flowLayer = svg('g', { 'class': 'nt-flow-layer', 'aria-hidden': 'true', 'pointer-events': 'none' });
 	const boxes = svg('g', {});
 	diagram.appendChild(links);
+	diagram.appendChild(flowLayer);
 	diagram.appendChild(boxes);
 
 	const svgW = Math.max(760, width);
@@ -473,15 +539,33 @@ function render(root, model, selected, select, width) {
 		: (svgW >= 1000 ? 168 : 132);
 	let y = 14;
 
-	// Tier -1: Decorative Internet pill at top center (when WAN uplinks exist).
+	// Tier -1: Interactive Internet pill at top center (clicking animates active downstream HA traffic flow).
 	let inetPos = null;
 	if (model.uplinkNodes.length) {
 		const inetW = 132, inetH = 38;
 		const ix = Math.round((svgW - inetW) / 2);
-		const inetG = svg('g', { 'class': 'nt-inet', transform: 'translate(' + ix + ' ' + y + ')' });
+		const inetG = svg('g', {
+			tabindex: 0,
+			role: 'button',
+			'class': 'nt-inet nt-node',
+			transform: 'translate(' + ix + ' ' + y + ')'
+		});
+		inetG.setAttribute('data-nt-key', model.internetKey);
+		inetG.setAttribute('data-type', 'internet');
+		inetG.setAttribute('data-nt-flow', '1');
+		inetG.setAttribute('aria-label', _('Internet') + ' — ' + _('Active traffic flow'));
+		inetG.setAttribute('aria-controls', 'nt-details nt-results');
 		inetG.appendChild(svg('rect', { width: inetW, height: inetH, rx: 19 }));
 		inetG.appendChild(svg('text', { x: inetW / 2, y: 24, 'text-anchor': 'middle', 'class': 'nt-title' }, _('Internet')));
+		inetG.addEventListener('click', () => select(model.internetKey));
+		inetG.addEventListener('keydown', ev => {
+			if (ev.key === 'Enter' || ev.key === ' ') {
+				ev.preventDefault();
+				if (!ev.repeat) select(model.internetKey);
+			}
+		});
 		boxes.appendChild(inetG);
+		if (old === model.internetKey) restore = inetG;
 		inetPos = { xMid: ix + inetW / 2, yBot: y + inetH };
 		y += inetH + 42;
 	}
@@ -509,6 +593,7 @@ function render(root, model, selected, select, width) {
 		el.setAttribute('class', 'nt-node nt-tone-' + node.tone + (node.up === false ? ' nt-offline' : ''));
 		el.setAttribute('data-nt-key', node.key);
 		el.setAttribute('data-type', node.type);
+		if (node.onFlowPath) el.setAttribute('data-nt-flow', '1');
 		el.setAttribute('aria-label', [node.title, ...node.lines].join(', '));
 		el.setAttribute('aria-controls', 'nt-details nt-results');
 
@@ -570,13 +655,22 @@ function render(root, model, selected, select, width) {
 		for (const u of model.uplinkNodes) {
 			const cls = u.activeOnMaster ? 'nt-link nt-edge-active'
 				: (u.activeLocal ? 'nt-link nt-edge-ok' : 'nt-link nt-edge-dashed');
+			const d = vBezier(inetPos.xMid, inetPos.yBot, u.pos.xMid, u.pos.yTop);
+			const onFlow = !!u.onFlowPath;
 			links.appendChild(svg('path', {
-				d: vBezier(inetPos.xMid, inetPos.yBot, u.pos.xMid, u.pos.yTop),
-				'data-from': 'internet',
+				d,
+				'data-from': model.internetKey,
 				'data-to': u.key,
+				'data-flow': onFlow ? '1' : null,
 				'class': cls,
 				'marker-end': u.activeOnMaster ? 'url(#nt-arrow-active)' : null
 			}));
+			if (onFlow) {
+				flowLayer.appendChild(svg('path', {
+					d,
+					'class': 'nt-flow-pulse' + (u.activeOnMaster ? '' : ' nt-flow-ok')
+				}));
+			}
 		}
 	}
 
@@ -649,13 +743,22 @@ function render(root, model, selected, select, width) {
 			inferred: 'nt-link nt-edge-dashed nt-inferred',
 			dashed: 'nt-link nt-edge-dashed'
 		};
+		const d = vBezier(a.xMid, a.yBot, b.xMid, b.yTop);
+		const onFlow = !!(aNode.onFlowPath && bNode.onFlowPath && (e.kind === 'active' || e.kind === 'ok'));
 		links.appendChild(svg('path', {
-			d: vBezier(a.xMid, a.yBot, b.xMid, b.yTop),
+			d,
 			'data-from': e.from,
 			'data-to': e.to,
+			'data-flow': onFlow ? '1' : null,
 			'class': clsMap[e.kind] || 'nt-link nt-edge-dashed',
 			'marker-end': e.kind === 'active' ? 'url(#nt-arrow-active)' : null
 		}));
+		if (onFlow) {
+			flowLayer.appendChild(svg('path', {
+				d,
+				'class': 'nt-flow-pulse' + (e.kind === 'ok' ? ' nt-flow-ok' : '')
+			}));
+		}
 	}
 
 	const svgH = Math.max(160, y - tierGapY + 18);

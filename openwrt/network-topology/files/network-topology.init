@@ -13,6 +13,7 @@ CFG_DIR=/etc/network-topology
 CFG_FILE=/etc/config/network-topology
 CFG_LEGACY=/etc/network-topology/network-topology
 HA_STATE_FILE=/etc/config/network-topology_state
+HA_PEER_FILE=/etc/config/network-topology_peer
 
 # Re-encode only fields consumed by ntopo. UCI has already removed comments,
 # decoded quoting and separated lists. Never copy a raw configuration line.
@@ -131,7 +132,20 @@ prepare_storage() {
 		(umask 037; printf '%s\n' "# network-topology HA inventory state" > "$HA_STATE_FILE") || return 1
 	fi
 	[ -f "$HA_STATE_FILE" ] && [ ! -L "$HA_STATE_FILE" ] || return 1
-	chown ntopo:ntopo "$HA_STATE_FILE" && chmod 0640 "$HA_STATE_FILE"
+	chown ntopo:ntopo "$HA_STATE_FILE" && chmod 0640 "$HA_STATE_FILE" || return 1
+
+	# Pre-create regular UCI HA peer node metadata file (written only by BACKUP).
+	[ ! -L "$HA_PEER_FILE" ] || return 1
+	if [ ! -s "$HA_PEER_FILE" ] && [ -s "$CFG_DIR/peer.bak" ] && [ ! -L "$CFG_DIR/peer.bak" ]; then
+		tmp="$HA_PEER_FILE.recover.$$"
+		cp -f "$CFG_DIR/peer.bak" "$tmp" &&
+			chown ntopo:ntopo "$tmp" && chmod 0640 "$tmp" &&
+			mv -f "$tmp" "$HA_PEER_FILE" || { rm -f "$tmp"; return 1; }
+	elif [ ! -e "$HA_PEER_FILE" ]; then
+		(umask 037; printf '%s\n' "# network-topology HA peer node metadata" > "$HA_PEER_FILE") || return 1
+	fi
+	[ -f "$HA_PEER_FILE" ] && [ ! -L "$HA_PEER_FILE" ] || return 1
+	chown ntopo:ntopo "$HA_PEER_FILE" && chmod 0640 "$HA_PEER_FILE"
 }
 
 start_service() {
@@ -142,6 +156,7 @@ start_service() {
 		--config "$CFG_FILE" \
 		--backup-dir "$CFG_DIR" \
 		--ha-state-file "$HA_STATE_FILE" \
+		--ha-peer-file "$HA_PEER_FILE" \
 		--firewall "$RO_DIR/firewall" \
 		--dhcp "$RO_DIR/dhcp" \
 		--ha-config "$RO_DIR/ha-cluster" \
@@ -155,7 +170,7 @@ start_service() {
 	[ -d /var/lib/kea ] && procd_add_jail_mount /var/lib/kea
 	[ -d /usr/share/arp-scan ] && procd_add_jail_mount /usr/share/arp-scan
 	[ -d /var/run/network-topology ] && procd_add_jail_mount /var/run/network-topology
-	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR" "$CFG_FILE" "$HA_STATE_FILE"
+	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR" "$CFG_FILE" "$HA_STATE_FILE" "$HA_PEER_FILE"
 	procd_set_param capabilities "$CAPS"
 	procd_set_param no_new_privs 1
 	procd_set_param file /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster /etc/config/network
@@ -172,5 +187,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "network-topology" "network-topology_state" "firewall" "dhcp" "ha-cluster" "network"
+	procd_add_reload_trigger "network-topology" "network-topology_state" "network-topology_peer" "firewall" "dhcp" "ha-cluster" "network"
 }

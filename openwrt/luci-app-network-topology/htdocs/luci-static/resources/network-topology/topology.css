@@ -173,10 +173,63 @@ body.dark .ntopo-root {
 	fill: var(--nt-mute);
 }
 
+@keyframes nt-flow-down {
+	from { stroke-dashoffset: 24; }
+	to { stroke-dashoffset: 0; }
+}
+
+.nt-inet {
+	cursor: pointer;
+}
+
 .nt-inet rect {
 	fill: var(--nt-bg);
 	stroke: var(--nt-line);
 	stroke-width: 1.5;
+	transition: stroke 0.15s ease, fill 0.15s ease, stroke-width 0.15s ease;
+}
+
+.nt-inet:hover rect,
+.nt-inet[aria-pressed="true"] rect {
+	fill: color-mix(in srgb, var(--nt-accent) 14%, var(--nt-panel));
+	stroke: var(--nt-accent);
+	stroke-width: 2.5;
+}
+
+.nt-flow-pulse {
+	fill: none;
+	stroke: color-mix(in srgb, var(--nt-accent) 32%, #ffffff);
+	stroke-width: 2.6;
+	stroke-linecap: round;
+	stroke-dasharray: 6 18;
+	opacity: 0;
+	transition: opacity 0.18s ease;
+}
+
+.nt-flow-pulse.nt-flow-ok {
+	stroke: color-mix(in srgb, var(--nt-ok) 32%, #ffffff);
+}
+
+.nt-flow-active .nt-flow-pulse {
+	opacity: 0.92;
+	animation: nt-flow-down 0.85s linear infinite;
+}
+
+.nt-flow-active .nt-node.nt-node-dim {
+	opacity: 0.34;
+	transition: opacity 0.18s ease;
+}
+
+.nt-flow-active .nt-node.nt-flow-node rect {
+	stroke-width: 2.2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.nt-flow-active .nt-flow-pulse {
+		animation: none;
+		stroke-dasharray: none;
+		opacity: 0.35;
+	}
 }
 
 .nt-sync-pill rect {

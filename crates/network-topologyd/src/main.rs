@@ -45,6 +45,11 @@ fn main() {
                     paths.ha_state_file = PathBuf::from(v);
                 }
             }
+            "--ha-peer-file" => {
+                if let Some(v) = args.next() {
+                    paths.ha_peer_file = PathBuf::from(v);
+                }
+            }
             "--firewall" => {
                 if let Some(v) = args.next() {
                     paths.firewall = PathBuf::from(v);
@@ -132,6 +137,7 @@ fn print_help() {
          \x20 --config <PATH>           UCI config path (default /etc/config/network-topology)\n\
          \x20 --backup-dir <PATH>       Crash-recovery backup dir (default /etc/network-topology)\n\
          \x20 --ha-state-file <PATH>    HA synced inventory UCI path (default /etc/config/network-topology_state)\n\
+         \x20 --ha-peer-file <PATH>     HA synced peer node UCI path (default /etc/config/network-topology_peer)\n\
          \x20 --firewall <PATH>         Firewall UCI path (default /etc/config/firewall)\n\
          \x20 --dhcp <PATH>             DHCP UCI path (default /etc/config/dhcp)\n\
          \x20 --ha-config <PATH>        HA cluster UCI path (default /etc/config/ha-cluster)\n\

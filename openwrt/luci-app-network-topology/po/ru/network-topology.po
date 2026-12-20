@@ -687,3 +687,30 @@ msgstr "Интервал синхронизации базы HA (секунды)
 
 msgid "Minimum interval between MASTER exports to /etc/config/network-topology_state when inventory changes (300 to 86400 s). Default: 1800 s (30 min). Zero flash writes when inventory is unchanged."
 msgstr "Минимальный интервал между выгрузками с MASTER в /etc/config/network-topology_state при изменении базы (от 300 до 86400 с). По умолчанию: 1800 с (30 мин). При отсутствии изменений запись во флеш не выполняется."
+
+msgid "MASTER: %s"
+msgstr "MASTER: %s"
+
+msgid "Peer status"
+msgstr "Статус на пире"
+
+msgid "Peer device"
+msgstr "Устройство на пире"
+
+msgid "Peer gateway"
+msgstr "Шлюз на пире"
+
+msgid "Peer subnets"
+msgstr "Подсети на пире"
+
+msgid "Active traffic flow"
+msgstr "Активный путь трафика"
+
+msgid "Internet → WAN → Active router → LAN → AP"
+msgstr "Интернет → WAN → Активный роутер → LAN → ТД"
+
+msgid "Active router"
+msgstr "Активный роутер"
+
+msgid "Active uplinks"
+msgstr "Активные аплинки"

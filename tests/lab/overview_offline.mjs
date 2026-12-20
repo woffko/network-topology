@@ -84,10 +84,13 @@ try {
 		for (let i=0; i<3; i++)
 			segments.push({id:'wan'+i, cidr:'2001:db8:ff'+i+'::/64', interface:'uplink', device:'wan-lab', is_wan:true});
 		window.snap = { generated_at:1780300800, schema_version:1, version:3, unchanged:false, devices, segments, access_points:aps,
-			uplinks:[{interface:'uplink',mwan3_status:'online',up:true}],
+			uplinks:[
+				{interface:'uplink',mwan3_status:'online',up:true,peer_up:true,peer_mwan3_status:'online',peer_device:'eth0'},
+				{interface:'wan-master',device:'eth4',up:false,mwan3_status:'disabled',ha_mode:'master',ha_role:'BACKUP',peer_up:true,peer_mwan3_status:'online',peer_metric:10,peer_device:'pppoe-wan',peer_gateway_v4:'203.0.113.1',peer_cidrs:['203.0.113.2/32']}
+			],
 			nodes:[
-				{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true,ha_state:'HEALTHY',addresses:['192.0.2.1','198.18.88.1']},
-				{id:'peer:198.18.88.2',hostname:'Backup',role:'backup',is_local:false,online:true,addresses:['198.18.88.2']}
+				{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true,ha_state:'HEALTHY',addresses:['192.0.2.1','198.18.88.1'],vips:['192.0.2.5']},
+				{id:'peer:198.18.88.2',hostname:'BackupNode',role:'backup',is_local:false,online:true,ha_state:'HEALTHY',addresses:['192.0.2.2','198.18.88.2'],vips:['192.0.2.5'],vrrp_instances:{lan:'BACKUP'}}
 			],
 			wireguard:[{interface:'wg-lab',runtime_available:false,peers:[{
 				description:'Lab tunnel',allowed_ips:['198.51.100.0/24']
@@ -157,6 +160,19 @@ try {
 	});
 	assert.equal(await aps.count(),3);
 	assert.equal(await page.locator('[data-type=segment]').count(),16);
+	// Both HA routers render full synced metadata (hostname, IPs, VIPs, HA state); master-only WAN uplink shows peer MASTER live status.
+	assert.ok((await page.locator('[data-type=router]').nth(1).textContent()).includes('BackupNode'));
+	assert.ok((await page.locator('[data-type=router]').nth(1).textContent()).includes('192.0.2.2'));
+	assert.equal(await page.locator('[data-type=uplink].nt-tone-ok').count(), 2);
+	assert.ok((await page.locator('[data-type=uplink]').nth(1).textContent()).includes('MASTER: online'));
+	// Clicking Internet activates animated downstream traffic flow through active nodes and toggles off on Escape.
+	const inet = page.locator('[data-type=internet]');
+	await inet.click();
+	assert.equal(await page.locator('.nt-graph.nt-flow-active').count(), 1);
+	assert.ok((await page.locator('.nt-flow-pulse').count()) >= 4);
+	assert.ok((await page.locator('#nt-details').textContent()).includes('Active traffic flow'));
+	await inet.press('Escape');
+	assert.equal(await page.locator('.nt-graph.nt-flow-active').count(), 0);
 	// Dedicated HA sync subnet sits above the HA VRRP pill between MASTER and BACKUP (removed from LAN & VPN tier).
 	assert.equal(await page.locator('.nt-link[data-via=\'["segment","sync0"]\']').count(), 3);
 	// Active LAN segments (including HA sync subnet) use ok tone; config-only WireGuard stays neutral.

@@ -87,6 +87,8 @@ pub fn self_test() -> bool {
         schema_version: ha_sync::HA_STATE_SCHEMA,
         exported_at: 1_700_000_000,
         origin: "lab".to_owned(),
+        node: None,
+        uplinks: Vec::new(),
         devices: Vec::new(),
     };
     let Ok(ha_uci) = ha_sync::render_ha_state_uci(&ha_payload) else {

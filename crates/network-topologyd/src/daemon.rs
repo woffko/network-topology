@@ -14,7 +14,10 @@ use crate::event::{
 };
 use crate::fingerprint::{FingerprintEngine, MAX_CONCURRENT as FP_MAX_CONCURRENT, TOKEN_FP_BASE};
 use crate::ha::{parse_ha_cluster_status, HaRole, HaState, HaStatusPayload};
-use crate::ha_sync::{build_ha_inventory, load_ha_state_file, write_ha_state_file, HaDeviceRecord};
+use crate::ha_sync::{
+    build_ha_inventory, build_ha_peer_node, load_ha_peer_file, load_ha_state_file,
+    write_ha_peer_file, write_ha_state_file, HaDeviceRecord, HaNodeSnapshot, HaUplinkSnapshot,
+};
 use crate::leases::{load_dnsmasq_file, load_kea_files, parse_odhcpd_ipv6leases, LeaseTable};
 use crate::lldp::{parse_lldp_tlvs, parse_lldp_ubus_json, LldpNeighbor, LldpSocket, LldpTable};
 use crate::model::{
@@ -71,6 +74,7 @@ const INITIAL_SCAN_DELAY_MS: u64 = 5_000;
 const SOURCE_POLL_MS: u64 = 60_000;
 const APCONTROLLER_POLL_SEC: u64 = 120;
 const HA_INITIAL_EXPORT_DELAY_SEC: u64 = 60;
+const HA_PEER_INITIAL_EXPORT_DELAY_SEC: u64 = 15;
 const MAX_ARP_OBSERVATIONS: usize = 8192;
 const MAX_ACK_BATCH: usize = 256;
 
@@ -145,6 +149,7 @@ pub struct DaemonPaths {
     pub config: PathBuf,
     pub backup_dir: Option<PathBuf>,
     pub ha_state_file: PathBuf,
+    pub ha_peer_file: PathBuf,
     pub firewall: PathBuf,
     pub dhcp: PathBuf,
     pub ha_config: PathBuf,
@@ -162,6 +167,7 @@ impl Default for DaemonPaths {
             config: PathBuf::from("/etc/config/network-topology"),
             backup_dir: Some(PathBuf::from("/etc/network-topology")),
             ha_state_file: PathBuf::from("/etc/config/network-topology_state"),
+            ha_peer_file: PathBuf::from("/etc/config/network-topology_peer"),
             firewall: PathBuf::from("/etc/config/firewall"),
             dhcp: PathBuf::from("/etc/config/dhcp"),
             ha_config: PathBuf::from("/etc/config/ha-cluster"),
@@ -223,10 +229,18 @@ pub struct Daemon {
     fingerprints: FingerprintEngine,
     ha_peer_inventory: BTreeMap<MacAddr, HaDeviceRecord>,
     ha_peer_exported_at: Option<u64>,
+    ha_state_node: Option<HaNodeSnapshot>,
+    ha_state_uplinks: Vec<HaUplinkSnapshot>,
+    ha_peer_file_node: Option<HaNodeSnapshot>,
+    ha_peer_file_uplinks: Vec<HaUplinkSnapshot>,
     last_ha_loaded_digest: Option<u64>,
     last_ha_export_digest: Option<u64>,
     last_ha_export_mono_sec: Option<u64>,
     last_ha_export_epoch: Option<u64>,
+    last_ha_peer_loaded_digest: Option<u64>,
+    last_ha_peer_export_digest: Option<u64>,
+    last_ha_peer_export_mono_sec: Option<u64>,
+    last_ha_peer_export_epoch: Option<u64>,
     cache: ModelCache,
 
     // Active probing state
@@ -411,10 +425,18 @@ impl Daemon {
             fingerprints: FingerprintEngine::default(),
             ha_peer_inventory: BTreeMap::new(),
             ha_peer_exported_at: None,
+            ha_state_node: None,
+            ha_state_uplinks: Vec::new(),
+            ha_peer_file_node: None,
+            ha_peer_file_uplinks: Vec::new(),
             last_ha_loaded_digest: None,
             last_ha_export_digest: None,
             last_ha_export_mono_sec: None,
             last_ha_export_epoch: None,
+            last_ha_peer_loaded_digest: None,
+            last_ha_peer_export_digest: None,
+            last_ha_peer_export_mono_sec: None,
+            last_ha_peer_export_epoch: None,
             cache,
             scan_state: ScanState::Idle,
             scheduler: None,
@@ -737,6 +759,7 @@ impl Daemon {
 
         let mut reload_cfg = false;
         let mut reload_ha_state = false;
+        let mut reload_ha_peer = false;
         let mut reload_fw = false;
         let mut reload_dhcp = false;
         let mut reload_ha = false;
@@ -747,6 +770,7 @@ impl Daemon {
 
         let cfg_name = file_name_str(&self.paths.config);
         let ha_state_name = file_name_str(&self.paths.ha_state_file);
+        let ha_peer_name = file_name_str(&self.paths.ha_peer_file);
         let fw_name = file_name_str(&self.paths.firewall);
         let dhcp_name = file_name_str(&self.paths.dhcp);
         let ha_name = file_name_str(&self.paths.ha_config);
@@ -765,6 +789,9 @@ impl Daemon {
             }
             if Some(name.as_str()) == ha_state_name {
                 reload_ha_state = true;
+            }
+            if Some(name.as_str()) == ha_peer_name {
+                reload_ha_peer = true;
             }
             if Some(name.as_str()) == fw_name {
                 reload_fw = true;
@@ -803,8 +830,10 @@ impl Daemon {
             }
             self.arm_scan_timer(self.cfg.interval_sec.saturating_mul(1000));
             reload_ha_state = true;
+            reload_ha_peer = true;
         }
-        let ha_state_changed = reload_ha_state && self.load_ha_state_file();
+        let ha_state_changed = (reload_ha_state && self.load_ha_state_file())
+            | (reload_ha_peer && self.load_ha_peer_file());
         if reload_fw {
             self.load_firewall_zones();
         }
@@ -1597,6 +1626,15 @@ impl Daemon {
             "ha_state_peer_exported_at".to_owned(),
             self.ha_peer_exported_at.map_or(Value::Null, Value::from),
         );
+        map.insert(
+            "ha_peer_last_export".to_owned(),
+            self.last_ha_peer_export_epoch
+                .map_or(Value::Null, Value::from),
+        );
+        map.insert(
+            "ha_peer_info_loaded".to_owned(),
+            Value::from(self.ha_peer_file_node.is_some() || self.ha_state_node.is_some()),
+        );
         map
     }
 
@@ -1755,12 +1793,17 @@ impl Daemon {
             return map;
         }
         if self.ha_state.role == HaRole::Master {
+            let reloaded_peer = self.load_ha_peer_file();
+            if reloaded_peer {
+                self.rebuild_model();
+            }
             let (exported, devices, reason) = self.export_ha_state_now(true);
             map.insert(
                 "ok".to_owned(),
                 Value::Bool(exported || reason == "unchanged"),
             );
             map.insert("exported".to_owned(), Value::Bool(exported));
+            map.insert("reloaded_peer".to_owned(), Value::Bool(reloaded_peer));
             map.insert("devices".to_owned(), Value::from(devices));
             map.insert("reason".to_owned(), Value::from(reason));
             map.insert(
@@ -1769,8 +1812,32 @@ impl Daemon {
             );
             return map;
         }
-        // On BACKUP / Unknown: reload peer state file on demand.
-        let changed = self.load_ha_state_file();
+        if self.ha_state.role == HaRole::Backup {
+            let reloaded = self.load_ha_state_file();
+            if reloaded {
+                self.rebuild_model();
+            }
+            let (exported_peer, peer_reason) = self.export_ha_peer_now(true);
+            map.insert(
+                "ok".to_owned(),
+                Value::Bool(exported_peer || peer_reason == "unchanged"),
+            );
+            map.insert("exported".to_owned(), Value::Bool(exported_peer));
+            map.insert("reloaded".to_owned(), Value::Bool(reloaded));
+            map.insert(
+                "peer_devices".to_owned(),
+                Value::from(self.ha_peer_inventory.len()),
+            );
+            map.insert("reason".to_owned(), Value::from(peer_reason));
+            map.insert(
+                "last_peer_export".to_owned(),
+                self.last_ha_peer_export_epoch
+                    .map_or(Value::Null, Value::from),
+            );
+            return map;
+        }
+        // Unknown HA role: import only, never export.
+        let changed = self.load_ha_state_file() | self.load_ha_peer_file();
         if changed {
             self.rebuild_model();
         }
@@ -2207,6 +2274,7 @@ impl Daemon {
         self.abort_all_probes();
         self.load_daemon_config();
         let _ = self.load_ha_state_file();
+        let _ = self.load_ha_peer_file();
         self.load_firewall_zones();
         self.load_dhcp_uci();
         self.load_ha_uci();
@@ -2221,9 +2289,13 @@ impl Daemon {
 
     fn load_ha_state_file(&mut self) -> bool {
         if !self.cfg.ha_state_sync {
-            let had = !self.ha_peer_inventory.is_empty() || self.ha_peer_exported_at.is_some();
+            let had = !self.ha_peer_inventory.is_empty()
+                || self.ha_peer_exported_at.is_some()
+                || self.ha_state_node.is_some();
             self.ha_peer_inventory.clear();
             self.ha_peer_exported_at = None;
+            self.ha_state_node = None;
+            self.ha_state_uplinks.clear();
             self.last_ha_loaded_digest = None;
             return had;
         }
@@ -2235,6 +2307,8 @@ impl Daemon {
                 }
                 let exported_at = payload.exported_at;
                 let count = payload.devices.len();
+                let node = payload.node.clone();
+                let uplinks = payload.uplinks.clone();
                 let map = payload.into_map();
                 let now_mono = monotonic_secs();
                 let now_epoch = unix_epoch_secs();
@@ -2256,6 +2330,8 @@ impl Daemon {
                 self.cache.merge_ha_history(&map);
                 self.ha_peer_inventory = map;
                 self.ha_peer_exported_at = Some(exported_at);
+                self.ha_state_node = node;
+                self.ha_state_uplinks = uplinks;
                 self.last_ha_loaded_digest = Some(digest);
                 if self.last_ha_export_digest.is_none() {
                     self.last_ha_export_digest = Some(digest);
@@ -2276,6 +2352,42 @@ impl Daemon {
         }
     }
 
+    fn load_ha_peer_file(&mut self) -> bool {
+        if !self.cfg.ha_state_sync {
+            let had = self.ha_peer_file_node.is_some() || !self.ha_peer_file_uplinks.is_empty();
+            self.ha_peer_file_node = None;
+            self.ha_peer_file_uplinks.clear();
+            self.last_ha_peer_loaded_digest = None;
+            return had;
+        }
+        match load_ha_peer_file(&self.paths.ha_peer_file) {
+            Ok(Some(payload)) => {
+                let digest = payload.semantic_digest();
+                if self.last_ha_peer_loaded_digest == Some(digest) {
+                    return false;
+                }
+                let host = payload.node.hostname.clone();
+                self.ha_peer_file_node = Some(payload.node);
+                self.ha_peer_file_uplinks = payload.uplinks;
+                self.last_ha_peer_loaded_digest = Some(digest);
+                if self.last_ha_peer_export_digest.is_none() {
+                    self.last_ha_peer_export_digest = Some(digest);
+                }
+                self.logger
+                    .info(&format!("loaded HA peer node metadata ({host})"));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.logger.warn(&format!(
+                    "failed to load HA peer file {}: {e}",
+                    self.paths.ha_peer_file.display()
+                ));
+                false
+            }
+        }
+    }
+
     fn should_export_ha_state(&self) -> bool {
         self.cfg.ha_state_sync
             && self.ha_state.ha_present
@@ -2284,23 +2396,81 @@ impl Daemon {
             && self.ha_rpc_valid
     }
 
+    fn should_export_ha_peer(&self) -> bool {
+        self.cfg.ha_state_sync
+            && self.ha_state.ha_present
+            && self.ha_state.role == HaRole::Backup
+            && self.synced
+            && self.ha_rpc_valid
+    }
+
     fn maybe_export_ha_state(&mut self, shutdown: bool) -> bool {
-        if !self.should_export_ha_state() {
-            return false;
-        }
         let now_mono = monotonic_secs();
-        if now_mono.saturating_sub(self.start_mono_sec) < HA_INITIAL_EXPORT_DELAY_SEC {
-            return false;
-        }
-        if !shutdown {
-            if let Some(prev) = self.last_ha_export_mono_sec {
-                if now_mono.saturating_sub(prev) < self.cfg.ha_state_sync_interval {
-                    return false;
+        if self.should_export_ha_state() {
+            if now_mono.saturating_sub(self.start_mono_sec) < HA_INITIAL_EXPORT_DELAY_SEC {
+                return false;
+            }
+            if !shutdown {
+                if let Some(prev) = self.last_ha_export_mono_sec {
+                    if now_mono.saturating_sub(prev) < self.cfg.ha_state_sync_interval {
+                        return false;
+                    }
                 }
             }
+            let (exported, _, _) = self.export_ha_state_now(false);
+            return exported;
         }
-        let (exported, _, _) = self.export_ha_state_now(false);
-        exported
+        if self.should_export_ha_peer() {
+            if now_mono.saturating_sub(self.start_mono_sec) < HA_PEER_INITIAL_EXPORT_DELAY_SEC {
+                return false;
+            }
+            if !shutdown {
+                if let Some(prev) = self.last_ha_peer_export_mono_sec {
+                    if now_mono.saturating_sub(prev) < self.cfg.ha_state_sync_interval {
+                        return false;
+                    }
+                }
+            }
+            let (exported, _) = self.export_ha_peer_now(false);
+            return exported;
+        }
+        false
+    }
+
+    fn export_ha_peer_now(&mut self, force: bool) -> (bool, &'static str) {
+        let now_epoch = unix_epoch_secs();
+        let now_mono = monotonic_secs();
+        let Some(payload) = build_ha_peer_node(self.cache.content(), now_epoch) else {
+            return (false, "empty");
+        };
+        let digest = payload.semantic_digest();
+        if !force && self.last_ha_peer_export_digest == Some(digest) {
+            return (false, "unchanged");
+        }
+        match write_ha_peer_file(
+            &self.paths.ha_peer_file,
+            self.paths.backup_dir.as_deref(),
+            &payload,
+        ) {
+            Ok(()) => {
+                self.last_ha_peer_export_digest = Some(digest);
+                self.last_ha_peer_loaded_digest = Some(digest);
+                self.last_ha_peer_export_mono_sec = Some(now_mono);
+                self.last_ha_peer_export_epoch = Some(now_epoch);
+                self.logger.info(&format!(
+                    "exported HA peer node metadata ({})",
+                    payload.node.hostname
+                ));
+                (true, "exported")
+            }
+            Err(e) => {
+                self.logger.warn(&format!(
+                    "failed to export HA peer {}: {e}",
+                    self.paths.ha_peer_file.display()
+                ));
+                (false, "write_error")
+            }
+        }
     }
 
     fn export_ha_state_now(&mut self, force: bool) -> (bool, usize, &'static str) {
@@ -2439,6 +2609,7 @@ impl Daemon {
         for p in [
             &self.paths.config,
             &self.paths.ha_state_file,
+            &self.paths.ha_peer_file,
             &self.paths.firewall,
             &self.paths.dhcp,
             &self.paths.ha_config,
@@ -2520,6 +2691,16 @@ impl Daemon {
             self.oui_cache.resolve_missing(macs);
         }
 
+        let mut ha_peer_candidates: Vec<(&HaNodeSnapshot, &[HaUplinkSnapshot])> = Vec::new();
+        if self.cfg.ha_state_sync {
+            if let Some(node) = self.ha_peer_file_node.as_ref() {
+                ha_peer_candidates.push((node, self.ha_peer_file_uplinks.as_slice()));
+            }
+            if let Some(node) = self.ha_state_node.as_ref() {
+                ha_peer_candidates.push((node, self.ha_state_uplinks.as_slice()));
+            }
+        }
+
         let inputs = BuildInputs {
             local_hostname: &self.local_hostname,
             cfg: &self.cfg,
@@ -2540,6 +2721,7 @@ impl Daemon {
             fingerprints: self.cfg.fingerprint.then_some(&self.fingerprints),
             ha_peer_inventory: (self.cfg.ha_state_sync && !self.ha_peer_inventory.is_empty())
                 .then_some(&self.ha_peer_inventory),
+            ha_peer_candidates: &ha_peer_candidates,
             now_epoch: unix_epoch_secs(),
         };
         if self.cache.rebuild(&inputs) && !self.snapshot_timer_armed {

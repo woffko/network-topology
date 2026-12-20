@@ -62,6 +62,7 @@ CFG_DIR="$root/etc-ntopo"
 CFG_LEGACY="$CFG_DIR/network-topology"
 CFG_FILE="$root/network-topology"
 HA_STATE_FILE="$root/network-topology_state"
+HA_PEER_FILE="$root/network-topology_peer"
 chown() { :; }
 stage_ro_uci() { :; }
 
@@ -73,6 +74,7 @@ prepare_storage
 [[ ! -L $CFG_FILE && -f $CFG_FILE && $(cat "$CFG_FILE") == legacy-config ]]
 [[ ! -e $CFG_LEGACY && $(cat "$CFG_DIR/config.bak") == legacy-config ]]
 [[ ! -L $HA_STATE_FILE && -f $HA_STATE_FILE ]]
+[[ ! -L $HA_PEER_FILE && -f $HA_PEER_FILE ]]
 
 # 2. Regular file updated by owsync / uci commit is accepted and backed up.
 printf '%s\n' 'synced-from-peer' > "$CFG_FILE"
@@ -92,6 +94,11 @@ rm -f "$CFG_FILE"
 printf '%s\n' 'ok' > "$CFG_FILE"
 rm -f "$HA_STATE_FILE"
 ln -s /etc/passwd "$HA_STATE_FILE"
+if prepare_storage; then exit 1; fi
+rm -f "$HA_STATE_FILE"
+printf '%s\n' '# stub' > "$HA_STATE_FILE"
+rm -f "$HA_PEER_FILE"
+ln -s /etc/passwd "$HA_PEER_FILE"
 if prepare_storage; then exit 1; fi
 
 echo 'PASS UCI field projection, symlink migration, backup recovery and HA state storage checks'

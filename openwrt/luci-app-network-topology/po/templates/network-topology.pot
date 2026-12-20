@@ -682,3 +682,30 @@ msgstr ""
 
 msgid "Minimum interval between MASTER exports to /etc/config/network-topology_state when inventory changes (300 to 86400 s). Default: 1800 s (30 min). Zero flash writes when inventory is unchanged."
 msgstr ""
+
+msgid "MASTER: %s"
+msgstr ""
+
+msgid "Peer status"
+msgstr ""
+
+msgid "Peer device"
+msgstr ""
+
+msgid "Peer gateway"
+msgstr ""
+
+msgid "Peer subnets"
+msgstr ""
+
+msgid "Active traffic flow"
+msgstr ""
+
+msgid "Internet → WAN → Active router → LAN → AP"
+msgstr ""
+
+msgid "Active router"
+msgstr ""
+
+msgid "Active uplinks"
+msgstr ""

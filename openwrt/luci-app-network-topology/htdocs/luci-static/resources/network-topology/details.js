@@ -23,6 +23,14 @@ function up(value) {
 function nodeInfo(n, age) {
 	const d = n.raw;
 	switch (n.type) {
+	case 'internet':
+		return facts([
+			[_('Active traffic flow'), _('Internet → WAN → Active router → LAN → AP')],
+			[_('Active router'), d.active_router],
+			[_('Active uplinks'), d.active_uplinks && d.active_uplinks.length ? d.active_uplinks : _('Offline')],
+			[_('LAN segments'), d.lan_segments],
+			[_('Access points'), d.access_points]
+		]);
 	case 'uplink':
 		return facts([
 			[_('Interface'), d.interface], [_('Device'), d.device], [_('Zone'), d.zone],
@@ -33,7 +41,11 @@ function nodeInfo(n, age) {
 			...n.subnets.map(s => [s.cidr, [s.router_ip, s.device, ...(s.bridge_ports || [])].filter(Boolean)]),
 			[_('WAN neighbours'), n.addresses],
 			['mwan3', d.mwan3_status], [_('Tracking'), d.mwan3_tracking], [_('Score'), d.mwan3_score],
-			[_('Uptime (s)'), d.mwan3_uptime], [_('Online (s)'), d.mwan3_online_sec]
+			[_('Uptime (s)'), d.mwan3_uptime], [_('Online (s)'), d.mwan3_online_sec],
+			[_('Peer status'), d.peer_up != null ? (d.peer_mwan3_status ? up(d.peer_up) + ' (mwan3: ' + d.peer_mwan3_status + ')' : up(d.peer_up)) : null],
+			[_('Peer device'), d.peer_device],
+			[_('Peer gateway'), [d.peer_gateway_v4, d.peer_gateway_v6].filter(Boolean)],
+			[_('Peer subnets'), d.peer_cidrs && d.peer_cidrs.length ? d.peer_cidrs : null]
 		]);
 	case 'router': {
 		const vrrp = d.vrrp_instances && Object.keys(d.vrrp_instances).length

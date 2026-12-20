@@ -417,11 +417,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r4.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r5.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r4.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r5.apk",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(
@@ -540,7 +540,7 @@ def main() -> int:
 
         # Confirm alias & ack persisted to regular UCI config on disk (no symlink!) and HA sync_state works inside ujail
         uci_check = vm1.run(
-            "test ! -L /etc/config/network-topology && test -f /etc/config/network-topology && echo REGULAR_CFG_OK && cat /etc/config/network-topology"
+            "test ! -L /etc/config/network-topology && test -f /etc/config/network-topology && test ! -L /etc/config/network-topology_peer && test -f /etc/config/network-topology_peer && echo REGULAR_CFG_OK && cat /etc/config/network-topology"
         )
         if "REGULAR_CFG_OK" not in uci_check or "nas-lab" not in uci_check or "'nas'" not in uci_check:
             raise RuntimeError(f"Alias 'nas-lab' not persisted in regular UCI file:\n{uci_check}")

@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::fingerprint::{FingerprintEngine, HostFingerprint, CACHE_TTL_SEC};
 use crate::ha::{HaRole, HaState};
-use crate::ha_sync::HaDeviceRecord;
+use crate::ha_sync::{HaDeviceRecord, HaNodeSnapshot, HaUplinkSnapshot};
 use crate::leases::LeaseTable;
 use crate::lldp::LldpNeighbor;
 use crate::netifd::{is_interface_wan, NetifdInterface, ZoneAssignment};
@@ -91,6 +91,20 @@ pub struct UplinkView {
     pub ha_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ha_vrrp_instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_up: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_mwan3_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_metric: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_gateway_v4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_gateway_v6: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_cidrs: Vec<String>,
 }
 
 /// Router or HA peer infrastructure node.
@@ -346,6 +360,7 @@ pub struct BuildInputs<'a> {
     pub oui: Option<&'a OuiCache>,
     pub fingerprints: Option<&'a FingerprintEngine>,
     pub ha_peer_inventory: Option<&'a BTreeMap<MacAddr, HaDeviceRecord>>,
+    pub ha_peer_candidates: &'a [(&'a HaNodeSnapshot, &'a [HaUplinkSnapshot])],
     pub now_epoch: u64,
 }
 
@@ -624,8 +639,8 @@ fn build_topology_content(
     history: &mut BTreeMap<MacAddr, DeviceTimestamps>,
 ) -> TopologyContent {
     let local_ips = inputs.netlink.local_non_loopback_ips();
-    let uplinks = build_uplinks(inputs);
-    let nodes = build_nodes(inputs, &local_ips);
+    let (nodes, peer_uplinks) = build_nodes(inputs, &local_ips);
+    let uplinks = build_uplinks(inputs, peer_uplinks);
     let (segments, seg_lookups) = build_segments(inputs);
 
     let mut accums: BTreeMap<MacAddr, DeviceAccum> = BTreeMap::new();
@@ -1193,7 +1208,7 @@ fn uplink_ha_base(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
+fn build_uplinks(inputs: &BuildInputs<'_>, peer_uplinks: &[HaUplinkSnapshot]) -> Vec<UplinkView> {
     let mut out = Vec::new();
     for iface in inputs.netifd {
         if !is_interface_wan(&iface.name, inputs.zone_map) {
@@ -1232,6 +1247,7 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
         } else {
             (None, None, None, None)
         };
+        let peer_u = peer_uplinks.iter().find(|u| u.interface == iface.name);
         out.push(UplinkView {
             interface: iface.name.clone(),
             device: iface.effective_device().map(str::to_owned),
@@ -1250,12 +1266,36 @@ fn build_uplinks(inputs: &BuildInputs<'_>) -> Vec<UplinkView> {
             ha_role,
             ha_state,
             ha_vrrp_instance,
+            peer_up: peer_u.map(|p| p.up),
+            peer_mwan3_status: peer_u.and_then(|p| p.mwan3_status.clone()),
+            peer_metric: peer_u.and_then(|p| p.metric),
+            peer_device: peer_u.and_then(|p| p.device.clone()),
+            peer_gateway_v4: peer_u.and_then(|p| p.gateway_v4.clone()),
+            peer_gateway_v6: peer_u.and_then(|p| p.gateway_v6.clone()),
+            peer_cidrs: peer_u.map(|p| p.cidrs.clone()).unwrap_or_default(),
         });
     }
     out
 }
 
-fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> {
+/// Match a synced peer snapshot against an HA peer IP. Matches only when the
+/// candidate includes `peer_addr` and shares zero non-VIP addresses with the local router.
+fn match_peer_snapshot<'a>(
+    candidates: &'a [(&'a HaNodeSnapshot, &'a [HaUplinkSnapshot])],
+    peer_addr: IpAddr,
+    non_vip_local: &BTreeSet<String>,
+) -> Option<(&'a HaNodeSnapshot, &'a [HaUplinkSnapshot])> {
+    let target = peer_addr.to_string();
+    candidates.iter().copied().find(|(node, _)| {
+        node.addresses.iter().any(|a| a == &target)
+            && !node.addresses.iter().any(|a| non_vip_local.contains(a))
+    })
+}
+
+fn build_nodes<'a>(
+    inputs: &BuildInputs<'a>,
+    local_ips: &[IpAddr],
+) -> (Vec<NodeView>, &'a [HaUplinkSnapshot]) {
     let mut nodes = Vec::new();
     let vips: Vec<String> = inputs.ha.vips.iter().map(ToString::to_string).collect();
     let non_vip_local: Vec<String> = local_ips
@@ -1263,6 +1303,7 @@ fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> 
         .filter(|ip| !inputs.ha.vips.contains(ip) && !ip.is_loopback())
         .map(ToString::to_string)
         .collect();
+    let non_vip_local_set: BTreeSet<String> = non_vip_local.iter().cloned().collect();
 
     nodes.push(NodeView {
         id: "self".to_owned(),
@@ -1285,6 +1326,7 @@ fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> 
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("HEALTHY"));
 
+    let mut matched_uplinks: &'a [HaUplinkSnapshot] = &[];
     for peer in &inputs.ha.peers {
         // Only infer peer role in a 2-node cluster explicitly reported HEALTHY with peer online.
         let peer_role = if cluster_healthy && peer.online {
@@ -1296,20 +1338,58 @@ fn build_nodes(inputs: &BuildInputs<'_>, local_ips: &[IpAddr]) -> Vec<NodeView> 
         } else {
             HaRole::Unknown
         };
+        let matched =
+            match_peer_snapshot(inputs.ha_peer_candidates, peer.address, &non_vip_local_set);
+        let (hostname, addresses, peer_vips, ha_state, config_last_sync, vrrp_instances) =
+            if let Some((snap, uplinks)) = matched {
+                if peer.online && matched_uplinks.is_empty() {
+                    matched_uplinks = uplinks;
+                }
+                let mut addrs = snap.addresses.clone();
+                let sync_ip = peer.address.to_string();
+                if !addrs.iter().any(|a| a == &sync_ip) {
+                    addrs.push(sync_ip);
+                }
+                (
+                    if snap.hostname.is_empty() {
+                        peer.name.clone()
+                    } else {
+                        snap.hostname.clone()
+                    },
+                    addrs,
+                    snap.vips.clone(),
+                    peer.online.then(|| snap.ha_state.clone()).flatten(),
+                    snap.config_last_sync,
+                    if peer.online {
+                        snap.vrrp_instances.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                )
+            } else {
+                (
+                    peer.name.clone(),
+                    vec![peer.address.to_string()],
+                    Vec::new(),
+                    None,
+                    None,
+                    BTreeMap::new(),
+                )
+            };
         nodes.push(NodeView {
             id: format!("peer:{}", peer.address),
-            hostname: peer.name.clone(),
+            hostname,
             role: peer_role,
             is_local: false,
             online: peer.online,
-            addresses: vec![peer.address.to_string()],
-            vips: Vec::new(),
-            ha_state: None,
-            config_last_sync: None,
-            vrrp_instances: BTreeMap::new(),
+            addresses,
+            vips: peer_vips,
+            ha_state,
+            config_last_sync,
+            vrrp_instances,
         });
     }
-    nodes
+    (nodes, matched_uplinks)
 }
 
 fn build_segments(inputs: &BuildInputs<'_>) -> (Vec<SegmentView>, Vec<SegmentLookup>) {
@@ -1791,6 +1871,7 @@ mod tests {
             oui: None,
             fingerprints: None,
             ha_peer_inventory: None,
+            ha_peer_candidates: &[],
             now_epoch: 1000,
         };
 
@@ -2087,6 +2168,7 @@ mod tests {
             oui: None,
             fingerprints: None,
             ha_peer_inventory: Some(&peer_map),
+            ha_peer_candidates: &[],
             now_epoch: 1000,
         };
         assert!(cache.rebuild(&inputs));
@@ -2117,5 +2199,54 @@ mod tests {
         assert!(peer_only.sources.iter().any(|s| s == "ha_sync"));
         assert_eq!(peer_only.vendor.as_deref(), Some("Brother"));
         assert_eq!(peer_only.inferred_kind.as_deref(), Some("printer"));
+    }
+
+    #[test]
+    fn enriches_peer_node_and_uplinks_without_self_mirroring() {
+        let local_snap = HaNodeSnapshot {
+            hostname: "router-primary".into(),
+            addresses: vec!["192.0.2.1".into(), "198.18.88.1".into()],
+            vips: vec!["192.0.2.5".into()],
+            ha_state: Some("HEALTHY".into()),
+            config_last_sync: Some(1000),
+            vrrp_instances: BTreeMap::from([("lan".into(), "MASTER".into())]),
+        };
+        let remote_snap = HaNodeSnapshot {
+            hostname: "router-secondary".into(),
+            addresses: vec!["192.0.2.2".into(), "198.18.88.2".into()],
+            vips: vec!["192.0.2.5".into()],
+            ha_state: Some("HEALTHY".into()),
+            config_last_sync: Some(1005),
+            vrrp_instances: BTreeMap::from([("lan".into(), "BACKUP".into())]),
+        };
+        let remote_uplinks = vec![HaUplinkSnapshot {
+            interface: "wan".into(),
+            device: Some("pppoe-wan".into()),
+            proto: "pppoe".into(),
+            up: true,
+            metric: Some(10),
+            gateway_v4: Some("203.0.113.1".into()),
+            gateway_v6: None,
+            cidrs: vec!["203.0.113.2/32".into()],
+            mwan3_status: Some("online".into()),
+            mwan3_tracking: Some("active".into()),
+            mwan3_score: Some(5),
+            ha_mode: Some("master".into()),
+            ha_role: Some("MASTER".into()),
+            ha_state: Some("up".into()),
+        }];
+
+        let local_set = BTreeSet::from(["192.0.2.1".to_owned(), "198.18.88.1".to_owned()]);
+        let cands = [
+            (&local_snap, &[][..]),
+            (&remote_snap, remote_uplinks.as_slice()),
+        ];
+        // Peer 198.18.88.2 matches remote_snap, never local_snap.
+        let matched = match_peer_snapshot(&cands, "198.18.88.2".parse().unwrap(), &local_set)
+            .expect("peer matched");
+        assert_eq!(matched.0.hostname, "router-secondary");
+        assert_eq!(matched.1.len(), 1);
+        // Self IP 198.18.88.1 must NEVER match as peer!
+        assert!(match_peer_snapshot(&cands, "198.18.88.1".parse().unwrap(), &local_set).is_none());
     }
 }

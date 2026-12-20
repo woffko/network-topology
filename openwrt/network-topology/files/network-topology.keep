@@ -1,3 +1,4 @@
 /etc/config/network-topology
 /etc/config/network-topology_state
+/etc/config/network-topology_peer
 /etc/network-topology/config.bak

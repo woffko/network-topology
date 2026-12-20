@@ -115,6 +115,7 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     let kea_path = dir.join("kea-leases4.csv");
     let state_path = dir.join("state.json");
     let ha_state_path = dir.join("network-topology_state");
+    let ha_peer_path = dir.join("network-topology_peer");
     let backup_dir = dir.join("backup");
     std::fs::create_dir_all(&backup_dir).expect("mkdir backup");
 
@@ -172,6 +173,8 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
             state_path.to_str().expect("state"),
             "--ha-state-file",
             ha_state_path.to_str().expect("ha-state"),
+            "--ha-peer-file",
+            ha_peer_path.to_str().expect("ha-peer"),
             "--backup-dir",
             backup_dir.to_str().expect("backup"),
             "--ubus-socket",
@@ -354,6 +357,7 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     assert_eq!(sync_val["ok"], Value::Bool(false));
     assert_eq!(sync_val["reason"], Value::String("standalone".to_owned()));
     assert!(!ha_state_path.exists());
+    assert!(!ha_peer_path.exists());
 
     // Cleanly terminate daemon via SIGTERM.
     // SAFETY: sending SIGTERM to our own child PID is safe.
