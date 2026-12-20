@@ -219,8 +219,8 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
 - Maximum lease/file read size: `1 MiB` per file.
 - Maximum incoming `ubus` frame: `1 MiB` (inbound method arguments capped at
   `16 KiB`).
-- The warm snapshot is capped at 384 KiB so atomic replacement can keep a
-  previous copy. If the full model does not fit, only timestamp history is saved.
+- The warm snapshot is capped at 480 KiB so atomic replacement keeps peak tmpfs
+  usage below 1 MiB. If the full model does not fit, only timestamp history is saved.
 
 ## 6. Threat Model and Privilege Isolation
 

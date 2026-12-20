@@ -58,7 +58,7 @@ write_projection() (
 )
 
 stage_ro_file() {
-	local src="$1" name="$2" tmp="$RO_DIR/.2.tmp.$$"
+	local src="$1" name="$2" tmp="$RO_DIR/.$name.tmp.$$"
 	if [ ! -f "/etc/config/$src" ]; then
 		rm -f "$RO_DIR/$name"
 		return

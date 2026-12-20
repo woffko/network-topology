@@ -57,6 +57,7 @@ try {
 		const ui = new Function('return ({' + src.modal + src.notification + '})')();
 		const module = code => new (new Function('baseclass', code)(baseclass))();
 		const graph = module(src.graph), details = module(src.details);
+		window.detailsMod = details;
 		const counts = [2,1,10];
 		const aps = counts.map((client_count,i) => ({ id: 'ap-'+i, name:'Studio '+(i+1), source:'apcontroller',
 			model:'Lab AP', online:true, client_count, channels_2g:'6', channels_5g:'36', ip:'192.0.2.'+(i+1) }));
@@ -67,6 +68,11 @@ try {
 			const ap = aps[i<2 ? 0 : i===2 ? 1 : 2];
 			return {
 				mac: '02:00:00:00:00:'+i.toString(16).padStart(2,'0'), alias:'', kind:'', known:false,
+				inferred_kind: i === 20 ? 'iot' : null,
+				kind_source: i === 20 ? 'oui' : null,
+				kind_confidence: i === 20 ? 'low' : null,
+				vendor: i === 20 ? 'Espressif Inc.' : null,
+				vendor_source: i === 20 ? 'oui_builtin' : null,
 				hostname:i ? 'Lab '+i : '<img src=x onerror=alert(1)>',
 				addresses:[{ip:'192.0.2.'+(i+1),segment_id:'s0'},...(i ? [] : [{ip:'2001:db8:1::1', segment_id:'s1'}])],
 				wifi: i<13 ? {ap:ap.name, ap_id:ap.id, band:i%2 ? '2.4':'5', signal_dbm:-55} : null
@@ -128,8 +134,16 @@ try {
 		await node.click();
 		const panel = await page.locator('#nt-details').textContent();
 		assert.ok(panel.includes(field), type+' '+panel);
+		if (type === 'router') assert.ok(panel.includes('HA sync'));
 		await node.press('Escape');
 	}
+	await page.evaluate(() => {
+		const info = app.model.nodes.values().next().value;
+		const standalone = { ...info, raw: { ...info.raw, role: 'standalone' } };
+		const el = document.createElement('div');
+		el.appendChild(window.detailsMod.nodeInfo(standalone, () => ''));
+		if (el.textContent.includes('HA sync')) throw new Error('standalone must not show HA sync');
+	});
 	assert.equal(await aps.count(),3);
 	assert.equal(await page.locator('[data-type=segment]').count(),15);
 	assert.equal(await rows.count(),53);
@@ -149,6 +163,10 @@ try {
 	assert.equal(await rows.count(),1);
 	assert.equal(await rows.locator('.ntopo-dev-ip').innerText(),'2001:db8:1::1');
 	await page.locator('[data-type=segment]').nth(1).click();
+	await page.locator('.ntopo-chip', { hasText: 'Wired' }).click();
+	assert.equal(await rows.count(), 39);
+	await page.locator('.ntopo-chip', { hasText: 'All' }).click();
+	assert.equal(await rows.count(), 53);
 	const search = page.locator('.ntopo-search');
 	await search.fill('LaB 4');
 	await page.evaluate(async()=>{snap.version++;await tick();});

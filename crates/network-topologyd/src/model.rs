@@ -34,8 +34,8 @@ const MAX_ADDRS_PER_DEVICE: usize = 32;
 /// Minimum interval between `/tmp/network-topology/state.json` snapshot writes (seconds).
 pub const SNAPSHOT_MIN_INTERVAL_SEC: u64 = 60;
 
-/// Leave room for both versions during atomic replacement in tmpfs.
-const MAX_SNAPSHOT_BYTES: usize = 384 * 1024;
+/// Leave room for both versions during atomic replacement in tmpfs (< 1 MiB peak).
+const MAX_SNAPSHOT_BYTES: usize = 480 * 1024;
 
 /// Current active scan state reported in `status` and `get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -279,7 +279,7 @@ The compact unchanged response is available for both initial request forms.
 
 - `kind` contains the user's choice. Use `inferred_kind` only when `kind` is
   empty. The inference may remain visible as a suggestion. `kind_source` is
-  `manual`, `apcontroller`, `lldp`, `fingerprint` or `dhcp`. Only automatic
+  `manual`, `apcontroller`, `lldp`, `fingerprint`, `dhcp` or `oui`. Only automatic
   results have `kind_confidence` (`high`, `medium`, `low`). These are qualitative
   hints. Classifying a device never writes UCI.
 - `vendor_source` is `apcontroller`, `lldp`, `fingerprint`, `oui` or

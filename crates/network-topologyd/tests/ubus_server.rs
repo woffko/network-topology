@@ -353,7 +353,7 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     );
 
     let bytes = state_path.metadata().unwrap().len();
-    assert!(bytes <= 384 * 1024);
+    assert!(bytes <= 480 * 1024);
     eprintln!("warm file {bytes} bytes");
     let _ = std::fs::remove_dir_all(&dir);
 }

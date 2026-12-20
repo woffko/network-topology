@@ -33,11 +33,14 @@ function nodeInfo(n, age) {
 			['mwan3', d.mwan3_status], [_('Tracking'), d.mwan3_tracking], [_('Score'), d.mwan3_score],
 			[_('Uptime (s)'), d.mwan3_uptime], [_('Online (s)'), d.mwan3_online_sec]
 		]);
-	case 'router':
-		return facts([
+	case 'router': {
+		const rows = [
 			[_('Role'), d.role === 'unknown' ? _('Unknown') : (d.role || '').toUpperCase()], [_('Status'), up(d.online)],
-			[_('Addresses'), d.addresses], ['VIP', d.vips], [_('HA sync'), _('Unknown')]
-		]);
+			[_('Addresses'), d.addresses], ['VIP', d.vips]
+		];
+		if (d.role && d.role !== 'standalone') rows.push([_('HA sync'), _('Unknown')]);
+		return facts(rows);
+	}
 	case 'segment':
 		return facts([
 			[_('Interface'), d.interface], [_('Device'), d.device], [_('Zone'), d.zone],

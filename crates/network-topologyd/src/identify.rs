@@ -17,52 +17,336 @@ fn builtin_oui(mac: MacAddr) -> Option<&'static str> {
     VENDORS.get((PREFIXES[index] & 255) as usize).copied()
 }
 
-fn starts(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+/// ASCII case-insensitive token/boundary-aware substring check (zero allocations).
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let need_left_bound = n[0].is_ascii_alphanumeric();
+    let need_right_bound = n[n.len() - 1].is_ascii_alphanumeric();
+    for i in 0..=h.len() - n.len() {
+        if !h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            continue;
+        }
+        let left_ok = !need_left_bound || i == 0 || !h[i - 1].is_ascii_alphanumeric();
+        let right_ok =
+            !need_right_bound || i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// ASCII case-insensitive substring check where the needle itself carries boundary markers
+/// (such as trailing `-` or `_`, or a distinctive product prefix).
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn manufacturer(text: &str) -> Option<&'static str> {
     [
-        "Ubiquiti",
-        "MikroTik",
-        "TP-Link",
-        "Zyxel",
-        "Cisco",
-        "Netgear",
-        "Synology",
-        "QNAP",
-        "ASUS",
-        "D-Link",
-        "Epson",
-        "Brother",
-        "Canon",
-        "Hewlett-Packard",
+        ("Ubiquiti", "Ubiquiti"),
+        ("UniFi", "Ubiquiti"),
+        ("EdgeRouter", "Ubiquiti"),
+        ("EdgeSwitch", "Ubiquiti"),
+        ("MikroTik", "MikroTik"),
+        ("RouterOS", "MikroTik"),
+        ("RouterBOARD", "MikroTik"),
+        ("TP-Link", "TP-Link"),
+        ("Omada", "TP-Link"),
+        ("Zyxel", "Zyxel"),
+        ("Cisco", "Cisco"),
+        ("Meraki", "Cisco"),
+        ("Netgear", "Netgear"),
+        ("Synology", "Synology"),
+        ("QNAP", "QNAP"),
+        ("ASUSTeK", "ASUS"),
+        ("ASUS", "ASUS"),
+        ("D-Link", "D-Link"),
+        ("GL.iNet", "GL.iNet"),
+        ("GL-MT", "GL.iNet"),
+        ("GL-AX", "GL.iNet"),
+        ("GL-BE", "GL.iNet"),
+        ("Cudy", "Cudy"),
+        ("Keenetic", "Keenetic"),
+        ("Aruba", "HPE Aruba"),
+        ("ProCurve", "HPE Aruba"),
+        ("Ruckus", "Ruckus"),
+        ("Juniper", "Juniper"),
+        ("Apple", "Apple"),
+        ("Samsung", "Samsung"),
+        ("Sony", "Sony"),
+        ("Epson", "Epson"),
+        ("Brother", "Brother"),
+        ("Canon", "Canon"),
+        ("Hewlett-Packard", "HP"),
+        ("HP LaserJet", "HP"),
+        ("HP OfficeJet", "HP"),
+        ("Hikvision", "Hikvision"),
+        ("Dahua", "Dahua"),
+        ("Reolink", "Reolink"),
+        ("Shelly", "Shelly"),
+        ("Sonos", "Sonos"),
+        ("Supermicro", "Supermicro"),
+        ("Dell", "Dell"),
+        ("iDRAC", "Dell"),
+        ("Lenovo", "Lenovo"),
+        ("Raspberry Pi", "Raspberry Pi"),
+        ("Yealink", "Yealink"),
+        ("Grandstream", "Grandstream"),
+        ("Polycom", "Polycom"),
+        ("APC", "APC"),
+        ("CyberPower", "CyberPower"),
+        ("Eaton", "Eaton"),
     ]
     .into_iter()
-    .find(|brand| {
-        starts(text, brand)
-            && text
-                .as_bytes()
-                .get(brand.len())
-                .map_or(true, |c| !c.is_ascii_alphanumeric())
+    .find(|(pattern, _)| {
+        if pattern.ends_with('-') || pattern.starts_with("GL-") {
+            contains_ci(text, pattern)
+        } else {
+            contains_token(text, pattern)
+        }
     })
+    .map(|(_, brand)| brand)
 }
 
-fn product(text: &str) -> Option<(&'static str, &'static str)> {
+fn product(text: &str) -> Option<(&'static str, Option<&'static str>)> {
     [
-        ("Synology DiskStation", "nas", "Synology"),
-        ("QNAP Turbo NAS", "nas", "QNAP"),
-        ("HP LaserJet", "printer", "HP"),
-        ("EPSON ET-", "printer", "Epson"),
-        ("Brother HL-", "printer", "Brother"),
-        ("Brother MFC-", "printer", "Brother"),
-        ("MikroTik RouterOS", "router", "MikroTik"),
-        ("UniFi AP", "ap", "Ubiquiti"),
+        ("Synology DiskStation", "nas", Some("Synology")),
+        ("DiskStation", "nas", Some("Synology")),
+        ("QNAP Turbo NAS", "nas", Some("QNAP")),
+        ("QNAP", "nas", Some("QNAP")),
+        ("TrueNAS", "nas", None),
+        ("OpenMediaVault", "nas", None),
+        ("Unraid", "nas", None),
+        ("Proxmox Virtual Environment", "server", None),
+        ("Proxmox VE", "server", None),
+        ("VMware ESXi", "server", None),
+        ("Home Assistant", "server", None),
+        ("iDRAC", "kvm", Some("Dell")),
+        ("iLO", "kvm", Some("HP")),
+        ("PiKVM", "kvm", None),
+        ("JetKVM", "kvm", None),
+        ("HP LaserJet", "printer", Some("HP")),
+        ("HP OfficeJet", "printer", Some("HP")),
+        ("HP Color LaserJet", "printer", Some("HP")),
+        ("HP DeskJet", "printer", Some("HP")),
+        ("HP ENVY", "printer", Some("HP")),
+        ("EPSON ET-", "printer", Some("Epson")),
+        ("EPSON WF-", "printer", Some("Epson")),
+        ("EPSON XP-", "printer", Some("Epson")),
+        ("Brother HL-", "printer", Some("Brother")),
+        ("Brother MFC-", "printer", Some("Brother")),
+        ("Brother DCP-", "printer", Some("Brother")),
+        ("Canon MF", "printer", Some("Canon")),
+        ("Canon LBP", "printer", Some("Canon")),
+        ("Kyocera", "printer", Some("Kyocera")),
+        ("Xerox", "printer", Some("Xerox")),
+        ("CUPS", "printer", None),
+        ("MikroTik RouterOS", "router", Some("MikroTik")),
+        ("MikroTik", "router", Some("MikroTik")),
+        ("RouterOS", "router", Some("MikroTik")),
+        ("SwOS", "switch", Some("MikroTik")),
+        ("EdgeRouter", "router", Some("Ubiquiti")),
+        ("EdgeSwitch", "switch", Some("Ubiquiti")),
+        ("OPNsense", "router", None),
+        ("pfSense", "router", None),
+        ("Keenetic", "router", Some("Keenetic")),
+        ("UniFi AP", "ap", Some("Ubiquiti")),
+        ("UniFi U6", "ap", Some("Ubiquiti")),
+        ("UniFi U7", "ap", Some("Ubiquiti")),
+        ("Hikvision", "camera", Some("Hikvision")),
+        ("Dahua", "camera", Some("Dahua")),
+        ("Reolink", "camera", Some("Reolink")),
+        ("AXIS", "camera", Some("Axis")),
+        ("IP Camera", "camera", None),
+        ("Network Camera", "camera", None),
+        ("PowerChute", "ups", Some("APC")),
+        ("APC Smart-UPS", "ups", Some("APC")),
+        ("CyberPower", "ups", Some("CyberPower")),
+        ("ESPHome", "iot", None),
+        ("Tasmota", "iot", None),
+        ("Shelly", "iot", Some("Shelly")),
+        ("Yealink", "phone_voip", Some("Yealink")),
+        ("Grandstream", "phone_voip", Some("Grandstream")),
+        ("Polycom", "phone_voip", Some("Polycom")),
+        ("Cisco IP Phone", "phone_voip", Some("Cisco")),
+        ("Apple TV", "tv", Some("Apple")),
+        ("Chromecast", "tv", Some("Google")),
+        ("Roku", "tv", Some("Roku")),
+        ("Sonos", "tv", Some("Sonos")),
     ]
     .into_iter()
-    .find(|(prefix, _, _)| starts(text, prefix))
+    .find(|(pattern, _, _)| {
+        if pattern.ends_with('-') {
+            contains_ci(text, pattern)
+        } else {
+            contains_token(text, pattern)
+        }
+    })
     .map(|(_, kind, vendor)| (kind, vendor))
+}
+
+const HOSTNAME_HINTS: &[(&str, &str)] = &[
+    ("iphone", "phone"),
+    ("galaxy-s", "phone"),
+    ("galaxy-a", "phone"),
+    ("galaxy-z", "phone"),
+    ("galaxy-note", "phone"),
+    ("pixel-", "phone"),
+    ("oneplus", "phone"),
+    ("redmi", "phone"),
+    ("poco-", "phone"),
+    ("android-", "phone"),
+    ("ipad", "tablet"),
+    ("galaxy-tab", "tablet"),
+    ("macbook", "laptop"),
+    ("thinkpad", "laptop"),
+    ("latitude-", "laptop"),
+    ("elitebook", "laptop"),
+    ("probook", "laptop"),
+    ("zenbook", "laptop"),
+    ("vivobook", "laptop"),
+    ("ideapad", "laptop"),
+    ("laptop-", "laptop"),
+    ("chromebook", "laptop"),
+    ("imac", "pc"),
+    ("mac-mini", "pc"),
+    ("mac-studio", "pc"),
+    ("desktop-", "pc"),
+    ("workstation", "pc"),
+    ("esphome", "iot"),
+    ("shelly", "iot"),
+    ("esp_", "iot"),
+    ("esp-", "iot"),
+    ("esp32", "iot"),
+    ("esp8266", "iot"),
+    ("tasmota", "iot"),
+    ("wled", "iot"),
+    ("sonoff", "iot"),
+    ("tuya", "iot"),
+    ("aqara", "iot"),
+    ("yeelight", "iot"),
+    ("roborock", "iot"),
+    ("dreame", "iot"),
+    ("philips-hue", "iot"),
+    ("hue-bridge", "iot"),
+    ("homepod", "iot"),
+    ("echo-dot", "iot"),
+    ("smartplug", "iot"),
+    ("switchbot", "iot"),
+    ("apple-tv", "tv"),
+    ("appletv", "tv"),
+    ("chromecast", "tv"),
+    ("firetv", "tv"),
+    ("fire-tv", "tv"),
+    ("roku", "tv"),
+    ("sonos", "tv"),
+    ("lgwebostv", "tv"),
+    ("webostv", "tv"),
+    ("bravia", "tv"),
+    ("samsung-tv", "tv"),
+    ("playstation", "tv"),
+    ("xbox", "tv"),
+    ("nintendo", "tv"),
+    ("laserjet", "printer"),
+    ("officejet", "printer"),
+    ("deskjet", "printer"),
+    ("epson", "printer"),
+    ("brother", "printer"),
+    ("printer", "printer"),
+    ("hikvision", "camera"),
+    ("dahua", "camera"),
+    ("reolink", "camera"),
+    ("tapo-c", "camera"),
+    ("ipcam", "camera"),
+    ("camera", "camera"),
+    ("synology", "nas"),
+    ("diskstation", "nas"),
+    ("qnap", "nas"),
+    ("truenas", "nas"),
+    ("freenas", "nas"),
+    ("unraid", "nas"),
+    ("openmediavault", "nas"),
+    ("nas-", "nas"),
+    ("proxmox", "server"),
+    ("esxi", "server"),
+    ("pikvm", "kvm"),
+    ("jetkvm", "kvm"),
+    ("idrac", "kvm"),
+    ("ilo-", "kvm"),
+    ("ipmi", "kvm"),
+    ("apc-ups", "ups"),
+    ("cyberpower", "ups"),
+    ("yealink", "phone_voip"),
+    ("grandstream", "phone_voip"),
+    ("polycom", "phone_voip"),
+    ("mikrotik", "router"),
+];
+
+fn hostname_kind(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return None;
+    }
+    HOSTNAME_HINTS
+        .iter()
+        .find(|&&(pattern, _)| {
+            if pattern.ends_with('-') || pattern.ends_with('_') {
+                contains_ci(name, pattern)
+            } else {
+                contains_token(name, pattern)
+            }
+        })
+        .map(|&(_, kind)| kind)
+}
+
+/// Conservative OUI vendor -> device kind fallback for single-category manufacturers only.
+/// Multi-category vendors (Apple, Samsung, Intel, Dell, HP, Xiaomi, Ubiquiti, etc.) return `None`.
+fn vendor_kind_hint(vendor: &str) -> Option<&'static str> {
+    [
+        ("Espressif", "iot"),
+        ("Tuya", "iot"),
+        ("Shelly", "iot"),
+        ("Allterco", "iot"),
+        ("ITEAD", "iot"),
+        ("Signify", "iot"),
+        ("Philips Lighting", "iot"),
+        ("Lumi United", "iot"),
+        ("Synology", "nas"),
+        ("QNAP", "nas"),
+        ("Hikvision", "camera"),
+        ("Dahua", "camera"),
+        ("Reolink", "camera"),
+        ("Axis Communications", "camera"),
+        ("Uniview", "camera"),
+        ("Sonos", "tv"),
+        ("Roku", "tv"),
+        ("Vizio", "tv"),
+        ("Brother", "printer"),
+        ("Lexmark", "printer"),
+        ("Kyocera", "printer"),
+        ("Seiko Epson", "printer"),
+        ("Xerox", "printer"),
+        ("American Power Conversion", "ups"),
+        ("CyberPower", "ups"),
+        ("Yealink", "phone_voip"),
+        ("Grandstream", "phone_voip"),
+        ("Polycom", "phone_voip"),
+        ("Routerboard.com", "router"),
+        ("MikroTik", "router"),
+        ("Ruckus Wireless", "ap"),
+    ]
+    .into_iter()
+    .find(|(pattern, _)| contains_token(vendor, pattern))
+    .map(|(_, kind)| kind)
 }
 
 fn lldp_kind(n: &LldpNeighbor) -> Option<&'static str> {
@@ -107,46 +391,21 @@ pub(crate) fn classify(
         .find_map(|s| product(s))
     });
     let host_hint = if dhcp_hostname {
-        [
-            ("iphone-", "phone"),
-            ("ipad-", "tablet"),
-            ("macbook-", "laptop"),
-            ("esphome-", "iot"),
-            ("shelly", "iot"),
-            ("esp_", "iot"),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| starts(&device.hostname, prefix))
-        .map(|(_, k)| k)
+        hostname_kind(&device.hostname)
     } else {
         None
     };
-    let inferred = ap
-        .map(|_| ("ap", "apcontroller", "high"))
-        .or_else(|| {
-            lldp.and_then(lldp_kind)
-                .map(|k| (k, "lldp", if k == "switch" { "low" } else { "medium" }))
-        })
-        .or_else(|| product_hint.map(|(k, _)| (k, "fingerprint", "medium")))
-        .or_else(|| host_hint.map(|k| (k, "dhcp", "low")));
-    if let Some((kind, source, confidence)) = inferred {
-        device.inferred_kind = Some(kind.into());
-        device.kind_source = Some(source.into());
-        device.kind_confidence = Some(confidence.into());
-    }
-    if !device.kind.is_empty() {
-        device.kind_source = Some("manual".into());
-        device.kind_confidence = None;
-    }
+
+    // Resolve vendor first so single-category OUI vendors can act as a last-resort low-confidence kind hint.
     let vendor = ap
         .and_then(|a| a.model.as_deref())
         .and_then(manufacturer)
         .map(|v| (v, "apcontroller"))
         .or_else(|| {
-            lldp.and_then(|n| manufacturer(&n.sys_desc))
+            lldp.and_then(|n| manufacturer(&n.sys_desc).or_else(|| manufacturer(&n.sys_name)))
                 .map(|v| (v, "lldp"))
         })
-        .or_else(|| product_hint.map(|(_, v)| (v, "fingerprint")));
+        .or_else(|| product_hint.and_then(|(_, v)| v.map(|brand| (brand, "fingerprint"))));
     if let Some((brand, source)) = vendor {
         device.vendor = Some(brand.into());
         device.vendor_source = Some(source.into());
@@ -158,14 +417,37 @@ pub(crate) fn classify(
             device.vendor_source = Some("oui_builtin".into());
         }
     }
+
+    let oui_kind = device.vendor.as_deref().and_then(vendor_kind_hint);
+    let inferred = ap
+        .map(|_| ("ap", "apcontroller", "high"))
+        .or_else(|| {
+            lldp.and_then(lldp_kind)
+                .map(|k| (k, "lldp", if k == "switch" { "low" } else { "medium" }))
+        })
+        .or_else(|| product_hint.map(|(k, _)| (k, "fingerprint", "medium")))
+        .or_else(|| host_hint.map(|k| (k, "dhcp", "low")))
+        .or_else(|| oui_kind.map(|k| (k, "oui", "low")));
+    if let Some((kind, source, confidence)) = inferred {
+        device.inferred_kind = Some(kind.into());
+        device.kind_source = Some(source.into());
+        device.kind_confidence = Some(confidence.into());
+    }
+    if !device.kind.is_empty() {
+        device.kind_source = Some("manual".into());
+        device.kind_confidence = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn oui_sorted_global_unicast_only() {
-        assert_eq!(PREFIXES.len(), 4096);
+        assert!(!PREFIXES.is_empty() && PREFIXES.len() <= 4096);
+        assert!(!VENDORS.contains(&"Private"));
+        assert!(!VENDORS.contains(&"IEEE Registration Authority"));
         assert!(PREFIXES.windows(2).all(|p| p[0] >> 8 < p[1] >> 8));
         for &entry in PREFIXES {
             let [a, b, c, id] = entry.to_be_bytes();
@@ -176,6 +458,7 @@ mod tests {
             assert_eq!(builtin_oui(MacAddr::new([a | 2, b, c, 1, 2, 3])), None);
         }
     }
+
     #[test]
     fn explicit_kind_wins_over_controller_and_dhcp() {
         let mut device: DeviceView = serde_json::from_value(serde_json::json!({
@@ -186,7 +469,7 @@ mod tests {
         .unwrap();
         let ap: AccessPointInfo = serde_json::from_value(serde_json::json!({
             "id":"a", "name":"demo", "mac":device.mac, "online":true, "client_count":0,
-            "source":"apcontroller", "model":"Ubiquiti AP"
+            "source":"apcontroller", "model":"UniFi U6-Pro"
         }))
         .unwrap();
         classify(&mut device, &[], &[], true, false);
@@ -210,7 +493,21 @@ mod tests {
         for name in ["OpenSSH", "nginx", "OpenWrt", "NAS"] {
             assert_eq!(product(name), None);
         }
-        assert_eq!(product("HP LaserJet Pro"), Some(("printer", "HP")));
+        assert_eq!(product("HP LaserJet Pro"), Some(("printer", Some("HP"))));
+        assert_eq!(
+            product("SSH-2.0-MikroTik"),
+            Some(("router", Some("MikroTik")))
+        );
+        assert_eq!(
+            product("Welcome to Synology DiskStation"),
+            Some(("nas", Some("Synology")))
+        );
+        assert_eq!(product("Proxmox VE"), Some(("server", None)));
         assert_eq!(manufacturer("CiscoLike"), None);
+        assert_eq!(manufacturer("GL-MT3000"), Some("GL.iNet"));
+        assert_eq!(hostname_kind("iPhone"), Some("phone"));
+        assert_eq!(hostname_kind("tasmota-3F12"), Some("iot"));
+        assert_eq!(vendor_kind_hint("Espressif Inc."), Some("iot"));
+        assert_eq!(vendor_kind_hint("Apple, Inc."), None);
     }
 }

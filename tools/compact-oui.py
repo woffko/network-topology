@@ -15,9 +15,12 @@ for line in source.decode("utf-8", errors="replace").splitlines():
     if not match:
         continue
     prefix, owner = match.groups()
-    if int(prefix[:2], 16) & 3 or len(owner.encode()) > 64:
+    owner = owner.strip()
+    if int(prefix[:2], 16) & 3 or not owner or len(owner.encode()) > 64:
         continue
-    names[owner.strip()].append(prefix)
+    if owner in ("Private", "IEEE Registration Authority"):
+        continue
+    names[owner].append(prefix)
 
 # Keep the most represented organisations and a few common infrastructure vendors.
 brands = ("mikrotik", "routerboard", "ubiquiti", "raspberry pi", "espressif",

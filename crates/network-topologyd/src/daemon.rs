@@ -579,15 +579,23 @@ impl Daemon {
             return;
         }
         let mut changed = false;
-        let mut policy_changed = false;
+        let mut addr_or_del_changed = false;
+        let mut abort_ifindices: BTreeSet<u32> = BTreeSet::new();
         for ev in events {
-            let policy = matches!(
-                &ev,
-                NetlinkEvent::NewLink(_)
-                    | NetlinkEvent::DelLink { .. }
-                    | NetlinkEvent::NewAddr(_)
-                    | NetlinkEvent::DelAddr { .. }
-            );
+            let link_abort_ifindex = match &ev {
+                NetlinkEvent::NewLink(link) => {
+                    self.netlink_state.links.get(&link.ifindex).and_then(|old| {
+                        let affects_probe = !link.is_oper_up()
+                            || old.name != link.name
+                            || old.mac != link.mac
+                            || old.master_ifindex != link.master_ifindex;
+                        affects_probe.then_some(link.ifindex)
+                    })
+                }
+                NetlinkEvent::DelLink { ifindex } => Some(*ifindex),
+                _ => None,
+            };
+            let is_addr = matches!(&ev, NetlinkEvent::NewAddr(_) | NetlinkEvent::DelAddr { .. });
             if let NetlinkEvent::NewNeigh(n) = &ev {
                 if let IpAddr::V4(ip) = n.ip {
                     if n.state.is_active() {
@@ -609,12 +617,24 @@ impl Daemon {
                 self.diagnostic_dirty = true;
             }
             if self.netlink_state.apply(ev) {
-                policy_changed |= policy;
+                addr_or_del_changed |= is_addr;
+                if let Some(idx) = link_abort_ifindex {
+                    abort_ifindices.insert(idx);
+                }
                 changed = true;
             }
         }
-        if policy_changed {
+        if addr_or_del_changed {
             self.abort_all_probes();
+            self.refresh_ha_state();
+        } else if !abort_ifindices.is_empty() {
+            let touches_active_probe = abort_ifindices.iter().any(|&idx| {
+                self.cycle_src_subnets.iter().any(|&(c, _, _)| c == idx)
+                    || self.icmp_queue.iter().any(|q| q.ifindex == idx)
+            });
+            if touches_active_probe {
+                self.abort_all_probes();
+            }
             self.refresh_ha_state();
         }
         if changed {
@@ -1823,7 +1843,7 @@ impl Daemon {
         let now = monotonic_secs();
         if self
             .last_mwan_sec
-            .is_some_and(|t| now.saturating_sub(t) < 60)
+            .is_some_and(|t| now.saturating_sub(t) < 55)
         {
             return false;
         }

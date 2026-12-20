@@ -195,7 +195,8 @@ function matches(filter, d, issues, model) {
 	switch (filter) {
 	case 'online': return details.presence(d) === 'online';
 	case 'wifi': return !!d.wifi;
-	case 'wired': return !d.wifi && !!d.lldp && !!d.bridge_port;
+	case 'wired': return !d.wifi && (!!d.lldp || !!d.bridge_port ||
+		(model ? d.addresses.some(a => model.bySegment.has(a.segment_id)) : d.addresses.length > 0));
 	case 'new': return !d.known;
 	case 'unnamed': return !d.alias && !d.hostname;
 	case 'dhcp': return issues && (issues.has('static_mismatch_ip') || issues.has('static_mismatch_mac'));
@@ -226,7 +227,7 @@ function groupsFor(view, model, records) {
 		}
 		case 'ap':
 			if (d.wifi) add(d.wifi.ap_id, d.wifi.ap, d);
-			else if (matches('wired', d)) add('wired', _('Wired'), d);
+			else if (matches('wired', d, null, model)) add('wired', _('Wired'), d);
 			else add(null, _('Connection unknown'), d);
 			break;
 		case 'kind':
@@ -463,7 +464,7 @@ return view.extend({
 			]);
 			for (const dev of g.devices) {
 				const id = JSON.stringify([g.segment || view, dev.mac]);
-				const signature = JSON.stringify(dev);
+				const signature = details.presence(dev) + '\0' + JSON.stringify(dev);
 				let item = this.rows.get(id);
 				if (!item || item.signature !== signature)
 					item = { signature, row: this.buildDeviceRow(dev, g.segment) };
@@ -686,7 +687,7 @@ return view.extend({
 				this.ackButton.textContent = done + ' / ' + pending.length;
 			}
 		} catch (err) {
-			failure(new Error(_('Confirmed %d of %d').format(done, pending.length) + ' · ' + err.message));
+			failure(new Error(_('Confirmed %d of %d').format(done, pending.length) + ' · ' + (err && err.message ? err.message : String(err))));
 		} finally {
 			await this.reload(true);
 			this.busy = false;
@@ -749,7 +750,7 @@ return view.extend({
 			state.close();
 			await this.reload(true);
 		} catch (err) {
-			state.warning.textContent = _('Save failed: %s').format(err.message);
+			state.warning.textContent = _('Save failed: %s').format(err && err.message ? err.message : String(err));
 		} finally {
 			this.busy = false;
 		}
