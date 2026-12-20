@@ -601,6 +601,96 @@ body.dark .ntopo-root {
 	width: 100%;
 }
 
+.nt-switch-cfg {
+	display: grid;
+	gap: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--nt-line);
+}
+
+.nt-switch-cfg[hidden] {
+	display: none;
+}
+
+.nt-port-presets {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.nt-port-btn {
+	min-width: 38px;
+	text-align: center;
+	font-weight: 600;
+}
+
+.ntopo-modal-grid .nt-port-presets input[type="number"] {
+	width: 96px;
+	min-width: 84px;
+}
+
+.ntopo-modal-grid label.nt-sw-sealed {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: 500;
+	margin: 2px 0;
+	cursor: pointer;
+}
+
+.ntopo-modal-grid input[type="checkbox"] {
+	width: auto;
+	margin: 0;
+	flex: 0 0 auto;
+}
+
+.nt-switch-hint {
+	font-size: 0.82rem;
+	color: var(--nt-mute);
+}
+
+.nt-link-list {
+	max-height: 220px;
+	overflow-y: auto;
+	border: 1px solid var(--nt-line);
+	border-radius: 8px;
+	padding: 6px 8px;
+	background: var(--nt-bg);
+	display: grid;
+	gap: 6px;
+}
+
+.nt-link-group-title {
+	font-size: 0.76rem;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: var(--nt-mute);
+	margin: 2px 0 4px;
+}
+
+.ntopo-modal-grid label.nt-link-opt {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	font-weight: 400;
+	font-size: 0.86rem;
+	padding: 3px 4px;
+	margin: 0;
+	border-radius: 5px;
+	cursor: pointer;
+}
+
+.ntopo-modal-grid label.nt-link-opt:hover {
+	background: color-mix(in srgb, var(--nt-accent) 10%, transparent);
+}
+
+.ntopo-modal-grid label.nt-link-opt[hidden],
+.nt-link-group[hidden] {
+	display: none;
+}
+
 .ntopo-empty {
 	color: var(--nt-mute);
 	font-style: italic;

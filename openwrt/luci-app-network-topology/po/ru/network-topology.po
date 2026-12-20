@@ -714,3 +714,72 @@ msgstr "Активный роутер"
 
 msgid "Active uplinks"
 msgstr "Активные аплинки"
+
+msgid "Switches"
+msgstr "Коммутаторы"
+
+msgid "Switch ports"
+msgstr "Количество портов"
+
+msgid "Custom"
+msgstr "Своё"
+
+msgid "Nothing else connected"
+msgstr "Больше ничего не подключено"
+
+msgid "Connected nodes on map"
+msgstr "Подключённые узлы на карте"
+
+msgid "Filter routers, APs, devices..."
+msgstr "Поиск роутеров, ТД, устройств..."
+
+msgid "Saved (offline)"
+msgstr "Сохранённые (офлайн)"
+
+msgid "Subnets are inferred automatically from linked devices and access points."
+msgstr "Подсети определяются автоматически по привязанным устройствам и точкам доступа."
+
+msgid "Switch ports must be a number from 0 to 256."
+msgstr "Количество портов должно быть числом от 0 до 256."
+
+msgid "Ports"
+msgstr "Порты"
+
+msgid "Ports: %d/%d"
+msgstr "Порты: %d/%d"
+
+msgid "Linked: %d"
+msgstr "Привязано: %d"
+
+msgid "%d subnets"
+msgstr "Подсетей: %d"
+
+msgid "full"
+msgstr "все заняты"
+
+msgid "sealed"
+msgstr "закрыт"
+
+msgid "all occupied"
+msgstr "все заняты"
+
+msgid "Device filter"
+msgstr "Фильтр устройств"
+
+msgid "All subnet devices (open ports)"
+msgstr "Все устройства подсетей (есть свободные порты)"
+
+msgid "Linked devices only (all ports occupied)"
+msgstr "Только привязанные устройства (все порты заняты)"
+
+msgid "Linked devices only (nothing else connected)"
+msgstr "Только привязанные устройства (больше ничего не подключено)"
+
+msgid "Upstream"
+msgstr "Вышестоящие узлы"
+
+msgid "Subnets"
+msgstr "Подсети"
+
+msgid "Linked nodes"
+msgstr "Привязанные узлы"

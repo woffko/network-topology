@@ -308,19 +308,67 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     );
     assert_eq!(st_bad_kind, UBUS_STATUS_INVALID_ARGUMENT);
 
-    // 4. set_alias valid persists to UCI
+    let (_, st_bad_link) = invoke_daemon(
+        &mut s,
+        131,
+        500,
+        "set_alias",
+        &serde_json::json!({ "mac": "02:00:00:00:00:10", "links": ["dev:02:00:00:00:00:10"] }),
+    );
+    assert_eq!(st_bad_link, UBUS_STATUS_INVALID_ARGUMENT);
+
+    let (_, st_bad_ports) = invoke_daemon(
+        &mut s,
+        132,
+        500,
+        "set_alias",
+        &serde_json::json!({ "mac": "02:00:00:00:00:10", "switch_ports": 999 }),
+    );
+    assert_eq!(st_bad_ports, UBUS_STATUS_INVALID_ARGUMENT);
+
+    // 4. set_alias valid persists name, kind, links, switch_ports, and switch_sealed to UCI
     let (res, st) = invoke_daemon(
         &mut s,
         14,
         500,
         "set_alias",
-        &serde_json::json!({ "mac": "02:00:00:00:00:10", "name": "Lab NAS", "kind": "nas" }),
+        &serde_json::json!({
+            "mac": "02:00:00:00:00:10",
+            "name": "Lab Switch",
+            "kind": "switch",
+            "links": ["router:router-primary", "ap:apcontroller:ap1", "dev:02:00:00:00:00:11"],
+            "switch_ports": 8,
+            "switch_sealed": true
+        }),
+    );
+    assert_eq!(st, UBUS_STATUS_OK);
+    let set_val = res.expect("set_alias");
+    assert_eq!(set_val["ok"], Value::Bool(true));
+    assert_eq!(set_val["switch_ports"], Value::from(8));
+    assert_eq!(set_val["switch_sealed"], Value::Bool(true));
+    let uci_after = std::fs::read_to_string(&cfg_path).expect("read uci");
+    assert!(uci_after.contains("option name 'Lab Switch'"));
+    assert!(uci_after.contains("option kind 'switch'"));
+    assert!(uci_after.contains("option switch_ports '8'"));
+    assert!(uci_after.contains("option switch_sealed '1'"));
+    assert!(uci_after.contains("list link_to 'router:router-primary'"));
+
+    // Restore alias to Lab NAS / nas without passing links (preserving or clearing cleanly)
+    let (res, st) = invoke_daemon(
+        &mut s,
+        141,
+        500,
+        "set_alias",
+        &serde_json::json!({ "mac": "02:00:00:00:00:10", "name": "Lab NAS", "kind": "nas", "links": [], "switch_ports": 0, "switch_sealed": false }),
     );
     assert_eq!(st, UBUS_STATUS_OK);
     assert_eq!(res.expect("set_alias")["ok"], Value::Bool(true));
     let uci_after = std::fs::read_to_string(&cfg_path).expect("read uci");
     assert!(uci_after.contains("option name 'Lab NAS'"));
     assert!(uci_after.contains("option kind 'nas'"));
+    assert!(!uci_after.contains("list link_to"));
+    assert!(!uci_after.contains("option switch_ports"));
+    assert!(!uci_after.contains("option switch_sealed"));
 
     // 5. ack valid marks device known and clears new_device finding
     let (res, st) = invoke_daemon(

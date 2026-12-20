@@ -709,3 +709,72 @@ msgstr ""
 
 msgid "Active uplinks"
 msgstr ""
+
+msgid "Switches"
+msgstr ""
+
+msgid "Switch ports"
+msgstr ""
+
+msgid "Custom"
+msgstr ""
+
+msgid "Nothing else connected"
+msgstr ""
+
+msgid "Connected nodes on map"
+msgstr ""
+
+msgid "Filter routers, APs, devices..."
+msgstr ""
+
+msgid "Saved (offline)"
+msgstr ""
+
+msgid "Subnets are inferred automatically from linked devices and access points."
+msgstr ""
+
+msgid "Switch ports must be a number from 0 to 256."
+msgstr ""
+
+msgid "Ports"
+msgstr ""
+
+msgid "Ports: %d/%d"
+msgstr ""
+
+msgid "Linked: %d"
+msgstr ""
+
+msgid "%d subnets"
+msgstr ""
+
+msgid "full"
+msgstr ""
+
+msgid "sealed"
+msgstr ""
+
+msgid "all occupied"
+msgstr ""
+
+msgid "Device filter"
+msgstr ""
+
+msgid "All subnet devices (open ports)"
+msgstr ""
+
+msgid "Linked devices only (all ports occupied)"
+msgstr ""
+
+msgid "Linked devices only (nothing else connected)"
+msgstr ""
+
+msgid "Upstream"
+msgstr ""
+
+msgid "Subnets"
+msgstr ""
+
+msgid "Linked nodes"
+msgstr ""

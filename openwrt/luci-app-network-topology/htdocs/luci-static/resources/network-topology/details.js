@@ -28,8 +28,25 @@ function nodeInfo(n, age) {
 			[_('Active traffic flow'), _('Internet → WAN → Active router → LAN → AP')],
 			[_('Active router'), d.active_router],
 			[_('Active uplinks'), d.active_uplinks && d.active_uplinks.length ? d.active_uplinks : _('Offline')],
+			[_('Switches'), d.switches || null],
 			[_('LAN segments'), d.lan_segments],
 			[_('Access points'), d.access_points]
+		]);
+	case 'switch':
+		return facts([
+			[_('Status'), up(d.up)],
+			['IP', d.ips && d.ips.length ? d.ips : null],
+			['MAC', d.mac],
+			[_('Vendor'), d.vendor],
+			[_('Ports'), d.ports > 0
+				? d.attached_count + ' / ' + d.ports + (d.all_ports_filled ? ' (' + _('all occupied') + ')' : '')
+				: d.attached_count],
+			[_('Device filter'), d.strict_members
+				? (d.sealed ? _('Linked devices only (nothing else connected)') : _('Linked devices only (all ports occupied)'))
+				: _('All subnet devices (open ports)')],
+			[_('Upstream'), d.upstream && d.upstream.length ? d.upstream : null],
+			[_('Subnets'), d.subnets && d.subnets.length ? d.subnets : null],
+			[_('Linked nodes'), d.linked_labels && d.linked_labels.length ? d.linked_labels : null]
 		]);
 	case 'uplink':
 		return facts([

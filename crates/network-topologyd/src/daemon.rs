@@ -40,13 +40,14 @@ use crate::types::{
 };
 use crate::ubus::{
     read_rpcd_session_id, MethodArg, MethodSpec, UbusConn, UbusError, UbusIncoming,
-    BLOBMSG_TYPE_ARRAY, BLOBMSG_TYPE_INT64, BLOBMSG_TYPE_STRING, UBUS_STATUS_INVALID_ARGUMENT,
-    UBUS_STATUS_METHOD_NOT_FOUND, UBUS_STATUS_NOT_FOUND, UBUS_STATUS_OK, UBUS_STATUS_UNKNOWN_ERROR,
+    BLOBMSG_TYPE_ARRAY, BLOBMSG_TYPE_INT32, BLOBMSG_TYPE_INT64, BLOBMSG_TYPE_INT8,
+    BLOBMSG_TYPE_STRING, UBUS_STATUS_INVALID_ARGUMENT, UBUS_STATUS_METHOD_NOT_FOUND,
+    UBUS_STATUS_NOT_FOUND, UBUS_STATUS_OK, UBUS_STATUS_UNKNOWN_ERROR,
 };
 use crate::uci::{
     is_valid_device_kind, parse_dhcp_uci, parse_firewall_zones, parse_ha_cluster_uci,
-    parse_wireguard_uci, read_bounded_file, validate_alias, DaemonConfig, HaClusterUci,
-    WireguardPeerUci,
+    parse_wireguard_uci, read_bounded_file, validate_alias, validate_link_target, DaemonConfig,
+    DeviceOverride, HaClusterUci, WireguardPeerUci, MAX_DEVICE_LINKS, MAX_SWITCH_PORTS,
 };
 use crate::wireguard::{
     merge_wireguard_state, query_wireguard_devices, RawWgDevice, WireguardInterfaceView,
@@ -107,6 +108,18 @@ const SET_ALIAS_ARGS: &[MethodArg] = &[
     MethodArg {
         name: "kind",
         blob_type: BLOBMSG_TYPE_STRING,
+    },
+    MethodArg {
+        name: "links",
+        blob_type: BLOBMSG_TYPE_ARRAY,
+    },
+    MethodArg {
+        name: "switch_ports",
+        blob_type: BLOBMSG_TYPE_INT32,
+    },
+    MethodArg {
+        name: "switch_sealed",
+        blob_type: BLOBMSG_TYPE_INT8,
     },
 ];
 
@@ -1702,11 +1715,19 @@ impl Daemon {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
         }
 
+        let Some((links, switch_ports, switch_sealed)) = parse_switch_args(args, mac, &previous)
+        else {
+            return (None, UBUS_STATUS_INVALID_ARGUMENT);
+        };
+
         let prev_entry = self.cfg.devices.get(&mac).cloned();
         let entry = self.cfg.devices.entry(mac).or_default();
         entry.name.clone_from(&name);
         kind.clone_into(&mut entry.kind);
-        if entry.name.is_empty() && entry.kind.is_empty() && !entry.known {
+        entry.links.clone_from(&links);
+        entry.switch_ports = switch_ports;
+        entry.switch_sealed = switch_sealed;
+        if entry.is_empty() {
             self.cfg.devices.remove(&mac);
         }
 
@@ -1732,6 +1753,12 @@ impl Daemon {
         map.insert("mac".to_owned(), Value::from(mac.to_string()));
         map.insert("name".to_owned(), Value::from(name));
         map.insert("kind".to_owned(), Value::from(kind));
+        map.insert(
+            "links".to_owned(),
+            Value::Array(links.into_iter().map(Value::String).collect()),
+        );
+        map.insert("switch_ports".to_owned(), Value::from(switch_ports));
+        map.insert("switch_sealed".to_owned(), Value::Bool(switch_sealed));
         map.insert("version".to_owned(), Value::from(self.cache.version()));
         (Some(map), UBUS_STATUS_OK)
     }
@@ -2753,6 +2780,51 @@ impl Daemon {
             self.scan_state = ScanState::Idle;
         }
     }
+}
+
+fn parse_switch_args(
+    args: &Value,
+    mac: MacAddr,
+    previous: &DeviceOverride,
+) -> Option<(Vec<String>, u16, bool)> {
+    let links: Vec<String> = if let Some(links_val) = args.get("links") {
+        let arr = links_val.as_array()?;
+        if arr.len() > MAX_DEVICE_LINKS {
+            return None;
+        }
+        let own_target = format!("dev:{mac}");
+        let mut set = BTreeSet::new();
+        for item in arr {
+            let s = item.as_str()?;
+            let canon = validate_link_target(s)?;
+            if canon == own_target {
+                return None;
+            }
+            set.insert(canon);
+        }
+        set.into_iter().collect()
+    } else {
+        previous.links.clone()
+    };
+
+    let switch_ports: u16 = if let Some(v) = args.get("switch_ports") {
+        let n = v.as_u64()?;
+        let p = u16::try_from(n).ok()?;
+        if p > MAX_SWITCH_PORTS {
+            return None;
+        }
+        p
+    } else {
+        previous.switch_ports
+    };
+
+    let switch_sealed: bool = if let Some(v) = args.get("switch_sealed") {
+        v.as_bool()?
+    } else {
+        previous.switch_sealed
+    };
+
+    Some((links, switch_ports, switch_sealed))
 }
 
 fn select_cycle_source_ip(

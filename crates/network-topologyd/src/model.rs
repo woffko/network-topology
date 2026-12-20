@@ -199,6 +199,12 @@ pub struct DeviceView {
     pub hostname: String,
     pub kind: String,
     pub known: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_ports: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switch_sealed: bool,
     pub bridge_port: Option<String>,
     pub first_seen: u64,
     pub last_seen: u64,
@@ -1041,6 +1047,18 @@ fn finalize_devices(
         let alias = uci_dev.map(|d| d.name.clone()).unwrap_or_default();
         let kind = uci_dev.map(|d| d.kind.clone()).unwrap_or_default();
         let known = uci_dev.is_some_and(|d| d.known);
+        let own_link = format!("dev:{mac}");
+        let links: Vec<String> = uci_dev
+            .map(|d| {
+                d.links
+                    .iter()
+                    .filter(|l| **l != own_link)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let switch_ports = uci_dev.and_then(|d| (d.switch_ports > 0).then_some(d.switch_ports));
+        let switch_sealed = uci_dev.is_some_and(|d| d.switch_sealed);
 
         let mut addresses: Vec<DeviceAddressView> = accum
             .addresses
@@ -1135,6 +1153,9 @@ fn finalize_devices(
             hostname,
             kind,
             known,
+            links,
+            switch_ports,
+            switch_sealed,
             bridge_port: inputs.netlink.bridge_port_for_mac(mac, None),
             first_seen: ts.first_seen,
             last_seen: ts.last_seen,

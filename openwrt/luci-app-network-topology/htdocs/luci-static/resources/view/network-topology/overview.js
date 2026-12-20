@@ -56,7 +56,7 @@ var callRefresh = rpc.declare({
 var callSetAlias = rpc.declare({
 	object: 'network-topology',
 	method: 'set_alias',
-	params: ['mac', 'name', 'kind'],
+	params: ['mac', 'name', 'kind', 'links', 'switch_ports', 'switch_sealed'],
 	reject: true,
 	expect: {}
 });
@@ -590,6 +590,13 @@ return view.extend({
 		if (!dev.known) {
 			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New')));
 		}
+		if (Array.isArray(dev.links) && dev.links.length > 0) {
+			var swTag = dev.switch_ports > 0
+				? _('Ports: %d/%d').format(dev.links.length, dev.switch_ports)
+				: _('Linked: %d').format(dev.links.length);
+			if (dev.switch_sealed) swTag += ' · ' + _('sealed');
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, swTag));
+		}
 		if (extraIps.length > 0) {
 			var alsoText = extraIps.length <= 2
 				? _('Also: %s').format(extraIps.join(', '))
@@ -738,12 +745,170 @@ return view.extend({
 		const body = E('div', { 'class': 'ntopo-modal-grid' }, [info, warning]);
 		const save = button(_('Save'), () => this.saveDevice(false), 'btn cbi-button-action important');
 		const confirm = button(_('Confirm type'), () => this.saveDevice(true), 'btn nt-confirm');
+
+		// Switch topology configuration block (shown when effective device type is 'switch').
+		const selectedLinks = new Set(Array.isArray(d.links) ? d.links : []);
+		const switchBox = E('div', { 'class': 'nt-switch-cfg' });
+		const portsInput = E('input', {
+			id: 'nt-sw-ports',
+			type: 'number',
+			min: '0',
+			max: '256',
+			step: '1',
+			value: d.switch_ports > 0 ? String(d.switch_ports) : '',
+			placeholder: _('Custom')
+		});
+		const presetBtns = [];
+		const presetRow = E('div', { 'class': 'nt-port-presets' });
+		const sealedCheck = E('input', { id: 'nt-sw-sealed', type: 'checkbox' });
+		sealedCheck.checked = !!d.switch_sealed;
+		const swSummary = E('div', { 'class': 'nt-switch-hint' });
+		const linkSearch = E('input', {
+			type: 'search',
+			'class': 'nt-link-search',
+			placeholder: _('Filter routers, APs, devices...'),
+			'aria-label': _('Filter routers, APs, devices...')
+		});
+		const linkList = E('div', { 'class': 'nt-link-list' });
+		const linkItems = [];
+
+		const syncSwitchUi = () => {
+			const effKind = select.value || d.inferred_kind || '';
+			switchBox.hidden = effKind !== 'switch';
+			const pv = parseInt(portsInput.value, 10);
+			const ports = Number.isInteger(pv) && pv > 0 ? pv : 0;
+			presetBtns.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.ports) === ports)));
+			const count = selectedLinks.size;
+			const strict = sealedCheck.checked || (ports > 0 && count >= ports);
+			const base = ports > 0
+				? _('Ports: %d/%d').format(count, ports)
+				: _('Linked: %d').format(count);
+			const mode = strict
+				? (sealedCheck.checked
+					? _('Linked devices only (nothing else connected)')
+					: _('Linked devices only (all ports occupied)'))
+				: _('All subnet devices (open ports)');
+			swSummary.textContent = base + ' — ' + mode;
+		};
+
+		for (const p of [5, 8, 16, 32, 48]) {
+			const btn = textEl('button', {
+				type: 'button',
+				'class': 'ntopo-chip nt-port-btn',
+				'data-ports': String(p),
+				click: () => {
+					const cur = parseInt(portsInput.value, 10);
+					portsInput.value = cur === p ? '' : String(p);
+					syncSwitchUi();
+				}
+			}, String(p));
+			presetBtns.push(btn);
+			presetRow.appendChild(btn);
+		}
+		presetRow.appendChild(portsInput);
+		portsInput.addEventListener('input', syncSwitchUi);
+		sealedCheck.addEventListener('change', syncSwitchUi);
+		select.addEventListener('change', syncSwitchUi);
+
+		const knownTargets = new Set();
+		const addGroup = (title, entries) => {
+			if (!entries.length) return;
+			const groupEl = E('div', { 'class': 'nt-link-group' }, [textEl('div', { 'class': 'nt-link-group-title' }, title)]);
+			const rows = [];
+			for (const entry of entries) {
+				knownTargets.add(entry.value);
+				const cb = E('input', { type: 'checkbox', value: entry.value });
+				cb.checked = selectedLinks.has(entry.value);
+				cb.addEventListener('change', () => {
+					if (cb.checked) selectedLinks.add(entry.value);
+					else selectedLinks.delete(entry.value);
+					syncSwitchUi();
+				});
+				const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, entry.label)]);
+				rows.push({ el: opt, search: entry.search });
+				groupEl.appendChild(opt);
+			}
+			linkItems.push({ groupEl, rows });
+			linkList.appendChild(groupEl);
+		};
+
+		const routerEntries = (this.model.routerNodes || [])
+			.filter(r => r.raw && r.raw.hostname)
+			.map(r => {
+				const ip = (r.raw.addresses || []).find(a => !a.startsWith('fe80:')) || '';
+				const lbl = r.title + (ip ? ' (' + ip + ')' : '');
+				return { value: 'router:' + r.raw.hostname, label: lbl, search: lbl.toLowerCase() };
+			});
+		addGroup(_('Router / HA'), routerEntries);
+
+		const apEntries = (this.snapshot && this.snapshot.access_points || []).map(ap => {
+			const lbl = [ap.name, ap.model, ap.ip].filter(Boolean).join(' · ');
+			return { value: 'ap:' + ap.id, label: lbl, search: (lbl + ' ' + (ap.mac || '')).toLowerCase() };
+		});
+		addGroup(_('Access points'), apEntries);
+
+		const infraRank = k => ['switch', 'router', 'ap', 'server', 'nas', 'ups', 'kvm', 'printer', 'camera'].includes(k) ? 0 : 1;
+		const devEntries = Array.from(this.model.devices.values())
+			.filter(other => other.mac !== d.mac)
+			.sort((a, b) => {
+				const ra = infraRank(a.kind || a.inferred_kind), rb = infraRank(b.kind || b.inferred_kind);
+				if (ra !== rb) return ra - rb;
+				const na = a.alias || a.hostname || a.mac, nb = b.alias || b.hostname || b.mac;
+				return na.localeCompare(nb) || a.mac.localeCompare(b.mac);
+			})
+			.map(other => {
+				const name = other.alias || other.hostname || other.mac;
+				const ip = (other.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
+				const k = other.kind || other.inferred_kind;
+				const lbl = [name, k && kindLabel(k), ip, other.mac].filter(Boolean).join(' · ');
+				return { value: 'dev:' + other.mac, label: lbl, search: lbl.toLowerCase() };
+			});
+		addGroup(_('Devices'), devEntries);
+
+		const orphanEntries = Array.from(selectedLinks)
+			.filter(t => !knownTargets.has(t))
+			.sort()
+			.map(t => ({ value: t, label: t, search: t.toLowerCase() }));
+		addGroup(_('Saved (offline)'), orphanEntries);
+
+		linkSearch.addEventListener('input', () => {
+			const q = linkSearch.value.trim().toLowerCase();
+			for (const g of linkItems) {
+				let any = false;
+				for (const r of g.rows) {
+					const show = !q || r.search.includes(q);
+					r.el.hidden = !show;
+					if (show) any = true;
+				}
+				g.groupEl.hidden = !any;
+			}
+		});
+
+		const sealedLabel = E('label', { 'class': 'nt-sw-sealed' }, [
+			sealedCheck,
+			textEl('span', {}, _('Nothing else connected'))
+		]);
+		switchBox.append(
+			textEl('label', { for: 'nt-sw-ports' }, _('Switch ports')),
+			presetRow,
+			sealedLabel,
+			swSummary,
+			textEl('label', {}, _('Connected nodes on map')),
+			linkSearch,
+			linkList,
+			textEl('div', { 'class': 'nt-switch-hint' }, _('Subnets are inferred automatically from linked devices and access points.'))
+		);
+
 		if (this.writable) {
 			body.append(textEl('label', { for: 'nt-name' }, _('Display alias')), input,
-				textEl('label', { for: 'nt-kind' }, _('Device type')), select);
+				textEl('label', { for: 'nt-kind' }, _('Device type')), select, switchBox);
 			actions.append(confirm, save);
+			syncSwitchUi();
 		}
-		this.dialog = { mac, input, select, info, warning, close, save, confirm, original: d };
+		this.dialog = {
+			mac, input, select, info, warning, close, save, confirm,
+			portsInput, sealedCheck, selectedLinks, syncSwitchUi, original: d
+		};
 		this.refreshDialog();
 		ui.showModal(textEl('span', {}, this.writable ? _('Edit device') : _('Details')), [body, actions]);
 		if (this.writable) input.focus();
@@ -751,7 +916,10 @@ return view.extend({
 
 	refreshDialog: function () {
 		const state = this.dialog, d = this.model.devices.get(state.mac);
-		const conflict = !d || d.alias !== state.original.alias || d.kind !== state.original.kind;
+		const sameLinks = d && JSON.stringify(d.links || []) === JSON.stringify(state.original.links || []);
+		const conflict = !d || d.alias !== state.original.alias || d.kind !== state.original.kind ||
+			!sameLinks || (d.switch_ports || 0) !== (state.original.switch_ports || 0) ||
+			!!d.switch_sealed !== !!state.original.switch_sealed;
 		state.warning.textContent = conflict ? _('Device changed or disappeared. Reopen to edit.') : '';
 		state.save.disabled = conflict;
 		state.confirm.hidden = conflict || !d.inferred_kind || !!d.kind || !kinds.has(d.inferred_kind);
@@ -768,10 +936,36 @@ return view.extend({
 			state.warning.textContent = _('Use up to 40 characters without control characters.');
 			return;
 		}
+		const effKind = kind || d.inferred_kind || '';
+		let linksArg, portsArg, sealedArg;
+		if (effKind === 'switch') {
+			const rawPorts = state.portsInput.value.trim();
+			let ports = 0;
+			if (rawPorts !== '') {
+				if (!/^\d+$/.test(rawPorts)) {
+					state.warning.textContent = _('Switch ports must be a number from 0 to 256.');
+					return;
+				}
+				ports = Number(rawPorts);
+				if (!Number.isInteger(ports) || ports < 0 || ports > 256) {
+					state.warning.textContent = _('Switch ports must be a number from 0 to 256.');
+					return;
+				}
+			}
+			linksArg = Array.from(state.selectedLinks).sort();
+			portsArg = ports;
+			sealedArg = !!state.sealedCheck.checked;
+		} else if ((d.links && d.links.length) || d.switch_ports || d.switch_sealed) {
+			linksArg = [];
+			portsArg = 0;
+			sealedArg = false;
+		}
 		this.busy = true;
 		++this.generation;
 		try {
-			const result = await callSetAlias(state.mac, name, kind);
+			const result = linksArg !== undefined
+				? await callSetAlias(state.mac, name, kind, linksArg, portsArg, sealedArg)
+				: await callSetAlias(state.mac, name, kind);
 			if (!result.ok || result.mac !== state.mac) throw new Error(_('Request failed'));
 			this.busy = false;
 			state.close();

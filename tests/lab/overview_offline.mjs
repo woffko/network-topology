@@ -110,7 +110,11 @@ try {
 			if (method==='set_alias') {
 				if (window.failSave) throw new Error('Rejected');
 				const d=devices.find(d=>d.mac===args[0]);
-				d.alias=args[1]; d.kind=args[2]; snap.version++;
+				d.alias=args[1]; d.kind=args[2];
+				if (args[3] !== undefined) d.links = args[3];
+				if (args[4] !== undefined) d.switch_ports = args[4] || undefined;
+				if (args[5] !== undefined) d.switch_sealed = !!args[5];
+				snap.version++;
 				return {ok:true,mac:d.mac};
 			}
 			calls.push(args[0]);
@@ -227,6 +231,55 @@ try {
 	await page.locator('.modal').getByText('Save',{exact:true}).click();
 	await page.waitForFunction(()=>document.querySelectorAll('.ntopo-dev-name')[0].textContent==='Printer');
 	assert.equal(await rows.getByText('Printer',{exact:true}).count(),2);
+	// Switch wiring, port presets/custom count, "Nothing else connected" toggle, derived subnet routing, and flow animation:
+	const swRow = page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"]');
+	await swRow.getByText('Edit', { exact: true }).click();
+	assert.equal(await page.locator('.nt-switch-cfg').isVisible(), false);
+	await page.locator('#nt-kind').selectOption('switch');
+	assert.equal(await page.locator('.nt-switch-cfg').isVisible(), true);
+	await page.locator('.nt-port-btn[data-ports="8"]').click();
+	assert.equal(await page.locator('#nt-sw-ports').inputValue(), '8');
+	await page.locator('#nt-sw-ports').fill('3');
+	await page.locator('.nt-link-list input[value="router:Gateway"]').check();
+	await page.locator('.nt-link-list input[value="ap:ap-1"]').check();
+	await page.locator('.nt-link-list input[value="dev:02:00:00:00:00:04"]').check();
+	await page.locator('.modal').getByText('Save', { exact: true }).click();
+	await page.waitForSelector('[data-type=switch]');
+	// Derived subnet s0 routes through the switch instead of directly from router.
+	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
+	assert.equal(await page.locator('.nt-link[data-from=\'["router","local"]\'][data-to=\'["segment","s0"]\']').count(), 0);
+	// 3/3 ports occupied -> clicking switch shows ONLY linked devices (+ switch itself = 3 devices).
+	await page.locator('[data-type=switch]').click();
+	assert.equal(await rows.count(), 3);
+	assert.ok((await page.locator('#nt-details').textContent()).includes('all ports occupied'));
+	await page.locator('[data-type=switch]').press('Escape');
+	// Change switch ports to 8 (open ports, not sealed) -> clicking switch shows ALL devices in derived subnet s0 (52 devices = 53 rows across dual-segment Printer).
+	await swRow.getByText('Edit', { exact: true }).click();
+	await page.locator('.nt-port-btn[data-ports="8"]').click();
+	await page.locator('.modal').getByText('Save', { exact: true }).click();
+	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('3/8'));
+	await page.locator('[data-type=switch]').click();
+	assert.equal(await rows.count(), 53);
+	assert.ok((await page.locator('#nt-details').textContent()).includes('All subnet devices'));
+	await page.locator('[data-type=switch]').press('Escape');
+	// Check "Nothing else connected" (still 3/8) -> clicking switch restricts back to ONLY linked devices (3).
+	await swRow.getByText('Edit', { exact: true }).click();
+	await page.locator('#nt-sw-sealed').check();
+	await page.locator('.modal').getByText('Save', { exact: true }).click();
+	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('sealed'));
+	await page.locator('[data-type=switch]').click();
+	assert.equal(await rows.count(), 3);
+	assert.ok((await page.locator('#nt-details').textContent()).includes('nothing else connected'));
+	// Clicking Internet flows through the wired switch too.
+	await inet.click();
+	assert.equal(await page.locator('[data-type=switch].nt-flow-node').count(), 1);
+	assert.ok((await page.locator('#nt-details').textContent()).includes('Switches'));
+	await inet.press('Escape');
+	// Restore device kind away from switch -> clears switch links and removes switch tier cleanly.
+	await swRow.getByText('Edit', { exact: true }).click();
+	await page.locator('#nt-kind').selectOption('');
+	await page.locator('.modal').getByText('Save', { exact: true }).click();
+	await page.waitForFunction(() => !document.querySelector('[data-type=switch]'));
 	await page.evaluate(()=>app.ackDevices(Array.from({length:500},(_,i)=>String(i))));
 	assert.deepEqual(await page.evaluate(()=>batches),[256,244]);
 	for (const width of [360,390,400,768,1280]) {

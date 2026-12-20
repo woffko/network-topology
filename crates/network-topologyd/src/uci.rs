@@ -19,6 +19,15 @@ const MAX_UCI_FILE_BYTES: u64 = 1024 * 1024;
 /// Maximum alias length in Unicode scalar values.
 pub const MAX_ALIAS_CHARS: usize = 40;
 
+/// Maximum number of manual topology links per device (`list link_to`).
+pub const MAX_DEVICE_LINKS: usize = 256;
+
+/// Maximum configurable switch port count (`option switch_ports`).
+pub const MAX_SWITCH_PORTS: u16 = 256;
+
+/// Maximum length (in Unicode scalar values) of a `router:` or `ap:` link target suffix.
+const MAX_LINK_TARGET_CHARS: usize = 96;
+
 /// Fixed allowlist of device kinds accepted by `set_alias` and UCI `config device`.
 pub const ALLOWED_DEVICE_KINDS: [&str; 19] = [
     "unknown",
@@ -59,6 +68,36 @@ pub fn validate_alias(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+/// Validate and canonicalize one manual switch link target (`router:<name>`,
+/// `ap:<id>`, or `dev:<mac>`). Rejects control characters, empty/oversized IDs,
+/// and non-unicast MAC addresses.
+#[must_use]
+pub fn validate_link_target(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("dev:") {
+        let mac = MacAddr::parse(rest.trim()).filter(|m| m.is_usable_unicast())?;
+        return Some(format!("dev:{mac}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("router:") {
+        let name = rest.trim();
+        if name.is_empty() || name.chars().count() > MAX_LINK_TARGET_CHARS {
+            return None;
+        }
+        return Some(format!("router:{name}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("ap:") {
+        let id = rest.trim();
+        if id.is_empty() || id.chars().count() > MAX_LINK_TARGET_CHARS {
+            return None;
+        }
+        return Some(format!("ap:{id}"));
+    }
+    None
 }
 
 /// One parsed UCI section (`config <stype> ['<name>']`).
@@ -260,6 +299,21 @@ pub struct DeviceOverride {
     pub name: String,
     pub kind: String,
     pub known: bool,
+    pub links: Vec<String>,
+    pub switch_ports: u16,
+    pub switch_sealed: bool,
+}
+
+impl DeviceOverride {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.kind.is_empty()
+            && !self.known
+            && self.links.is_empty()
+            && self.switch_ports == 0
+            && !self.switch_sealed
+    }
 }
 
 impl Default for DaemonConfig {
@@ -356,6 +410,9 @@ impl DaemonConfig {
                 "name",
                 "kind",
                 "known",
+                "link_to",
+                "switch_ports",
+                "switch_sealed",
             ],
         );
         for sec in sections {
@@ -461,8 +518,39 @@ impl DaemonConfig {
             .options
             .get("known")
             .is_some_and(|s| parse_uci_bool(s, false));
-        self.devices
-            .insert(mac, DeviceOverride { name, kind, known });
+        let mut link_set = BTreeSet::new();
+        let own_target = format!("dev:{mac}");
+        for raw in sec.multi_values("link_to", false) {
+            if link_set.len() >= MAX_DEVICE_LINKS {
+                break;
+            }
+            if let Some(canon) = validate_link_target(&raw) {
+                if canon != own_target {
+                    link_set.insert(canon);
+                }
+            }
+        }
+        let links: Vec<String> = link_set.into_iter().collect();
+        let switch_ports = sec
+            .options
+            .get("switch_ports")
+            .and_then(|s| s.parse::<u16>().ok())
+            .map_or(0, |v| v.min(MAX_SWITCH_PORTS));
+        let switch_sealed = sec
+            .options
+            .get("switch_sealed")
+            .is_some_and(|s| parse_uci_bool(s, false));
+        self.devices.insert(
+            mac,
+            DeviceOverride {
+                name,
+                kind,
+                known,
+                links,
+                switch_ports,
+                switch_sealed,
+            },
+        );
     }
 
     /// Render canonical UCI representation of `/etc/config/network-topology`.
@@ -520,7 +608,7 @@ impl DaemonConfig {
         }
 
         for (mac, dev) in &self.devices {
-            if dev.name.is_empty() && dev.kind.is_empty() && !dev.known {
+            if dev.is_empty() {
                 continue;
             }
             out.push('\n');
@@ -534,6 +622,21 @@ impl DaemonConfig {
             }
             if dev.known {
                 out.push_str("\toption known '1'\n");
+            }
+            if dev.switch_ports > 0 {
+                let _ = writeln!(
+                    out,
+                    "\toption switch_ports '{}'",
+                    dev.switch_ports.min(MAX_SWITCH_PORTS)
+                );
+            }
+            if dev.switch_sealed {
+                out.push_str("\toption switch_sealed '1'\n");
+            }
+            for link in &dev.links {
+                if let Some(canon) = validate_link_target(link) {
+                    let _ = writeln!(out, "\tlist link_to '{}'", escape_uci_single(&canon));
+                }
             }
         }
         out
@@ -1223,5 +1326,45 @@ config peer
             b"updated-via-ha"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn device_link_to_validates_canonicalizes_and_roundtrips() {
+        let sw_mac = MacAddr::parse("02:00:00:00:00:50").unwrap();
+        let raw = r"
+config global 'main'
+	option enabled '1'
+
+config device 'd_020000000050'
+	option mac '02:00:00:00:00:50'
+	option name 'Core Switch'
+	option kind 'switch'
+	option known '1'
+	option switch_ports '8'
+	option switch_sealed '1'
+	list link_to 'router:router-primary'
+	list link_to 'ap:apcontroller:ap1'
+	list link_to 'dev:02:00:00:00:00:1A'
+	list link_to 'dev:02:00:00:00:00:50'
+	list link_to 'dev:ff:ff:ff:ff:ff:ff'
+	list link_to 'invalid:foo'
+	list link_to 'router:router-primary'
+";
+        let cfg = DaemonConfig::parse_uci(raw);
+        let dev = &cfg.devices[&sw_mac];
+        assert_eq!(
+            dev.links,
+            vec![
+                "ap:apcontroller:ap1".to_owned(),
+                "dev:02:00:00:00:00:1a".to_owned(),
+                "router:router-primary".to_owned(),
+            ]
+        );
+        let reparsed = DaemonConfig::parse_uci(&cfg.render_uci());
+        assert_eq!(reparsed.devices[&sw_mac], *dev);
+        assert_eq!(dev.switch_ports, 8);
+        assert!(dev.switch_sealed);
+        assert!(validate_link_target("router:bad\nline").is_none());
+        assert!(validate_link_target("dev:00:00:00:00:00:00").is_none());
     }
 }

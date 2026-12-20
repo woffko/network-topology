@@ -155,8 +155,9 @@ function build(snap) {
 	const wanAddresses = new Map();
 	const interfaces = new Map(snap.segments.filter(s => s.is_wan).map(s => [s.id, s.interface]));
 
-	// Tiers top-to-bottom: 0 = WAN uplinks, 1 = HA Router nodes, 2 = LAN segments & WireGuard, 3 = AP & LLDP.
-	const columns = [[], [], [], []];
+	// Tiers top-to-bottom: 0 = WAN uplinks, 1 = HA Router nodes, 2 = Switches (when linked),
+	// 3 = LAN segments & WireGuard, 4 = AP & LLDP.
+	const columns = [[], [], [], [], []];
 
 	for (const d of snap.devices) {
 		const addresses = d.addresses || [];
@@ -284,19 +285,20 @@ function build(snap) {
 		}
 	}
 
-	// Tier 2: LAN segments + WireGuard tunnels.
-	// A dedicated HA peer-sync subnet (contains an HA peer IP and carries 0 LAN endpoints)
-	// is promoted to sit directly above the HA VRRP connector between MASTER and BACKUP.
+	// Tier 2 (optional): Switches with manual topology links (`list link_to`).
+	// Placed between Router/HA and LAN & VPN; subnets are inferred from linked devices & APs.
 	const peerIps = routerNodes
 		.filter(r => !r.raw.is_local)
 		.flatMap(r => r.raw.addresses || []);
 	const haSyncNodes = [];
+	const regularSegments = [];
+	const regularLanIds = new Set();
 	for (const s of segments) {
 		const members = bySegment.get(s.id) || new Set();
-		const tone = s.oper_up === false ? 'warn' : (s.oper_up === true ? 'ok' : 'neutral');
 		const isHaSync = routerNodes.length >= 2 && members.size === 0 &&
 			peerIps.some(ip => cidrContainsIp(s.cidr, ip));
 		if (isHaSync) {
+			const tone = s.oper_up === false ? 'warn' : (s.oper_up === true ? 'ok' : 'neutral');
 			const n = {
 				type: 'segment', id: s.id, raw: s, title: s.cidr,
 				lines: [join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null])].filter(Boolean),
@@ -304,20 +306,271 @@ function build(snap) {
 			};
 			nodes.set(n.key, n);
 			haSyncNodes.push(n);
-			continue;
+		} else {
+			regularSegments.push(s);
+			regularLanIds.add(s.id);
 		}
-		const node = add(2, 'segment', s.id, s, s.cidr, [
+	}
+
+	const apById = new Map((snap.access_points || []).map(a => [a.id, a]));
+	const wiredSwitches = Array.from(devices.values())
+		.filter(d => (d.kind || d.inferred_kind) === 'switch' && Array.isArray(d.links) && d.links.length > 0)
+		.sort((a, b) => (a.alias || a.hostname || a.mac).localeCompare(b.alias || b.hostname || b.mac) || a.mac.localeCompare(b.mac));
+	const switchRecs = new Map();
+	for (const d of wiredSwitches) {
+		switchRecs.set(d.mac.toLowerCase(), {
+			dev: d,
+			linkedRouters: [],
+			linkedSwitchMacs: [],
+			linkedApIds: [],
+			directDeviceMacs: new Set(),
+			directSegIds: new Set(),
+			linkedLabels: [],
+			parentSwitch: null,
+			childSwitches: [],
+			depth: -1
+		});
+	}
+
+	const segById = new Map(regularSegments.map(s => [s.id, s]));
+	const routedViaSwitch = new Set();
+	const apLinkedViaSwitch = new Map();
+
+	for (const rec of switchRecs.values()) {
+		const d = rec.dev;
+		const seenRouterKeys = new Set();
+		for (const target of d.links || []) {
+			if (target.startsWith('router:')) {
+				const rName = target.slice(7).toLowerCase();
+				const matched = routerNodes.filter(r =>
+					(r.raw.hostname || '').toLowerCase() === rName ||
+					(routerNodes.length === 1 && r.raw.is_local && rName === 'local'));
+				for (const r of matched) {
+					if (!seenRouterKeys.has(r.key)) {
+						seenRouterKeys.add(r.key);
+						rec.linkedRouters.push(r);
+					}
+				}
+				if (!matched.length)
+					rec.linkedLabels.push(target.slice(7));
+			} else if (target.startsWith('ap:')) {
+				const apId = target.slice(3);
+				if (!rec.linkedApIds.includes(apId))
+					rec.linkedApIds.push(apId);
+				const ap = apById.get(apId);
+				if (ap) {
+					rec.linkedLabels.push(join([ap.name, ap.ip]));
+					const cands = byIp.get(ap.ip);
+					const owner = cands && cands.size === 1 ? devices.get(cands.values().next().value) : null;
+					if (owner) {
+						rec.directDeviceMacs.add(owner.mac);
+						for (const a of owner.addresses || [])
+							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
+					}
+					if (ap.ip) {
+						for (const s of regularSegments)
+							if (cidrContainsIp(s.cidr, ap.ip)) rec.directSegIds.add(s.id);
+					}
+				} else {
+					rec.linkedLabels.push(apId);
+				}
+			} else if (target.startsWith('dev:')) {
+				const mac = target.slice(4).toLowerCase();
+				if (mac === d.mac.toLowerCase()) continue;
+				if (switchRecs.has(mac)) {
+					if (!rec.linkedSwitchMacs.includes(mac))
+						rec.linkedSwitchMacs.push(mac);
+					const peerSw = switchRecs.get(mac).dev;
+					rec.linkedLabels.push(peerSw.alias || peerSw.hostname || peerSw.mac);
+				} else {
+					const ld = devices.get(mac);
+					if (ld) {
+						rec.directDeviceMacs.add(ld.mac);
+						const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
+						rec.linkedLabels.push(join([ld.alias || ld.hostname || ld.mac, firstIp && firstIp.ip]));
+						for (const a of ld.addresses || [])
+							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
+					} else {
+						rec.linkedLabels.push(mac);
+					}
+				}
+			}
+		}
+	}
+
+	// Symmetrize switch-to-switch links so BFS finds parent -> child regardless of which switch saved the link.
+	for (const rec of switchRecs.values()) {
+		const selfMac = rec.dev.mac.toLowerCase();
+		for (const nextMac of rec.linkedSwitchMacs) {
+			const other = switchRecs.get(nextMac);
+			if (other && !other.linkedSwitchMacs.includes(selfMac))
+				other.linkedSwitchMacs.push(selfMac);
+		}
+	}
+
+	// Assign switch hierarchy depths (depth 0 = router-attached, depth 1+ = daisy-chained).
+	const swQueue = [];
+	for (const rec of switchRecs.values()) {
+		if (rec.linkedRouters.length > 0) {
+			rec.depth = 0;
+			swQueue.push(rec);
+		}
+	}
+	for (let qi = 0; qi < swQueue.length; qi++) {
+		const cur = swQueue[qi];
+		for (const nextMac of cur.linkedSwitchMacs) {
+			const child = switchRecs.get(nextMac);
+			if (child && child.depth < 0) {
+				child.depth = cur.depth + 1;
+				child.parentSwitch = cur;
+				cur.childSwitches.push(child);
+				swQueue.push(child);
+			}
+		}
+	}
+	for (const rec of switchRecs.values()) {
+		if (rec.depth < 0) {
+			rec.depth = 0;
+			swQueue.push(rec);
+			for (let qi = swQueue.length - 1; qi < swQueue.length; qi++) {
+				const cur = swQueue[qi];
+				for (const nextMac of cur.linkedSwitchMacs) {
+					const child = switchRecs.get(nextMac);
+					if (child && child.depth < 0) {
+						child.depth = cur.depth + 1;
+						child.parentSwitch = cur;
+						cur.childSwitches.push(child);
+						swQueue.push(child);
+					}
+				}
+			}
+		}
+	}
+
+	function collectDerivedSegments(rec, visited) {
+		const out = new Set(rec.directSegIds);
+		visited.add(rec.dev.mac);
+		for (const ch of rec.childSwitches) {
+			if (!visited.has(ch.dev.mac)) {
+				for (const sid of collectDerivedSegments(ch, visited))
+					out.add(sid);
+			}
+		}
+		return out;
+	}
+
+	// Build Switch nodes in Tier 2.
+	const switchList = Array.from(switchRecs.values()).sort((a, b) => a.depth - b.depth);
+	for (const rec of switchList) {
+		const d = rec.dev;
+		rec.derivedSegIds = collectDerivedSegments(rec, new Set());
+		const childOwnedSegs = new Set();
+		for (const ch of rec.childSwitches)
+			for (const sid of collectDerivedSegments(ch, new Set()))
+				childOwnedSegs.add(sid);
+		rec.edgeSegIds = new Set(Array.from(rec.directSegIds).filter(sid => !childOwnedSegs.has(sid)));
+
+		const attachedCount = (d.links || []).length;
+		const ports = Number(d.switch_ports) || 0;
+		const sealed = !!d.switch_sealed;
+		const allPortsFilled = ports > 0 && attachedCount >= ports;
+		const strictMembers = sealed || allPortsFilled;
+
+		const members = new Set([d.mac]);
+		for (const mac of rec.directDeviceMacs) members.add(mac);
+		for (const ch of rec.childSwitches) members.add(ch.dev.mac);
+		if (!strictMembers) {
+			for (const sid of rec.derivedSegIds) {
+				const segMembers = bySegment.get(sid);
+				if (segMembers)
+					for (const mac of segMembers) members.add(mac);
+			}
+		}
+
+		const nonLlIps = (d.addresses || []).map(a => a.ip).filter(ip => !ip.startsWith('fe80:'));
+		const isOnline = (d.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok);
+		const up = isOnline ? true : null;
+		const tone = isOnline ? 'ok' : 'neutral';
+		const rawName = d.alias || d.hostname || d.mac;
+		const title = /switch|коммутатор|свитч/i.test(rawName) ? rawName : rawName + ' · ' + _('Switch');
+		const portLine = ports > 0
+			? join([_('Ports: %d/%d').format(attachedCount, ports), strictMembers ? (sealed ? _('sealed') : _('full')) : null])
+			: join([_('Linked: %d').format(attachedCount), sealed ? _('sealed') : null]);
+		const countLine = rec.derivedSegIds.size
+			? join([_('%d subnets').format(rec.derivedSegIds.size), _('%d devices').format(members.size)])
+			: _('%d devices').format(members.size);
+
+		const onActivePath = rec.linkedRouters.length > 0
+			? rec.linkedRouters.some(r => r.isPrimary)
+			: (rec.parentSwitch ? !!rec.parentSwitch.onActivePath : !!primaryRouter);
+		rec.onActivePath = onActivePath;
+
+		const upstreamLabels = rec.linkedRouters.length > 0
+			? rec.linkedRouters.map(r => r.title)
+			: (rec.parentSwitch ? [rec.parentSwitch.node.title] : []);
+		const subnetLabels = Array.from(rec.derivedSegIds)
+			.map(sid => segById.get(sid) ? segById.get(sid).cidr : sid)
+			.sort();
+
+		const node = add(2, 'switch', d.mac, {
+			mac: d.mac,
+			ips: nonLlIps,
+			vendor: d.vendor,
+			up,
+			ports,
+			attached_count: attachedCount,
+			sealed,
+			all_ports_filled: allPortsFilled,
+			strict_members: strictMembers,
+			upstream: upstreamLabels,
+			subnets: subnetLabels,
+			linked_labels: rec.linkedLabels
+		}, title, [
+			join([nonLlIps[0], d.vendor]),
+			portLine,
+			countLine
+		], members, up, tone);
+		node._depth = rec.depth;
+		node.onFlowPath = !!(onActivePath && up !== false);
+		rec.node = node;
+
+		if (rec.linkedRouters.length > 0) {
+			for (const r of rec.linkedRouters)
+				edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
+		} else if (rec.parentSwitch && rec.parentSwitch.node) {
+			edges.push({ from: rec.parentSwitch.node.key, to: node.key, kind: rec.parentSwitch.onActivePath ? 'active' : 'ok' });
+		} else if (primaryRouter) {
+			edges.push({ from: primaryRouter.key, to: node.key, kind: 'inferred' });
+		}
+
+		for (const sid of rec.edgeSegIds) {
+			routedViaSwitch.add(sid);
+			edges.push({ from: node.key, to: key('segment', sid), kind: onActivePath ? 'active' : 'ok' });
+		}
+		for (const apId of rec.linkedApIds) {
+			if (!apLinkedViaSwitch.has(apId))
+				apLinkedViaSwitch.set(apId, rec);
+		}
+	}
+
+	// Tier 3: LAN segments + WireGuard tunnels.
+	for (const s of regularSegments) {
+		const members = bySegment.get(s.id) || new Set();
+		const tone = s.oper_up === false ? 'warn' : (s.oper_up === true ? 'ok' : 'neutral');
+		const node = add(3, 'segment', s.id, s, s.cidr, [
 			join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]),
 			join([status(s.oper_up), _('%d devices').format(members.size)])
 		], members, s.oper_up, tone);
-		for (const r of routerNodes)
-			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
+		if (!routedViaSwitch.has(s.id)) {
+			for (const r of routerNodes)
+				edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
+		}
 	}
 
 	for (const wg of snap.wireguard || []) {
 		const activePeers = (wg.peers || []).filter(p => p.active).length;
 		const wgTone = wg.runtime_available === true && activePeers > 0 ? 'ok' : 'neutral';
-		const node = add(2, 'wireguard', wg.interface, wg, 'WireGuard · ' + wg.interface, [
+		const node = add(3, 'wireguard', wg.interface, wg, 'WireGuard · ' + wg.interface, [
 			wg.runtime_available === true
 				? _('%d/%d active').format(activePeers, wg.peers.length)
 				: _('Peers %d').format(wg.peers.length),
@@ -327,11 +580,11 @@ function build(snap) {
 			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
 	}
 
-	// Tier 3: Access points (every AP individually) + LLDP neighbors.
+	// Tier 4: Access points (every AP individually) + LLDP neighbors.
 	for (const ap of snap.access_points || []) {
 		const members = byAp.get(ap.id) || new Set();
 		const bands = radios(ap, Array.from(members, m => devices.get(m)));
-		const n = add(3, 'access_point', ap.id, ap, ap.name, [
+		const n = add(4, 'access_point', ap.id, ap, ap.name, [
 			join([status(ap.online), _('%d Wi-Fi').format(members.size)]),
 			join([ap.model, ap.ip]), ...bands
 		], members, ap.online, ap.online === false ? 'warn' : 'ok');
@@ -354,6 +607,11 @@ function build(snap) {
 				linked = true;
 			}
 		}
+		if (!linked && apLinkedViaSwitch.has(ap.id)) {
+			const swRec = apLinkedViaSwitch.get(ap.id);
+			edges.push({ from: swRec.node.key, to: n.key, kind: swRec.onActivePath ? 'active' : 'ok' });
+			linked = true;
+		}
 		if (!linked) {
 			n.unlinked = true;
 			n.lines.push(_('Connection unknown'));
@@ -366,7 +624,7 @@ function build(snap) {
 	for (const n of snap.lldp_neighbors || []) {
 		const id = [n.local_interface, n.chassis_id, n.port_id];
 		const members = devices.has(n.chassis_mac) ? new Set([n.chassis_mac]) : null;
-		const node = add(3, 'lldp', id, n, n.sys_name || n.chassis_id,
+		const node = add(4, 'lldp', id, n, n.sys_name || n.chassis_id,
 			['LLDP · ' + n.local_interface + ' → ' + n.port_id, n.port_desc], members, true, 'neutral');
 		const ports = segments.filter(s => s.device === n.local_interface || (s.bridge_ports || []).includes(n.local_interface));
 		if (ports.length === 1)
@@ -380,14 +638,15 @@ function build(snap) {
 		for (const u of uplinkNodes)
 			u.onFlowPath = routerNodes.length ? !!u.activeOnMaster : !!u.activeLocal;
 		if (primaryRouter) primaryRouter.onFlowPath = true;
-		for (const n of columns[2])
-			n.onFlowPath = (n.type === 'segment' && n.up !== false) || (n.type === 'wireguard' && n.tone === 'ok');
 		for (const n of columns[3])
+			n.onFlowPath = (n.type === 'segment' && n.up !== false) || (n.type === 'wireguard' && n.tone === 'ok');
+		for (const n of columns[4])
 			n.onFlowPath = (n.type === 'access_point' || n.type === 'lldp') && n.up !== false;
 
 		const activeUplinks = uplinkNodes.filter(u => u.onFlowPath);
-		const activeSegments = columns[2].filter(n => n.type === 'segment' && n.onFlowPath);
-		const onlineAps = columns[3].filter(n => n.type === 'access_point' && n.onFlowPath);
+		const activeSwitches = columns[2].filter(n => n.onFlowPath);
+		const activeSegments = columns[3].filter(n => n.type === 'segment' && n.onFlowPath);
+		const onlineAps = columns[4].filter(n => n.type === 'access_point' && n.onFlowPath);
 		nodes.set(internetKey, {
 			type: 'internet',
 			id: 'flow',
@@ -401,6 +660,7 @@ function build(snap) {
 			raw: {
 				active_router: primaryRouter ? primaryRouter.title : null,
 				active_uplinks: activeUplinks.map(u => u.title),
+				switches: activeSwitches.length,
 				lan_segments: activeSegments.length,
 				access_points: onlineAps.length
 			}
@@ -467,7 +727,7 @@ function chunk(items, maxPerRow) {
 }
 
 function render(root, model, selected, select, width) {
-	const labels = [_('WAN uplinks'), _('Router / HA'), _('LAN & VPN'), _('AP and LLDP')];
+	const labels = [_('WAN uplinks'), _('Router / HA'), _('Switches'), _('LAN & VPN'), _('AP and LLDP')];
 	const scrollTop = root.scrollTop;
 	const old = root.contains(document.activeElement) && document.activeElement.dataset.ntKey;
 	const mobile = width < 750;
@@ -629,8 +889,24 @@ function render(root, model, selected, select, width) {
 		boxes.appendChild(label);
 
 		const isRouterTier = tier === 1;
+		const isSwitchTier = tier === 2;
 		const gapX = isRouterTier ? routerGapX : cardGapX;
-		const rows = isRouterTier ? [items] : chunk(items, maxCols);
+		let rows;
+		if (isRouterTier) {
+			rows = [items];
+		} else if (isSwitchTier) {
+			const byDepth = new Map();
+			for (const item of items) {
+				const dp = item._depth || 0;
+				if (!byDepth.has(dp)) byDepth.set(dp, []);
+				byDepth.get(dp).push(item);
+			}
+			rows = [];
+			for (const dp of Array.from(byDepth.keys()).sort((a, b) => a - b))
+				rows.push(...chunk(byDepth.get(dp), maxCols));
+		} else {
+			rows = chunk(items, maxCols);
+		}
 
 		rows.forEach((row, rIdx) => {
 			const count = row.length;
