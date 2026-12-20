@@ -2,6 +2,18 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r11] - 2026-12-20
+
+### Reliable Switch Online State, HTTP/HTTPS Web UI Links, and Opaque SVG Cards
+- **Fixed intermittent gray/offline switch state (`netlink.rs`, `probe.rs`, `daemon.rs`)**:
+  - Excluded `NeighState::Stale` from `is_probe_fresh()` (only kernel-verified `Reachable` / `Permanent` entries skip active ARP), because Linux retains stale neighbor entries for offline hosts and timestamps pre-existing stale entries at daemon startup.
+  - Credited skipped `Reachable` / `Permanent` LAN neighbors into `arp_seen` and the rate-limited ICMP reachability queue at scan start, and extended `arp_seen` retention to `interval_sec + 300 s` so live switches and devices never blink gray when Linux ages `REACHABLE -> STALE` or while the next periodic scan is running.
+- **HTTP (80) & HTTPS (443) web UI detection and clickable links (`fingerprint.rs`, `model.rs`, `ha_sync.rs`, `graph.js`, `details.js`, `overview.js`, `topology.css`, `po/ru`)**:
+  - Added `http_ok` and `https_ok` flags to `HostFingerprint` (validated strictly via HTTP status lines `HTTP/x.y NNN` and TLS Handshake/Alert records), upgraded the TLS 1.2 `ClientHello` with standard ECDHE/signature extensions (`supported_groups`, `ec_point_formats`, `signature_algorithms`) for compatibility with OpenWrt `uhttpd`/`mbedTLS` and switches whose certs lack a `CN=`, merged fingerprints across multi-IP devices, and replicated `http_ok`/`https_ok` via HA sync.
+  - Added clickable `HTTPS ↗` / `HTTP ↗` links (constructed strictly from validated IPv4 addresses with `target="_blank" rel="noopener noreferrer"`) directly on SVG and mobile diagram cards (routers, switches, APs, LLDP), inside `#nt-details`, and on every device tile below the diagram.
+- **Opaque SVG diagram cards (`topology.css`)**:
+  - Replaced semi-transparent `rgba(...)` card fills on active green/red SVG nodes with opaque `color-mix(..., var(--nt-panel))` (`--nt-ok-card`, `--nt-warn-card`) so animated traffic flow lines and tier-spanning wires remain strictly behind cards.
+
 ## [0.1.0-r10] (LuCI) - 2026-12-20
 
 - **Multi-port switch assignments for all device types (`overview.js`)**:

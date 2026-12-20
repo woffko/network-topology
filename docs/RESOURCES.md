@@ -153,6 +153,16 @@ Measured with `tests/lab/run_benchmark.py --with-goal2-sources --idle-seconds 30
 | `luci-i18n-network-topology-ru-26.354.54416~f29d9d0.apk` | `noarch` (`all`) | — | `8,456 B` | `f79e884474ae86073e2fab93ba4baf1e74e7a145257f8888441b7ce2a1ff555d` | Installed + `msgfmt` 288/288 verified |
 | `luci-app-network-topology-0.1.0-r10.apk` | `noarch` (`all`) | — | `36,919 B` | `40bf759eed19cc4f06cccc82013abe43318f58c8829b05148acd33f7bd0fa9d0` | Offline Playwright + live HA UI: `ok` |
 
+## Release `0.1.0-r11` Packages (OpenWrt 25.12.6, Commit `cfd7c17`)
+
+| Package | Target / Arch | Installed Stripped Binary (`sstrip -z`) | `.apk` Size | SHA-256 | Verification |
+|---|---|---:|---:|---|---|
+| `network-topology-0.1.0-r11.apk` | `x86/64` (`x86_64`) | `1,392,696 B` (`1.33 MiB`) | `686,967 B` | `302024600502326bfecde2788cee8ea0bc05102494140d30fcf2a4b2be39c1ac` | Native `--self-test` + QEMU labs: `ok` |
+| `network-topology-0.1.0-r11.apk` | `mediatek/filogic` (`aarch64_cortex-a53`) | `1,118,248 B` (`1.07 MiB`) | `656,527 B` | `b41dbadbda51b96e1ec8c0756b4879975dc5625d65aeb8faafb403c711b6e12f` | `qemu-aarch64-static --self-test`: `ok` |
+| `network-topology-0.1.0-r11.apk` | `ramips/mt7621` (`mipsel_24kc`) | `1,641,676 B` (`1.57 MiB`) | `738,314 B` | `cdec6c1191bae07b86572c246ea74015e35e301865d562ac64ef32820c2518d8` | `qemu-mipsel-static --self-test`: `ok` |
+| `luci-app-network-topology-0.1.0-r11.apk` | `noarch` (`all`) | — | `38,482 B` | `62697b8c8106f2b3f05fe11a8078eb55d5f9999793dd516ec687b1b489eb5e16` | Real QEMU LuCI/Chromium lab: `ok` |
+| `luci-i18n-network-topology-ru-26.354.60301~cfd7c17.apk` | `noarch` (`all`) | — | `8,485 B` | `b3e3e890b454fc9c3e7f8a4d1a95d031479837cc08bdad947d340227363272c5` | Installed + `msgfmt` 290/290 verified |
+
 ## Reproducing the Benchmarks
 
 ```sh

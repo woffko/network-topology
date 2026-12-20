@@ -235,7 +235,16 @@ The compact unchanged response is available for both initial request forms.
       ],
       "wifi": null,
       "lldp": null,
-      "fingerprint": null
+      "fingerprint": {
+        "ptr": "nas-lab.lan",
+        "ssh_banner": "SSH-2.0-OpenSSH_9.6",
+        "http_title": "Lab NAS",
+        "http_server": "nginx",
+        "https_cn": "nas-lab.lan",
+        "http_ok": true,
+        "https_ok": true,
+        "updated_at": 1797650025
+      }
     }
   ],
   "access_points": [
@@ -631,7 +640,7 @@ config device 'd_020000000010'
 | `total_rate` | integer (pps) | `20` | Global ARP rate across all interfaces; clamped to `1..=50`. |
 | `exclude` | list of string | empty | Firewall zone names, logical/Linux interface names, or IPv4/IPv6 CIDRs excluded from active probing. |
 | `ipv6_probe` | bool (`0`/`1`) | `1` | Send one link-local ICMPv6 echo to `ff02::1` per eligible interface per cycle. |
-| `fingerprint` | bool (`0`/`1`) | `0` | Opt-in local PTR (`127.0.0.1:53`), SSH banner, HTTP `<title>`/`Server`, and HTTPS cert CN identification (disabled by default; alive hosts only, 24 h cache, max 2 concurrent, 1 s timeout, 4 KiB read cap). |
+| `fingerprint` | bool (`0`/`1`) | `0` | Opt-in local PTR (`127.0.0.1:53`), SSH banner, HTTP port 80 (`http_ok`, `<title>`, `Server`), and HTTPS port 443 (`https_ok`, TLS cert CN) identification (disabled by default; alive hosts only, 24 h cache, max 2 concurrent, 1 s timeout, 4 KiB read cap). |
 | `load_limit` | float | `0` | 1-minute loadavg ceiling above which active cycles are deferred; `0` means automatic `2.0 * nproc`. |
 | `source_hostapd` | bool (`0`/`1`) | `1` | Auto-discover and subscribe to local `hostapd.*` ubus objects when present. |
 | `source_apcontroller` | bool (`0`/`1`) | `1` | Poll `apcontroller status` (at most once per 120 s) when present; credentials and keyfile paths are never stored. |

@@ -59,10 +59,13 @@ spawning external commands or a shell:
     `arp-scan-database` plus a compact 4,024-prefix built-in OUI fallback)
   - Conservative zero-packet device type hints from `apcontroller`, LLDP,
     fingerprint banners/titles, DHCP hostnames, and single-category OUI vendors
-- **Opt-in host identification** (`fingerprint '0'` by default): local PTR
-  (`127.0.0.1:53`), SSH banner (port 22), HTTP `<title>`/`Server` (port 80), and
-  TLS certificate Subject CN (port 443) for alive LAN hosts only, at most once
-  per 24 h, max 2 concurrent connections, 1 s timeout, 4 KiB read cap.
+- **Opt-in host identification & Web UI detection** (`fingerprint '0'` by default):
+  local PTR (`127.0.0.1:53`), SSH banner (port 22), HTTP port 80 (`http_ok`,
+  `<title>`, `Server`), and HTTPS port 443 (`https_ok`, TLS certificate Subject
+  CN) for alive LAN hosts only, at most once per 24 h, max 2 concurrent
+  connections, 1 s timeout, 4 KiB read cap — surfacing clickable `HTTPS ↗` /
+  `HTTP ↗` links directly on diagram cards (routers, switches, APs) and on
+  device tiles below.
 - **Interactive LuCI web UI** (`Status -> Network topology`): client-side SVG
   top-down topology map with mouse & keyboard (`Enter`/`Space`/`Esc`) node
   selection, permanent semantic path colors (solid blue = active HA route,
@@ -88,8 +91,8 @@ OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r9.apk \
-  /tmp/luci-app-network-topology-0.1.0-r10.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r11.apk \
+  /tmp/luci-app-network-topology-0.1.0-r11.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup
