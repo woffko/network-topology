@@ -9,7 +9,7 @@ LUCI_DEPENDS:=+luci-base +network-topology
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 

@@ -33,7 +33,13 @@ Returns lightweight daemon health, version, HA role, and active scan status.
   "refresh_cooldown_sec": 0,
   "device_count": 12,
   "segment_count": 2,
-  "finding_count": 2
+  "finding_count": 2,
+  "ha_state_sync": true,
+  "ha_state_sync_active": true,
+  "ha_state_sync_interval": 1800,
+  "ha_state_last_export": 1797650000,
+  "ha_state_peer_devices": 12,
+  "ha_state_peer_exported_at": 1797650000
 }
 ```
 
@@ -53,6 +59,12 @@ Returns lightweight daemon health, version, HA role, and active scan status.
 | `device_count` | `u32` | Number of tracked client devices (excluding router/VIP/peer IPs). |
 | `segment_count` | `u32` | Number of discovered L2/L3 segments. |
 | `finding_count` | `u32` | Number of active findings. |
+| `ha_state_sync` | `bool` | Whether HA inventory sync is enabled in UCI (`ha_state_sync`). |
+| `ha_state_sync_active` | `bool` | `true` when `ha_state_sync` is enabled and `ha-cluster` is present. |
+| `ha_state_sync_interval` | `u64` | Minimum interval in seconds (`300..86400`) between `MASTER` exports. |
+| `ha_state_last_export` | `u64 \| null` | UNIX epoch seconds of the last `MASTER` export to `/etc/config/network-topology_state`. |
+| `ha_state_peer_devices` | `u32` | Number of LAN devices loaded from `/etc/config/network-topology_state`. |
+| `ha_state_peer_exported_at` | `u64 \| null` | `exported_at` timestamp from the loaded `/etc/config/network-topology_state`. |
 
 ---
 
@@ -427,6 +439,45 @@ Marks one or more MAC addresses as known (`known = true`), clearing
 
 ---
 
+### 1.6 `sync_state`
+
+Triggers an on-demand HA inventory export on `MASTER` (writing
+`/etc/config/network-topology_state` in valid UCI syntax for `ha-cluster` /
+`owsync` replication, bypassing the minimum export interval) or reloads the
+synced peer inventory on `BACKUP`.
+
+- **Request:** `{}` (no arguments)
+- **Responses:**
+
+On `MASTER`:
+```json
+{
+  "ok": true,
+  "ha_role": "master",
+  "exported": true,
+  "devices": 49,
+  "reason": "exported",
+  "last_export": 1797650050
+}
+```
+
+On `BACKUP`:
+```json
+{
+  "ok": true,
+  "ha_role": "backup",
+  "exported": false,
+  "reloaded": true,
+  "peer_devices": 49,
+  "reason": "standby_import"
+}
+```
+
+On standalone routers (`ha-cluster` absent) or when `ha_state_sync` is `0`:
+`{"ok": false, "ha_role": "standalone", "reason": "standalone"}` (or `"disabled"`).
+
+---
+
 ## 2. UCI Configuration: `/etc/config/network-topology`
 
 ```uci
@@ -444,6 +495,8 @@ config global 'main'
 	option source_wireguard '1'
 	option source_lldp '1'
 	option source_oui '1'
+	option ha_state_sync '1'
+	option ha_state_sync_interval '1800'
 	# list exclude 'guest'
 	# list exclude '198.51.100.0/24'
 
@@ -472,6 +525,8 @@ config device 'd_020000000010'
 | `source_wireguard` | bool (`0`/`1`) | `1` | Collect public-only WireGuard peer metadata (no private/preshared keys, no external endpoints). |
 | `source_lldp` | bool (`0`/`1`) | `1` | Passively receive IEEE 802.1AB LLDP (`0x88cc`) frames and optional `lldpd` ubus status. |
 | `source_oui` | bool (`0`/`1`) | `1` | Use the installed `ieee-oui.txt` first, then the built-in subset for globally assigned unicast addresses. |
+| `ha_state_sync` | bool (`0`/`1`) | `1` | Automatically export LAN inventory & fingerprints from `MASTER` to `/etc/config/network-topology_state` and merge on `BACKUP` when `ha-cluster` is active (inactive on standalone routers). |
+| `ha_state_sync_interval` | integer (sec) | `1800` | Minimum interval between `MASTER` exports when meaningful inventory changes occur (`300..=86400` s; `0` flash writes when unchanged). |
 
 ### Device Override Sections (`config device '<section>'`)
 

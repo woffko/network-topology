@@ -6,14 +6,14 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=network-topology
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 NTOPO_REPO ?= /home/w0w/network-topology
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=file://$(NTOPO_REPO)
-PKG_SOURCE_VERSION:=55f66576def2c8de0d58315e7550a322b79e6a0e
+PKG_SOURCE_VERSION:=2fe8177e7ed453d6d915f55e8e43bbc0307d8ef4
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION)-$(PKG_SOURCE_VERSION).tar.zst
-PKG_MIRROR_HASH:=30b025b165359525e6f31db76737db3201aa7ecec5918e3423bed13ede3876af
+PKG_MIRROR_HASH:=bcec438e672b4a5c8eb2541393aca20a3dee5ed3c2fe48c6440c344a305ca09d
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
@@ -52,7 +52,6 @@ endef
 
 define Package/network-topology/conffiles
 /etc/config/network-topology
-/etc/network-topology/network-topology
 endef
 
 define Package/network-topology/install

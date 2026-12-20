@@ -66,6 +66,61 @@ function sameChassisMac(a, b) {
 	return Math.abs(anic - bnic) <= 15;
 }
 
+function ipv4ToInt(ip) {
+	const parts = String(ip).split('.');
+	if (parts.length !== 4) return null;
+	let out = 0;
+	for (const p of parts) {
+		if (!/^\d{1,3}$/.test(p)) return null;
+		const n = Number(p);
+		if (n < 0 || n > 255) return null;
+		out = ((out << 8) | n) >>> 0;
+	}
+	return out;
+}
+
+function ipv6ToBigInt(ip) {
+	const s = String(ip).split('%')[0];
+	if (!s.includes(':')) return null;
+	const sides = s.split('::');
+	if (sides.length > 2) return null;
+	const left = sides[0] ? sides[0].split(':') : [];
+	const right = sides.length === 2 && sides[1] ? sides[1].split(':') : [];
+	const missing = 8 - (left.length + right.length);
+	if ((sides.length === 1 && missing !== 0) || missing < 0) return null;
+	const groups = [...left, ...Array(missing).fill('0'), ...right];
+	let out = 0n;
+	for (const g of groups) {
+		if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+		out = (out << 16n) | BigInt(parseInt(g, 16));
+	}
+	return out;
+}
+
+function cidrContainsIp(cidr, ip) {
+	const slash = String(cidr || '').indexOf('/');
+	if (slash < 0 || !ip) return false;
+	const net = cidr.slice(0, slash), prefix = Number(cidr.slice(slash + 1));
+	if (!Number.isInteger(prefix) || prefix < 0) return false;
+	if (net.includes('.') && String(ip).includes('.')) {
+		if (prefix > 32) return false;
+		const a = ipv4ToInt(net), b = ipv4ToInt(ip);
+		if (a == null || b == null) return false;
+		if (prefix === 0) return true;
+		const mask = (0xffffffff << (32 - prefix)) >>> 0;
+		return ((a & mask) >>> 0) === ((b & mask) >>> 0);
+	}
+	if (net.includes(':') && String(ip).includes(':')) {
+		if (prefix > 128) return false;
+		const a = ipv6ToBigInt(net), b = ipv6ToBigInt(ip);
+		if (a == null || b == null) return false;
+		if (prefix === 0) return true;
+		const shift = BigInt(128 - prefix);
+		return (a >> shift) === (b >> shift);
+	}
+	return false;
+}
+
 function radios(ap, clients) {
 	const bands = new Map();
 	if (ap.band)
@@ -211,9 +266,27 @@ function build(snap) {
 	}
 
 	// Tier 2: LAN segments + WireGuard tunnels.
+	// A dedicated HA peer-sync subnet (contains an HA peer IP and carries 0 LAN endpoints)
+	// is promoted to sit directly above the HA VRRP connector between MASTER and BACKUP.
+	const peerIps = routerNodes
+		.filter(r => !r.raw.is_local)
+		.flatMap(r => r.raw.addresses || []);
+	const haSyncNodes = [];
 	for (const s of segments) {
 		const members = bySegment.get(s.id) || new Set();
 		const tone = s.oper_up === false ? 'warn' : (s.oper_up === true ? 'ok' : 'neutral');
+		const isHaSync = routerNodes.length >= 2 && members.size === 0 &&
+			peerIps.some(ip => cidrContainsIp(s.cidr, ip));
+		if (isHaSync) {
+			const n = {
+				type: 'segment', id: s.id, raw: s, title: s.cidr,
+				lines: [join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null])].filter(Boolean),
+				members, up: s.oper_up, tone, key: key('segment', s.id), isHaSync: true
+			};
+			nodes.set(n.key, n);
+			haSyncNodes.push(n);
+			continue;
+		}
 		const node = add(2, 'segment', s.id, s, s.cidr, [
 			join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]),
 			join([status(s.oper_up), _('%d devices').format(members.size)])
@@ -283,7 +356,7 @@ function build(snap) {
 			edges.push({ from: primaryRouter.key, to: node.key, kind: 'ok' });
 	}
 
-	return { nodes, columns, edges, routerNodes, uplinkNodes, haHealth, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
+	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
 }
 
 function mark(root, selected, hover) {
@@ -296,7 +369,7 @@ function mark(root, selected, hover) {
 	// Keep every edge's semantic color (blue = active route, green = online, dashed = standby);
 	// only emphasize opacity/stroke weight for connected paths and dim unrelated ones.
 	root.querySelectorAll('.nt-link').forEach(path => {
-		const ends = [path.dataset.from, path.dataset.to];
+		const ends = [path.dataset.from, path.dataset.to, path.dataset.via].filter(Boolean);
 		const hit = (selected && ends.includes(selected)) || (hover && ends.includes(hover));
 		path.classList.toggle('nt-related', !!hit);
 		path.classList.toggle('nt-dim', !!(focusKey && !hit));
@@ -341,11 +414,12 @@ function render(root, model, selected, select, width) {
 
 	if (mobile) {
 		model.columns.forEach((column, i) => {
-			if (!column.length) return;
+			const list = i === 1 && model.haSyncNodes.length ? [...column, ...model.haSyncNodes] : column;
+			if (!list.length) return;
 			const h = E('h4');
-			h.textContent = labels[i] + ' · ' + column.length;
+			h.textContent = labels[i] + ' · ' + list.length;
 			diagram.appendChild(h);
-			for (const node of column) {
+			for (const node of list) {
 				const text = [node.title, ...node.lines];
 				const el = E('button', { type: 'button', 'class': 'nt-node nt-tone-' + node.tone });
 				el.setAttribute('data-nt-key', node.key);
@@ -393,7 +467,10 @@ function render(root, model, selected, select, width) {
 	const tierGapY = 54;
 	const rowGapY = 18;
 	const cardGapX = 16;
-	const routerGapX = svgW >= 1000 ? 168 : 132;
+	const hasSyncSeg = model.routerNodes.length >= 2 && model.haSyncNodes.length > 0;
+	const routerGapX = hasSyncSeg
+		? (svgW >= 1000 ? 208 : 172)
+		: (svgW >= 1000 ? 168 : 132);
 	let y = 14;
 
 	// Tier -1: Decorative Internet pill at top center (when WAN uplinks exist).
@@ -476,7 +553,7 @@ function render(root, model, selected, select, width) {
 			const cardW = Math.max(170, Math.min(maxCardW, Math.floor((innerW - gapX * (count - 1)) / count)));
 			const rowW = count * cardW + gapX * (count - 1);
 			const startX = Math.round((svgW - rowW) / 2);
-			let rowH = 0;
+			let rowH = isRouterTier && hasSyncSeg ? 48 + model.haSyncNodes.length * 60 : 0;
 			for (const node of row)
 				rowH = Math.max(rowH, measureCard(node, cardW));
 			row.forEach((node, cIdx) => {
@@ -503,27 +580,51 @@ function render(root, model, selected, select, width) {
 		}
 	}
 
-	// Horizontal HA VRRP / sync connector between MASTER (left) and BACKUP (right).
+	// Horizontal HA VRRP / sync connector between MASTER (left) and BACKUP (right),
+	// with dedicated HA sync subnet(s) mounted cleanly above the HA VRRP pill.
 	if (model.routerNodes.length >= 2) {
 		const left = model.routerNodes[0], right = model.routerNodes[1];
-		const x1 = left.pos.xRight, x2 = right.pos.xLeft, my = left.pos.yMid;
+		const x1 = left.pos.xRight, x2 = right.pos.xLeft;
+		const mx = Math.round((x1 + x2) / 2);
 		const healthy = model.haHealth && model.haHealth.toUpperCase() === 'HEALTHY' && right.raw.online !== false;
 		const syncText = model.haHealth ? 'HA VRRP · ' + model.haHealth : _('HA VRRP / sync');
 		ctx.font = 'bold 11.5px sans-serif';
 		const tw = Math.min(Math.max(70, x2 - x1 - 16), Math.ceil(ctx.measureText(syncText).width) + 20);
-		const mx = Math.round((x1 + x2) / 2);
 		const pLeft = mx - tw / 2, pRight = mx + tw / 2;
 		const lineCls = 'nt-link ' + (healthy ? 'nt-edge-ok' : 'nt-edge-sync');
+		const viaKey = model.haSyncNodes.length === 1 ? model.haSyncNodes[0].key : null;
+
+		let my = left.pos.yMid;
+		if (hasSyncSeg) {
+			const syncW = Math.max(120, Math.min(184, x2 - x1 - 24));
+			const syncHeights = model.haSyncNodes.map(sn => Math.max(42, measureCard(sn, syncW) - 4));
+			const stackH = syncHeights.reduce((a, b) => a + b, 0) + (syncHeights.length - 1) * 6;
+			const blockH = stackH + 10 + 24;
+			const topStart = left.pos.yTop + Math.max(6, Math.round((left.pos.yBot - left.pos.yTop - blockH) / 2));
+			let sy = topStart;
+			model.haSyncNodes.forEach((sn, idx) => {
+				const sh = syncHeights[idx];
+				placeNode(sn, Math.round(mx - syncW / 2), sy, syncW, sh);
+				sy += sh + 6;
+			});
+			const lastBottom = sy - 6;
+			my = lastBottom + 10 + 12;
+			links.appendChild(svg('path', {
+				d: 'M ' + mx + ' ' + lastBottom + ' L ' + mx + ' ' + (my - 12),
+				'data-from': left.key, 'data-to': right.key, 'data-via': viaKey, 'class': lineCls
+			}));
+		}
+
 		if (pLeft > x1 + 2) {
 			links.appendChild(svg('path', {
 				d: 'M ' + x1 + ' ' + my + ' L ' + pLeft + ' ' + my,
-				'data-from': left.key, 'data-to': right.key, 'class': lineCls
+				'data-from': left.key, 'data-to': right.key, 'data-via': viaKey, 'class': lineCls
 			}));
 		}
 		if (x2 > pRight + 2) {
 			links.appendChild(svg('path', {
 				d: 'M ' + pRight + ' ' + my + ' L ' + x2 + ' ' + my,
-				'data-from': left.key, 'data-to': right.key, 'class': lineCls
+				'data-from': left.key, 'data-to': right.key, 'data-via': viaKey, 'class': lineCls
 			}));
 		}
 		const pill = svg('g', { 'class': 'nt-sync-pill' + (healthy ? ' ok' : '') });

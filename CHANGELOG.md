@@ -2,6 +2,22 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r4] - 2026-12-20
+
+### HA Inventory Synchronization (`owsync`), Same-Chassis AP MAC Matching, and Topology Map Polish
+- **HA state synchronization (`ha_sync.rs`, `uci.rs`, `model.rs`, `daemon.rs`, `network-topology.init`)**:
+  - Migrated `/etc/config/network-topology` from a symlink to a regular UCI file (with seamless automatic migration from `<= 0.1.0-r3`, crash-recovery backup in `/etc/network-topology/config.bak`, and locked in-place writes inside `ujail`) so `ha-cluster` / `owsync` can replicate it natively.
+  - Added `/etc/config/network-topology_state` (valid UCI payload with FNV-1a integrity verification and base64-chunked JSON) carrying strictly node-independent discovered LAN device inventory (`first_seen`, `last_seen`, `hostname`, non-WAN LAN IPs, `vendor`, `inferred_kind`, and 24 h `fingerprint` cache) while keeping node-local topology (`nodes`, `uplinks`, `segments`, live `neigh_state`/`ping_ok`, WAN neighbors, and secrets) strictly local.
+  - Exported exclusively by `MASTER` when `ha-cluster` is active (`ha_state_sync '1'`, default `ha_state_sync_interval '1800'` s = 30 min, configurable in LuCI Settings), gated by a semantic content digest for zero flash writes on unchanged networks, and merged cleanly on `BACKUP` (including `FingerprintEngine::seed_from_ha` and `ModelCache::merge_ha_history`) via `owsync-changed -> reload_config` for seamless failover.
+  - Added `ubus call network-topology sync_state '{}'` RPC method and HA sync diagnostics in `status`.
+  - Extended `ha-cluster` UCI projection and parser to support `config global` and `config vip` (`address`, `address6`) alongside legacy `config ha-cluster` / `config vrrp` sections.
+- **Same-chassis `apcontroller` factory MAC block matching (`identify.rs`, `graph.js`, `details.js`)**:
+  - Reconciles OpenWrt `apcontroller-agent`'s factory label MAC (`get_mac_label()`) with adjacent multi-port AP management bridge MACs from the same globally administered 24-bit OUI block (offset `<= 15`) when the management IP also matches, linking the AP cleanly with a solid green edge and displaying `Management MAC` in the detail inspector while still flagging genuinely mismatched OUIs.
+- **LuCI topology map polish (`graph.js`, `settings.js`, `po/ru`)**:
+  - Highlighted active (`oper_up`) LAN segments in green (`nt-tone-ok`) to match active WAN uplinks and online APs, while keeping configuration-only WireGuard neutral.
+  - Automatically promotes a dedicated HA peer-sync subnet (containing an HA peer IP with 0 regular LAN endpoints) to sit cleanly above the `HA VRRP · HEALTHY` connector between `MASTER` and `BACKUP`.
+  - Added `HA inventory sync (owsync)` and `HA sync interval (seconds)` options to LuCI Settings with full Russian localization.
+
 ## [0.1.0-r3] - 2026-12-20
 
 ### Live HA Path Metadata & Top-Down Interactive Topology UI

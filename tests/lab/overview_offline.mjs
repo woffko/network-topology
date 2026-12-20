@@ -65,6 +65,7 @@ try {
 		const segments = Array.from({length:15}, (_,i) => ({
 			id:'s'+i, cidr:i ? '2001:db8:'+i+'::/64' : '192.0.2.0/24', device:i ? 'br-lab' : 'br-studio', interface:'lab'+i, oper_up:true
 		}));
+		segments.push({id:'sync0', cidr:'198.18.88.0/24', device:'eth5', interface:'sync', oper_up:true});
 		const devices = Array.from({length:52}, (_,i) => {
 			const ap = aps[i<2 ? 0 : i===2 ? 1 : 2];
 			const mac = i === 1 ? '00:00:5e:00:53:40' : i === 2 ? '00:00:5e:00:53:50' : '02:00:00:00:00:'+i.toString(16).padStart(2,'0');
@@ -83,7 +84,11 @@ try {
 		for (let i=0; i<3; i++)
 			segments.push({id:'wan'+i, cidr:'2001:db8:ff'+i+'::/64', interface:'uplink', device:'wan-lab', is_wan:true});
 		window.snap = { generated_at:1780300800, schema_version:1, version:3, unchanged:false, devices, segments, access_points:aps,
-			uplinks:[{interface:'uplink',mwan3_status:'online',up:true}], nodes:[{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true}],
+			uplinks:[{interface:'uplink',mwan3_status:'online',up:true}],
+			nodes:[
+				{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true,ha_state:'HEALTHY',addresses:['192.0.2.1','198.18.88.1']},
+				{id:'peer:198.18.88.2',hostname:'Backup',role:'backup',is_local:false,online:true,addresses:['198.18.88.2']}
+			],
 			wireguard:[{interface:'wg-lab',runtime_available:false,peers:[{
 				description:'Lab tunnel',allowed_ips:['198.51.100.0/24']
 			}]}],
@@ -136,20 +141,26 @@ try {
 		await node.click();
 		const panel = await page.locator('#nt-details').textContent();
 		assert.ok(panel.includes(field), type+' '+panel);
-		if (type === 'router') assert.ok(panel.includes('HA sync'));
+		if (type === 'router') assert.ok(panel.includes('HEALTHY'));
 		await node.press('Escape');
 	}
 	await page.evaluate(() => {
 		const info = app.model.nodes.values().next().value;
-		const standalone = { ...info, raw: { ...info.raw, role: 'standalone' } };
+		const standalone = { ...info, raw: { ...info.raw, role: 'standalone', ha_state: null } };
 		const el = document.createElement('div');
 		el.appendChild(window.detailsMod.nodeInfo(standalone, () => ''));
 		if (el.textContent.includes('HA sync')) throw new Error('standalone must not show HA sync');
+		const unknownSync = { ...info, raw: { ...info.raw, role: 'master', ha_state: null, config_last_sync: null } };
+		const el2 = document.createElement('div');
+		el2.appendChild(window.detailsMod.nodeInfo(unknownSync, () => ''));
+		if (!el2.textContent.includes('HA sync')) throw new Error('HA router without state must show HA sync');
 	});
 	assert.equal(await aps.count(),3);
-	assert.equal(await page.locator('[data-type=segment]').count(),15);
-	// Active LAN segments use ok tone; config-only WireGuard stays neutral.
-	assert.equal(await page.locator('[data-type=segment].nt-tone-ok').count(), 15);
+	assert.equal(await page.locator('[data-type=segment]').count(),16);
+	// Dedicated HA sync subnet sits above the HA VRRP pill between MASTER and BACKUP (removed from LAN & VPN tier).
+	assert.equal(await page.locator('.nt-link[data-via=\'["segment","sync0"]\']').count(), 3);
+	// Active LAN segments (including HA sync subnet) use ok tone; config-only WireGuard stays neutral.
+	assert.equal(await page.locator('[data-type=segment].nt-tone-ok').count(), 16);
 	assert.equal(await page.locator('[data-type=wireguard].nt-tone-neutral').count(), 1);
 	// Same-chassis factory MAC block (+2) links cleanly as ok and exposes Management MAC in details.
 	assert.equal(await page.locator('.nt-link.nt-edge-ok[data-to=\'["access_point","ap-1"]\']').count(), 1);

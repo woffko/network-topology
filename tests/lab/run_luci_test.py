@@ -94,6 +94,8 @@ mkhost h3 02:00:00:00:00:12 192.0.2.12/24 "" 0
 mkhost h4 02:00:00:00:00:13 192.0.2.13/24 "" 0
 mkhost h5 02:00:00:00:00:14 192.0.2.14/24 "" 0
 mkhost h6 02:00:00:00:00:16 198.51.100.16/24 "" 0
+mkhost ap1 00:00:5e:00:53:40 192.0.2.20/24 "" 0
+mkhost ap2 00:00:5e:00:53:21 192.0.2.21/24 "" 0
 echo VM2_HOSTS_OK
 """
     out1 = vm2.run(setup1, timeout=60)
@@ -141,6 +143,12 @@ config interface 'lan'
 	option proto 'static'
 	list ipaddr '192.0.2.1/24'
 	list ipaddr '198.51.100.1/24'
+
+config interface 'sync'
+	option device 'eth2'
+	option proto 'static'
+	option ipaddr '198.18.88.1'
+	option netmask '255.255.255.0'
 
 config interface 'wan'
 	option device 'eth0'
@@ -216,15 +224,17 @@ config host
 EOF
 
 cat <<'EOF' > /etc/config/ha-cluster
-config ha-cluster 'config'
+config global 'config'
 	option enabled '1'
-	option role 'master'
-	option peer_address '192.0.2.2'
+	option sync_method 'owsync'
 	option auth_pass 'HA_SYNC_SECRET_DO_NOT_LEAK'
 
-config vrrp 'lan_vip'
-	option interface 'lan'
-	option virtual_ip '192.0.2.254/24'
+config peer
+	option address '198.18.88.2'
+
+config vip 'lan_vip'
+	option enabled '1'
+	option address '192.0.2.254'
 EOF
 
 cat <<'EOF' > /etc/config/system
@@ -282,7 +292,7 @@ conn.publish('ha-cluster', {
                 role: 'MASTER',
                 state: 'HEALTHY',
                 instances: { lan: 'MASTER', wan: 'MASTER' },
-                peers: [{ name: 'router-backup', address: '192.0.2.2', online: true }],
+                peers: [{ name: 'router-backup', address: '198.18.88.2', online: true }],
                 uplinks: [{ name: 'wan', interface: 'wan', mode: 'master', vrrp_instance: 'lan', role: 'MASTER', desired: 'up', state: 'up' }],
                 sync: { config_last_sync: 1797694762 },
                 vips: ['192.0.2.254']
@@ -307,13 +317,15 @@ conn.publish('apcontroller', {
                     {
                         section: 'ap1', enabled: 1, name: 'ap-floor1', ipaddr: '192.0.2.20',
                         port: 22, username: 'root', keyfile: '/etc/dropbear/secret_key', authmode: 'key',
-                        hostname: 'ap-floor1', model: 'LabAP AX3000', mac: '02:00:00:00:aa:01', status: 'online',
+                        hostname: 'ap-floor1', model: 'LabAP AX3000', mac: '00:00:5e:00:53:3e', status: 'online',
+                        channels2g: '1', channels5g: '128',
                         clientslist5g: [{ ssid: 'LabNet-5G', mac: '02:00:00:00:00:12', signal: -58, ipaddr: '192.0.2.12', name: 'laptop-wifi' }],
                         clientslist2g: [{ ssid: 'LabNet-2G', mac: '02:00:00:00:00:13', signal: -66, ipaddr: '192.0.2.13', name: 'workstation-01' }]
                     },
                     {
                         section: 'ap2', enabled: 1, name: 'ap-floor2', ipaddr: '192.0.2.21',
-                        hostname: 'ap-floor2', model: 'LabAP AX3000', mac: '02:00:00:00:aa:02', status: 'online',
+                        hostname: 'ap-floor2', model: 'LabAP AX3000', mac: '00:00:5e:00:53:21', status: 'online',
+                        channels2g: '6', channels5g: '36',
                         clientslist5g: [], clientslist2g: []
                     }
                 ]
@@ -405,11 +417,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r3.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r4.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r3.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r4.apk",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(
@@ -463,6 +475,8 @@ def main() -> int:
             "-device", "virtio-net-pci,netdev=wan,mac=52:54:00:aa:00:01",
             "-netdev", f"socket,id=lan,listen=127.0.0.1:{lan_port}",
             "-device", "virtio-net-pci,netdev=lan,mac=52:54:00:aa:00:02",
+            "-netdev", "user,id=sync,restrict=on",
+            "-device", "virtio-net-pci,netdev=sync,mac=52:54:00:aa:00:03",
         ],
         os.path.join(WORK_DIR, "vm1-luci.sock"),
     )
@@ -524,10 +538,18 @@ def main() -> int:
         res_verify = json.loads(p1.stdout)
         print(f"[luci-lab] Phase 1 OK: {json.dumps(res_verify)}")
 
-        # Confirm alias & ack persisted to UCI config on disk
-        uci_dump = vm1.run("cat /etc/config/network-topology")
-        if "nas-lab" not in uci_dump or "'nas'" not in uci_dump:
-            raise RuntimeError(f"Alias 'nas-lab' not persisted in UCI:\n{uci_dump}")
+        # Confirm alias & ack persisted to regular UCI config on disk (no symlink!) and HA sync_state works inside ujail
+        uci_check = vm1.run(
+            "test ! -L /etc/config/network-topology && test -f /etc/config/network-topology && echo REGULAR_CFG_OK && cat /etc/config/network-topology"
+        )
+        if "REGULAR_CFG_OK" not in uci_check or "nas-lab" not in uci_check or "'nas'" not in uci_check:
+            raise RuntimeError(f"Alias 'nas-lab' not persisted in regular UCI file:\n{uci_check}")
+        sync_out = vm1.run(
+            "ubus call network-topology sync_state '{}' && uci show network-topology_state | head -n 10"
+        )
+        if '"exported": true' not in sync_out or "network-topology_state.inventory=state" not in sync_out:
+            raise RuntimeError(f"HA sync_state export/UCI verification failed:\n{sync_out}")
+        print("[luci-lab] HA sync_state export + uci show verified inside ujail")
 
         # Phase 2: Restart daemon and verify persistence in LuCI
         print("[luci-lab] Phase 2: Restarting network-topologyd and verifying persistence...")
@@ -550,6 +572,8 @@ cat <<'EOF' > /var/lib/kea/kea-leases4.csv
 address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id
 192.0.2.13,02:00:00:00:00:13,,3600,4102444800,1,0,0,workstation-01,0,,0
 EOF
+: > /etc/config/network-topology_state
+rm -f /etc/network-topology/state.bak /tmp/network-topology/state.json
 /etc/init.d/network-topology restart
 sleep 3
 """, timeout=30)
