@@ -43,6 +43,29 @@ function uplinkActiveLocal(u) {
 	return !!(u.up && u.mwan3_status !== 'offline' && u.mwan3_status !== 'disabled');
 }
 
+function parseMac(s) {
+	if (!s || typeof s !== 'string') return null;
+	const parts = s.trim().split(':');
+	if (parts.length !== 6) return null;
+	const bytes = parts.map(p => (/^[0-9a-f]{2}$/i.test(p) ? parseInt(p, 16) : -1));
+	return bytes.every(b => b >= 0) ? bytes : null;
+}
+
+// OpenWrt apcontroller-agent reports the factory label MAC (get_mac_label), while
+// the AP management bridge (br-lan / ethX) on multi-port boards often uses an adjacent
+// globally-administered address from the same factory MAC block (offset <= 15).
+function sameChassisMac(a, b) {
+	if (!a || !b) return false;
+	if (a.toLowerCase() === b.toLowerCase()) return true;
+	const ab = parseMac(a), bb = parseMac(b);
+	if (!ab || !bb) return false;
+	if ((ab[0] & 0x03) !== 0 || (bb[0] & 0x03) !== 0) return false;
+	if (ab[0] !== bb[0] || ab[1] !== bb[1] || ab[2] !== bb[2]) return false;
+	const anic = (ab[3] << 16) | (ab[4] << 8) | ab[5];
+	const bnic = (bb[3] << 16) | (bb[4] << 8) | bb[5];
+	return Math.abs(anic - bnic) <= 15;
+}
+
 function radios(ap, clients) {
 	const bands = new Map();
 	if (ap.band)
@@ -190,22 +213,24 @@ function build(snap) {
 	// Tier 2: LAN segments + WireGuard tunnels.
 	for (const s of segments) {
 		const members = bySegment.get(s.id) || new Set();
+		const tone = s.oper_up === false ? 'warn' : (s.oper_up === true ? 'ok' : 'neutral');
 		const node = add(2, 'segment', s.id, s, s.cidr, [
 			join([s.interface, s.device, s.vlan_id != null ? 'VLAN ' + s.vlan_id : null]),
 			join([status(s.oper_up), _('%d devices').format(members.size)])
-		], members, s.oper_up, s.oper_up === false ? 'warn' : 'neutral');
+		], members, s.oper_up, tone);
 		for (const r of routerNodes)
 			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
 	}
 
 	for (const wg of snap.wireguard || []) {
 		const activePeers = (wg.peers || []).filter(p => p.active).length;
+		const wgTone = wg.runtime_available === true && activePeers > 0 ? 'ok' : 'neutral';
 		const node = add(2, 'wireguard', wg.interface, wg, 'WireGuard · ' + wg.interface, [
 			wg.runtime_available === true
 				? _('%d/%d active').format(activePeers, wg.peers.length)
 				: _('Peers %d').format(wg.peers.length),
 			wg.runtime_available === false ? _('Configuration only') : null
-		], null, null, 'neutral');
+		], null, null, wgTone);
 		for (const r of routerNodes)
 			edges.push({ from: r.key, to: node.key, kind: r.isPrimary ? 'active' : 'dashed' });
 	}
@@ -221,7 +246,9 @@ function build(snap) {
 		n.bands = bands;
 		const candidates = byIp.get(ap.ip);
 		const owner = candidates && candidates.size === 1 ? devices.get(candidates.values().next().value) : null;
-		n.mismatch = !!(owner && ap.mac && ap.mac !== owner.mac);
+		const sameChassis = !!(owner && ap.mac && sameChassisMac(ap.mac, owner.mac));
+		n.mismatch = !!(owner && ap.mac && !sameChassis);
+		n.mgmtMac = (owner && ap.mac && sameChassis && ap.mac.toLowerCase() !== owner.mac.toLowerCase()) ? owner.mac : null;
 		let linked = false;
 		if (ap.source === 'hostapd') {
 			if (primaryRouter) {

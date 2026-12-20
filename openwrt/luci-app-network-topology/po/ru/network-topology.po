@@ -295,6 +295,9 @@ msgstr "Низкая"
 msgid "MAC vendor lookup (arp-scan-database)"
 msgstr "Определение производителя по MAC (arp-scan-database)"
 
+msgid "Management MAC"
+msgstr "MAC управления"
+
 msgid "Management MAC differs"
 msgstr "MAC управления отличается"
 

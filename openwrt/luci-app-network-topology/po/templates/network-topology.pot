@@ -290,6 +290,9 @@ msgstr ""
 msgid "MAC vendor lookup (arp-scan-database)"
 msgstr ""
 
+msgid "Management MAC"
+msgstr ""
+
 msgid "Management MAC differs"
 msgstr ""
 

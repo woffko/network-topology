@@ -59,15 +59,17 @@ try {
 		const graph = module(src.graph), details = module(src.details);
 		window.detailsMod = details;
 		const counts = [2,1,10];
+		const apMacs = [null, '00:00:5e:00:53:3e', '00:00:5f:00:00:01'];
 		const aps = counts.map((client_count,i) => ({ id: 'ap-'+i, name:'Studio '+(i+1), source:'apcontroller',
-			model:'Lab AP', online:true, client_count, channels_2g:'6', channels_5g:'36', ip:'192.0.2.'+(i+1) }));
+			model:'Lab AP', online:true, client_count, channels_2g:'6', channels_5g:'36', ip:'192.0.2.'+(i+1), mac: apMacs[i] }));
 		const segments = Array.from({length:15}, (_,i) => ({
 			id:'s'+i, cidr:i ? '2001:db8:'+i+'::/64' : '192.0.2.0/24', device:i ? 'br-lab' : 'br-studio', interface:'lab'+i, oper_up:true
 		}));
 		const devices = Array.from({length:52}, (_,i) => {
 			const ap = aps[i<2 ? 0 : i===2 ? 1 : 2];
+			const mac = i === 1 ? '00:00:5e:00:53:40' : i === 2 ? '00:00:5e:00:53:50' : '02:00:00:00:00:'+i.toString(16).padStart(2,'0');
 			return {
-				mac: '02:00:00:00:00:'+i.toString(16).padStart(2,'0'), alias:'', kind:'', known:false,
+				mac, alias:'', kind:'', known:false,
 				inferred_kind: i === 20 ? 'iot' : null,
 				kind_source: i === 20 ? 'oui' : null,
 				kind_confidence: i === 20 ? 'low' : null,
@@ -146,6 +148,19 @@ try {
 	});
 	assert.equal(await aps.count(),3);
 	assert.equal(await page.locator('[data-type=segment]').count(),15);
+	// Active LAN segments use ok tone; config-only WireGuard stays neutral.
+	assert.equal(await page.locator('[data-type=segment].nt-tone-ok').count(), 15);
+	assert.equal(await page.locator('[data-type=wireguard].nt-tone-neutral').count(), 1);
+	// Same-chassis factory MAC block (+2) links cleanly as ok and exposes Management MAC in details.
+	assert.equal(await page.locator('.nt-link.nt-edge-ok[data-to=\'["access_point","ap-1"]\']').count(), 1);
+	assert.equal((await aps.nth(1).textContent()).includes('Management MAC differs'), false);
+	await aps.nth(1).click();
+	const ap1Panel = await page.locator('#nt-details').textContent();
+	assert.ok(ap1Panel.includes('Management MAC') && ap1Panel.includes('00:00:5e:00:53:40'), ap1Panel);
+	await aps.nth(1).press('Escape');
+	// Unrelated OUI MAC still reports mismatch with inferred dashed link.
+	assert.equal(await page.locator('.nt-link.nt-inferred[data-to=\'["access_point","ap-2"]\']').count(), 1);
+	assert.equal((await aps.nth(2).textContent()).includes('Management MAC differs'), true);
 	assert.equal(await rows.count(),53);
 	assert.equal(await page.locator('.ntopo-finding-list li').count(),52);
 	await page.evaluate(async () => { window.restartOnce = true; snap.version++; await tick(); });

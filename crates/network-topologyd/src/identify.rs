@@ -361,6 +361,30 @@ fn lldp_kind(n: &LldpNeighbor) -> Option<&'static str> {
     .map(|(_, kind)| kind)
 }
 
+/// `OpenWrt`'s `apcontroller-agent` reports the factory label MAC (`get_mac_label`),
+/// while the AP's management bridge (`br-lan` / `ethX`) on multi-port boards often
+/// uses an adjacent factory address derived from the same MAC block (`label_mac + 1..15`).
+fn same_chassis_mac(a: MacAddr, b: MacAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.is_usable_unicast()
+        || !b.is_usable_unicast()
+        || a.is_locally_administered()
+        || b.is_locally_administered()
+    {
+        return false;
+    }
+    let ao = a.octets();
+    let bo = b.octets();
+    if ao[..3] != bo[..3] {
+        return false;
+    }
+    let a_nic = u32::from_be_bytes([0, ao[3], ao[4], ao[5]]);
+    let b_nic = u32::from_be_bytes([0, bo[3], bo[4], bo[5]]);
+    a_nic.abs_diff(b_nic) <= 15
+}
+
 pub(crate) fn classify(
     device: &mut DeviceView,
     aps: &[AccessPointInfo],
@@ -369,14 +393,26 @@ pub(crate) fn classify(
     dhcp_hostname: bool,
 ) {
     // An IP address alone cannot establish chassis ownership.
-    let mut matching = aps.iter().filter(|ap| {
+    let mut exact = aps.iter().filter(|ap| {
         ap.source == "apcontroller"
             && ap.mac == Some(device.mac)
             && ap.ip.as_ref().map_or(true, |ip| {
                 device.addresses.is_empty() || device.addresses.iter().any(|a| &a.ip == ip)
             })
     });
-    let ap = matching.next().filter(|_| matching.next().is_none());
+    let ap = exact.next().filter(|_| exact.next().is_none()).or_else(|| {
+        // Allow adjacent factory MACs from the same globally-administered OUI block
+        // only when the AP management IP also matches an address on this device.
+        let mut chassis = aps.iter().filter(|ap| {
+            ap.source == "apcontroller"
+                && ap.mac.is_some_and(|m| same_chassis_mac(m, device.mac))
+                && ap
+                    .ip
+                    .as_ref()
+                    .is_some_and(|ip| device.addresses.iter().any(|a| &a.ip == ip))
+        });
+        chassis.next().filter(|_| chassis.next().is_none())
+    });
     let lldp = neighbors.iter().find(|n| n.chassis_mac == Some(device.mac));
     let product_hint = device.fingerprint.as_ref().and_then(|f| {
         [
@@ -509,5 +545,59 @@ mod tests {
         assert_eq!(hostname_kind("tasmota-3F12"), Some("iot"));
         assert_eq!(vendor_kind_hint("Espressif Inc."), Some("iot"));
         assert_eq!(vendor_kind_hint("Apple, Inc."), None);
+    }
+
+    #[test]
+    fn apcontroller_matches_same_chassis_mac_block_with_ip() {
+        let ap: AccessPointInfo = serde_json::from_value(serde_json::json!({
+            "id":"apcontroller:host2", "name":"ap-lab", "ip":"192.0.2.89",
+            "mac":"00:00:5e:00:53:3e", "online":true, "client_count":3,
+            "source":"apcontroller", "model":"GL.iNet GL-MT6000"
+        }))
+        .unwrap();
+
+        // Management bridge MAC is label_mac + 2 on the same factory OUI block + matching IP.
+        let mut dev: DeviceView = serde_json::from_value(serde_json::json!({
+            "mac":"00:00:5e:00:53:40", "locally_administered":false, "hostname":"",
+            "alias":"", "kind":"", "known":false, "first_seen":0, "last_seen":1,
+            "sources":["arp"], "addresses":[{"ip":"192.0.2.89","family":"ipv4","device":"br-lan","neigh_state":"reachable","arp_seen":true,"static_lease":false,"last_seen":1}]
+        }))
+        .unwrap();
+        classify(&mut dev, std::slice::from_ref(&ap), &[], true, true);
+        assert_eq!(dev.inferred_kind.as_deref(), Some("ap"));
+        assert_eq!(dev.kind_source.as_deref(), Some("apcontroller"));
+        assert_eq!(dev.vendor.as_deref(), Some("GL.iNet"));
+
+        // Byte-boundary carry within <= 15 still matches.
+        assert!(same_chassis_mac(
+            MacAddr::parse("00:00:5e:00:01:fe").unwrap(),
+            MacAddr::parse("00:00:5e:00:02:01").unwrap()
+        ));
+
+        // Same block without matching IP must NOT match.
+        let mut no_ip: DeviceView = serde_json::from_value(serde_json::json!({
+            "mac":"00:00:5e:00:53:40", "locally_administered":false, "hostname":"",
+            "alias":"", "kind":"", "known":false, "first_seen":0, "last_seen":1,
+            "sources":["arp"], "addresses":[{"ip":"192.0.2.99","family":"ipv4","device":"br-lan","neigh_state":"reachable","arp_seen":true,"static_lease":false,"last_seen":1}]
+        }))
+        .unwrap();
+        classify(&mut no_ip, std::slice::from_ref(&ap), &[], true, true);
+        assert_eq!(no_ip.inferred_kind, None);
+
+        // Unrelated OUI or NIC delta > 15 or LAA must NOT match even with matching IP.
+        for mac in [
+            "00:00:5e:00:53:4f",
+            "00:00:5f:00:53:40",
+            "02:00:5e:00:53:40",
+        ] {
+            let mut other: DeviceView = serde_json::from_value(serde_json::json!({
+                "mac":mac, "locally_administered":mac.starts_with("02:"), "hostname":"",
+                "alias":"", "kind":"", "known":false, "first_seen":0, "last_seen":1,
+                "sources":["arp"], "addresses":[{"ip":"192.0.2.89","family":"ipv4","device":"br-lan","neigh_state":"reachable","arp_seen":true,"static_lease":false,"last_seen":1}]
+            }))
+            .unwrap();
+            classify(&mut other, std::slice::from_ref(&ap), &[], true, true);
+            assert_eq!(other.inferred_kind, None, "unexpected match for {mac}");
+        }
     }
 }

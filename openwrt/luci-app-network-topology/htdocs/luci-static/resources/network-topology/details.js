@@ -60,7 +60,8 @@ function nodeInfo(n, age) {
 	case 'access_point':
 		return facts([
 			[_('Status'), up(d.online)], [_('Model'), d.model], [_('Firmware'), d.software],
-			[_('Uptime (s)'), d.uptime_sec], ['IP', d.ip], ['MAC', d.mac], ['SSID', d.ssid],
+			[_('Uptime (s)'), d.uptime_sec], ['IP', d.ip], ['MAC', d.mac],
+			[_('Management MAC'), n.mgmtMac], ['SSID', d.ssid],
 			[_('Interface'), d.interface], [_('Source'), d.source], [_('Radio'), n.bands],
 			[_('Reported clients'), d.client_count], [_('Matched clients'), n.members.size],
 			[_('Connection'), n.mismatch ? _('Management MAC differs') : n.unlinked ? _('Connection unknown') : null]
