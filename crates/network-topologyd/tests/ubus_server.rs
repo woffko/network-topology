@@ -313,7 +313,7 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
         131,
         500,
         "set_alias",
-        &serde_json::json!({ "mac": "02:00:00:00:00:10", "links": ["dev:02:00:00:00:00:10"] }),
+        &serde_json::json!({ "mac": "02:00:00:00:00:10", "links": ["dev:02:00:00:00:00:10@p1"] }),
     );
     assert_eq!(st_bad_link, UBUS_STATUS_INVALID_ARGUMENT);
 
@@ -326,7 +326,26 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     );
     assert_eq!(st_bad_ports, UBUS_STATUS_INVALID_ARGUMENT);
 
-    // 4. set_alias valid persists name, kind, links, switch_ports, and switch_sealed to UCI
+    // 3b. set_group creates a physical host group, persists to UCI, and exposes it in get
+    let (grp_res, st_grp) = invoke_daemon(
+        &mut s,
+        133,
+        500,
+        "set_group",
+        &serde_json::json!({
+            "name": "Proxmox-01",
+            "kind": "server",
+            "primary_mac": "02:00:00:00:00:11",
+            "members": ["02:00:00:00:00:11", "02:00:00:00:00:12"]
+        }),
+    );
+    assert_eq!(st_grp, UBUS_STATUS_OK);
+    let grp_val = grp_res.expect("set_group");
+    assert_eq!(grp_val["ok"], Value::Bool(true));
+    let grp_id = grp_val["id"].as_str().expect("group id").to_owned();
+    assert_eq!(grp_id, "g_proxmox_01");
+
+    // 4. set_alias valid persists name, kind, port-tagged links (incl. group), switch_ports, and switch_only_linked to UCI
     let (res, st) = invoke_daemon(
         &mut s,
         14,
@@ -336,30 +355,51 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
             "mac": "02:00:00:00:00:10",
             "name": "Lab Switch",
             "kind": "switch",
-            "links": ["router:router-primary", "ap:apcontroller:ap1", "dev:02:00:00:00:00:11"],
+            "links": [
+                "router:router-primary@p1",
+                "ap:apcontroller:ap1@p4",
+                format!("group:{grp_id}@p2"),
+                "dev:02:00:00:00:00:11@p2"
+            ],
             "switch_ports": 8,
-            "switch_sealed": true
+            "switch_only_linked": true
         }),
     );
     assert_eq!(st, UBUS_STATUS_OK);
     let set_val = res.expect("set_alias");
     assert_eq!(set_val["ok"], Value::Bool(true));
     assert_eq!(set_val["switch_ports"], Value::from(8));
-    assert_eq!(set_val["switch_sealed"], Value::Bool(true));
+    assert_eq!(set_val["switch_only_linked"], Value::Bool(true));
     let uci_after = std::fs::read_to_string(&cfg_path).expect("read uci");
     assert!(uci_after.contains("option name 'Lab Switch'"));
     assert!(uci_after.contains("option kind 'switch'"));
     assert!(uci_after.contains("option switch_ports '8'"));
-    assert!(uci_after.contains("option switch_sealed '1'"));
-    assert!(uci_after.contains("list link_to 'router:router-primary'"));
+    assert!(uci_after.contains("option switch_only_linked '1'"));
+    assert!(uci_after.contains("list link_to 'router:router-primary@p1'"));
+    assert!(uci_after.contains("list link_to 'group:g_proxmox_01@p2'"));
+    assert!(uci_after.contains("config group 'g_proxmox_01'"));
 
-    // Restore alias to Lab NAS / nas without passing links (preserving or clearing cleanly)
+    // Deleting group cleans up stale group:<id>@p2 link from switches automatically
+    let (del_res, st_del) = invoke_daemon(
+        &mut s,
+        140,
+        500,
+        "set_group",
+        &serde_json::json!({ "id": grp_id, "delete": true }),
+    );
+    assert_eq!(st_del, UBUS_STATUS_OK);
+    assert_eq!(del_res.expect("del_group")["deleted"], Value::Bool(true));
+    let uci_after_del = std::fs::read_to_string(&cfg_path).expect("read uci");
+    assert!(!uci_after_del.contains("config group 'g_proxmox_01'"));
+    assert!(!uci_after_del.contains("group:g_proxmox_01"));
+
+    // Restore alias to Lab NAS / nas cleanly
     let (res, st) = invoke_daemon(
         &mut s,
         141,
         500,
         "set_alias",
-        &serde_json::json!({ "mac": "02:00:00:00:00:10", "name": "Lab NAS", "kind": "nas", "links": [], "switch_ports": 0, "switch_sealed": false }),
+        &serde_json::json!({ "mac": "02:00:00:00:00:10", "name": "Lab NAS", "kind": "nas", "links": [], "switch_ports": 0, "switch_only_linked": false }),
     );
     assert_eq!(st, UBUS_STATUS_OK);
     assert_eq!(res.expect("set_alias")["ok"], Value::Bool(true));
@@ -368,7 +408,7 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     assert!(uci_after.contains("option kind 'nas'"));
     assert!(!uci_after.contains("list link_to"));
     assert!(!uci_after.contains("option switch_ports"));
-    assert!(!uci_after.contains("option switch_sealed"));
+    assert!(!uci_after.contains("option switch_only_linked"));
 
     // 5. ack valid marks device known and clears new_device finding
     let (res, st) = invoke_daemon(

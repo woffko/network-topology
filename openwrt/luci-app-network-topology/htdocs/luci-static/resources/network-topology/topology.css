@@ -687,8 +687,158 @@ body.dark .ntopo-root {
 }
 
 .ntopo-modal-grid label.nt-link-opt[hidden],
+.nt-link-row[hidden],
 .nt-link-group[hidden] {
 	display: none;
+}
+
+.nt-link-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.nt-link-row > label.nt-link-opt {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.ntopo-modal-grid select.nt-port-pick {
+	width: 72px;
+	flex: 0 0 72px;
+	padding: 2px 4px;
+	font-size: 0.82rem;
+}
+
+.ntopo-modal-grid select.nt-port-pick:disabled {
+	opacity: 0.45;
+}
+
+.nt-switch-details {
+	display: grid;
+	gap: 10px;
+}
+
+.nt-port-table {
+	border: 1px solid var(--nt-line);
+	border-radius: 8px;
+	padding: 8px 10px;
+	background: var(--nt-bg);
+	display: grid;
+	gap: 6px;
+}
+
+.nt-port-table-head {
+	font-size: 0.82rem;
+	font-weight: 700;
+	color: var(--nt-mute);
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+}
+
+.nt-port-row {
+	display: grid;
+	grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+	align-items: start;
+	gap: 8px;
+	padding-top: 4px;
+	border-top: 1px dashed var(--nt-line);
+}
+
+.nt-port-num {
+	font-weight: 700;
+	font-size: 0.84rem;
+	color: var(--nt-accent);
+	white-space: nowrap;
+}
+
+.nt-port-items {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+}
+
+.nt-port-chip {
+	display: inline-block;
+	font-size: 0.8rem;
+	padding: 2px 8px;
+	border-radius: 9px;
+	border: 1px solid var(--nt-line);
+	background: var(--nt-panel);
+	color: var(--nt-ink);
+	overflow-wrap: anywhere;
+}
+
+.nt-port-chip.ok {
+	border-color: var(--nt-ok);
+	background: var(--nt-ok-bg);
+}
+
+.nt-port-free {
+	font-size: 0.8rem;
+	color: var(--nt-mute);
+	padding-top: 4px;
+	border-top: 1px dashed var(--nt-line);
+}
+
+.ntopo-host-card {
+	padding: 0;
+}
+
+.ntopo-host-head {
+	list-style: none;
+	cursor: pointer;
+	padding: 10px 12px;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.ntopo-host-head::-webkit-details-marker {
+	display: none;
+}
+
+.ntopo-host-title::before {
+	content: '▸ ';
+	color: var(--nt-accent);
+	font-weight: 700;
+}
+
+.ntopo-host-card[open] > .ntopo-host-head .ntopo-host-title::before {
+	content: '▾ ';
+}
+
+.ntopo-host-members {
+	display: grid;
+	gap: 8px;
+	padding: 8px 10px 10px 16px;
+	border-top: 1px solid var(--nt-line);
+	background: color-mix(in srgb, var(--nt-accent) 4%, var(--nt-bg));
+	border-radius: 0 0 8px 8px;
+}
+
+.ntopo-host-child {
+	background: var(--nt-panel);
+	border-left: 3px solid var(--nt-accent);
+}
+
+.nt-groups-mgr {
+	display: grid;
+	gap: 8px;
+	margin: 8px 0 12px;
+}
+
+.nt-group-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 10px;
+	border: 1px solid var(--nt-line);
+	border-radius: 8px;
+	background: var(--nt-bg);
 }
 
 .ntopo-empty {

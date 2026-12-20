@@ -96,6 +96,7 @@ try {
 				description:'Lab tunnel',allowed_ips:['198.51.100.0/24']
 			}]}],
 			lldp_neighbors:[{local_interface:'lab-port',chassis_id:'Lab switch',port_id:'ge1',port_desc:'Trunk'}],
+			groups:[],
 			findings: devices.map(d=>({kind:'new_device',mac:d.mac})) };
 		window.calls = [];
 		window.failFirst = true;
@@ -113,9 +114,27 @@ try {
 				d.alias=args[1]; d.kind=args[2];
 				if (args[3] !== undefined) d.links = args[3];
 				if (args[4] !== undefined) d.switch_ports = args[4] || undefined;
-				if (args[5] !== undefined) d.switch_sealed = !!args[5];
+				if (args[5] !== undefined) d.switch_only_linked = !!args[5];
 				snap.version++;
 				return {ok:true,mac:d.mac};
+			}
+			if (method==='set_group') {
+				const [id, name, kind, primary_mac, members, del] = args;
+				const gid = id || ('g_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_'));
+				snap.groups = snap.groups.filter(g => g.id !== gid);
+				if (!del && members && members.length) {
+					snap.groups.push({ id: gid, name, kind: kind || '', primary_mac: primary_mac || null, members });
+				} else {
+					for (const dev of devices) {
+						if (dev.links) dev.links = dev.links.filter(l => !l.startsWith('group:' + gid));
+					}
+				}
+				for (const dev of devices) {
+					const found = snap.groups.find(g => g.members.includes(dev.mac));
+					dev.group_id = found ? found.id : undefined;
+				}
+				snap.version++;
+				return {ok:true, id:gid, deleted:!!del};
 			}
 			calls.push(args[0]);
 			if (window.failFirst) { window.failFirst=false; throw new Error('Timeout'); }
@@ -125,7 +144,7 @@ try {
 				snap.version++;
 				return {restart:true};
 			}
-			if (args[1]) return {version:snap.version,devices:devices.slice(25),segments:[],nodes:[],uplinks:[],access_points:[],findings:[],wireguard:[],lldp_neighbors:[]};
+			if (args[1]) return {version:snap.version,devices:devices.slice(25),segments:[],nodes:[],uplinks:[],access_points:[],findings:[],wireguard:[],lldp_neighbors:[],groups:[]};
 			return {...structuredClone(snap),devices:structuredClone(devices.slice(0,25)),next_cursor:25};
 		}};
 		const poll = { add: fn => { window.tick = fn; fn(); }, remove(){} };
@@ -231,7 +250,24 @@ try {
 	await page.locator('.modal').getByText('Save',{exact:true}).click();
 	await page.waitForFunction(()=>document.querySelectorAll('.ntopo-dev-name')[0].textContent==='Printer');
 	assert.equal(await rows.getByText('Printer',{exact:true}).count(),2);
-	// Switch wiring, port presets/custom count, "Nothing else connected" toggle, derived subnet routing, and flow animation:
+	// Physical host grouping: create compact collapsed host card containing 2 devices (host + VM).
+	await page.getByRole('button', { name: 'Physical hosts' }).click();
+	await page.locator('.modal').getByText('Add physical host', { exact: true }).click();
+	await page.locator('#nt-grp-name').fill('Proxmox-01');
+	await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:06"]').check();
+	await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:07"]').check();
+	await page.locator('#nt-grp-primary').selectOption('02:00:00:00:00:06');
+	await page.locator('.modal').getByText('Save', { exact: true }).click();
+	await page.waitForSelector('.ntopo-host-card[data-group-id="g_proxmox_01"]');
+	// Host card is compact/collapsed by default and expands on click or search.
+	const hostCard = page.locator('.ntopo-host-card[data-group-id="g_proxmox_01"]');
+	assert.equal(await hostCard.evaluate(el => el.open), false);
+	await hostCard.locator('summary').click();
+	assert.equal(await hostCard.evaluate(el => el.open), true);
+	assert.equal(await hostCard.locator('.ntopo-host-child').count(), 2);
+	await hostCard.locator('summary').click();
+	assert.equal(await hostCard.evaluate(el => el.open), false);
+	// Switch per-port wiring (multiple items sharing Port 2, including a physical host), NO auto-full-ports rule, and Show only connected devices toggle:
 	const swRow = page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"]');
 	await swRow.getByText('Edit', { exact: true }).click();
 	assert.equal(await page.locator('.nt-switch-cfg').isVisible(), false);
@@ -240,46 +276,54 @@ try {
 	await page.locator('.nt-port-btn[data-ports="8"]').click();
 	assert.equal(await page.locator('#nt-sw-ports').inputValue(), '8');
 	await page.locator('#nt-sw-ports').fill('3');
-	await page.locator('.nt-link-list input[value="router:Gateway"]').check();
-	await page.locator('.nt-link-list input[value="ap:ap-1"]').check();
-	await page.locator('.nt-link-list input[value="dev:02:00:00:00:00:04"]').check();
+	// Assign Router -> P1, Physical host Proxmox-01 -> P2, dev 04 -> P2 (shared port!), AP-1 -> P3.
+	const pickTarget = async (val, port) => {
+		const cb = page.locator(`.nt-link-list input[value="${val}"]`);
+		await cb.check();
+		await cb.locator('xpath=ancestor::div[contains(@class,"nt-link-row")]//select').selectOption(String(port));
+	};
+	await pickTarget('router:Gateway', 1);
+	await pickTarget('group:g_proxmox_01', 2);
+	await pickTarget('dev:02:00:00:00:00:04', 2);
+	await pickTarget('ap:ap-1', 3);
+	// Leave "Show only connected devices" UNCHECKED even though 3/3 ports are occupied (4 links >= 3 ports) -> must still show ALL subnet devices!
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForSelector('[data-type=switch]');
-	// Derived subnet s0 routes through the switch instead of directly from router.
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
 	assert.equal(await page.locator('.nt-link[data-from=\'["router","local"]\'][data-to=\'["segment","s0"]\']').count(), 0);
-	// 3/3 ports occupied -> clicking switch shows ONLY linked devices (+ switch itself = 3 devices).
 	await page.locator('[data-type=switch]').click();
-	assert.equal(await rows.count(), 3);
-	assert.ok((await page.locator('#nt-details').textContent()).includes('all ports occupied'));
-	await page.locator('[data-type=switch]').press('Escape');
-	// Change switch ports to 8 (open ports, not sealed) -> clicking switch shows ALL devices in derived subnet s0 (52 devices = 53 rows across dual-segment Printer).
-	await swRow.getByText('Edit', { exact: true }).click();
-	await page.locator('.nt-port-btn[data-ports="8"]').click();
-	await page.locator('.modal').getByText('Save', { exact: true }).click();
-	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('3/8'));
-	await page.locator('[data-type=switch]').click();
-	assert.equal(await rows.count(), 53);
 	assert.ok((await page.locator('#nt-details').textContent()).includes('All subnet devices'));
+	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 2'));
+	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Proxmox-01'));
+	// All 52 subnet devices present (53 minus 1 grouped host collapse + 2 inside host = 52 .ntopo-dev cards including host+children -> verify count text says "52 devices").
+	assert.equal(await page.locator('.ntopo-tools strong').textContent(), '52 devices');
 	await page.locator('[data-type=switch]').press('Escape');
-	// Check "Nothing else connected" (still 3/8) -> clicking switch restricts back to ONLY linked devices (3).
+	// Now check "Show only connected devices" -> clicking switch shows ONLY connected items grouped by Port 1, Port 2, Port 3!
 	await swRow.getByText('Edit', { exact: true }).click();
-	await page.locator('#nt-sw-sealed').check();
+	await page.locator('#nt-sw-only-linked').check();
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
-	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('sealed'));
+	await page.waitForFunction(() => document.querySelector('[data-type=switch]').textContent.includes('Connected only'));
 	await page.locator('[data-type=switch]').click();
-	assert.equal(await rows.count(), 3);
-	assert.ok((await page.locator('#nt-details').textContent()).includes('nothing else connected'));
+	assert.ok((await page.locator('#nt-details').textContent()).includes('Connected devices only'));
+	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 1' }).count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 2' }).count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 3' }).count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-port-node').count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-host-card[data-group-id="g_proxmox_01"]').count(), 1);
 	// Clicking Internet flows through the wired switch too.
 	await inet.click();
 	assert.equal(await page.locator('[data-type=switch].nt-flow-node').count(), 1);
 	assert.ok((await page.locator('#nt-details').textContent()).includes('Switches'));
 	await inet.press('Escape');
-	// Restore device kind away from switch -> clears switch links and removes switch tier cleanly.
+	// Clean up switch and physical host so subsequent baseline assertions see untouched device rows.
 	await swRow.getByText('Edit', { exact: true }).click();
 	await page.locator('#nt-kind').selectOption('');
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForFunction(() => !document.querySelector('[data-type=switch]'));
+	await page.getByRole('button', { name: /Physical hosts/ }).click();
+	await page.locator('.modal .nt-group-row').getByText('Delete', { exact: true }).click();
+	await page.locator('.modal').getByText('Close', { exact: true }).click();
+	await page.waitForFunction(() => !document.querySelector('.ntopo-host-card'));
 	await page.evaluate(()=>app.ackDevices(Array.from({length:500},(_,i)=>String(i))));
 	assert.deepEqual(await page.evaluate(()=>batches),[256,244]);
 	for (const width of [360,390,400,768,1280]) {

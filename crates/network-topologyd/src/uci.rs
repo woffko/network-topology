@@ -11,6 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{sanitize_label, IpCidr, MacAddr};
 
 /// Hard read cap for any UCI config file (1 MiB).
@@ -24,6 +26,15 @@ pub const MAX_DEVICE_LINKS: usize = 256;
 
 /// Maximum configurable switch port count (`option switch_ports`).
 pub const MAX_SWITCH_PORTS: u16 = 256;
+
+/// Maximum number of manual physical host / device groups (`config group`).
+pub const MAX_DEVICE_GROUPS: usize = 64;
+
+/// Maximum number of member MAC addresses per device group.
+pub const MAX_GROUP_MEMBERS: usize = 128;
+
+/// Maximum length of a group UCI section identifier (`[a-z][a-z0-9_]*`).
+pub const MAX_GROUP_ID_CHARS: usize = 40;
 
 /// Maximum length (in Unicode scalar values) of a `router:` or `ap:` link target suffix.
 const MAX_LINK_TARGET_CHARS: usize = 96;
@@ -70,34 +81,117 @@ pub fn validate_alias(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Validate a UCI-safe physical host group ID (`1..=40` chars, `[a-z][a-z0-9_]*`).
+#[must_use]
+pub fn validate_group_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_GROUP_ID_CHARS {
+        return None;
+    }
+    let mut bytes = trimmed.bytes();
+    if !bytes.next()?.is_ascii_lowercase() {
+        return None;
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Generate a deterministic, unique UCI-safe group ID (`g_<slug>`) from a display name.
+#[must_use]
+pub fn generate_group_id(name: &str, existing: &BTreeMap<String, DeviceGroup>) -> String {
+    let mut slug = String::from("g_");
+    let mut last_us = true;
+    for ch in name.chars() {
+        if slug.len() >= 28 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_us = false;
+        } else if !last_us {
+            slug.push('_');
+            last_us = true;
+        }
+    }
+    while slug.ends_with('_') && slug.len() > 2 {
+        slug.pop();
+    }
+    if slug.len() <= 2 {
+        slug.push_str("host");
+    }
+    if !existing.contains_key(&slug) {
+        return slug;
+    }
+    for idx in 2..=9999u32 {
+        let cand = format!("{slug}_{idx}");
+        if cand.len() <= MAX_GROUP_ID_CHARS && !existing.contains_key(&cand) {
+            return cand;
+        }
+    }
+    format!("g_{}", existing.len().saturating_add(1))
+}
+
+/// Return the target part of a link entry before any optional `@p<N>` port suffix.
+#[must_use]
+pub fn link_target_base(link: &str) -> &str {
+    if let Some((base, suffix)) = link.rsplit_once("@p") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    link
+}
+
 /// Validate and canonicalize one manual switch link target (`router:<name>`,
-/// `ap:<id>`, or `dev:<mac>`). Rejects control characters, empty/oversized IDs,
-/// and non-unicast MAC addresses.
+/// `ap:<id>`, `group:<id>`, or `dev:<mac>`) with optional `@p<1..=256>` port suffix.
+/// Rejects control characters, empty/oversized IDs, out-of-range ports, and non-unicast MACs.
 #[must_use]
 pub fn validate_link_target(raw: &str) -> Option<String> {
     if raw.chars().any(char::is_control) {
         return None;
     }
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("dev:") {
+    let (base, port) = if let Some((head, tail)) = trimmed.rsplit_once("@p") {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            let p = tail.parse::<u16>().ok()?;
+            if p == 0 || p > MAX_SWITCH_PORTS {
+                return None;
+            }
+            (head.trim(), Some(p))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    let canon_base = if let Some(rest) = base.strip_prefix("dev:") {
         let mac = MacAddr::parse(rest.trim()).filter(|m| m.is_usable_unicast())?;
-        return Some(format!("dev:{mac}"));
-    }
-    if let Some(rest) = trimmed.strip_prefix("router:") {
+        format!("dev:{mac}")
+    } else if let Some(rest) = base.strip_prefix("router:") {
         let name = rest.trim();
         if name.is_empty() || name.chars().count() > MAX_LINK_TARGET_CHARS {
             return None;
         }
-        return Some(format!("router:{name}"));
-    }
-    if let Some(rest) = trimmed.strip_prefix("ap:") {
+        format!("router:{name}")
+    } else if let Some(rest) = base.strip_prefix("ap:") {
         let id = rest.trim();
         if id.is_empty() || id.chars().count() > MAX_LINK_TARGET_CHARS {
             return None;
         }
-        return Some(format!("ap:{id}"));
+        format!("ap:{id}")
+    } else {
+        let rest = base.strip_prefix("group:")?;
+        let gid = validate_group_id(rest)?;
+        format!("group:{gid}")
+    };
+
+    match port {
+        Some(p) => Some(format!("{canon_base}@p{p}")),
+        None => Some(canon_base),
     }
-    None
 }
 
 /// One parsed UCI section (`config <stype> ['<name>']`).
@@ -291,6 +385,19 @@ pub struct DaemonConfig {
     /// Minimum interval (seconds, clamped `300..=86400`) between `MASTER` exports to flash.
     pub ha_state_sync_interval: u64,
     pub devices: BTreeMap<MacAddr, DeviceOverride>,
+    pub groups: BTreeMap<String, DeviceGroup>,
+}
+
+/// User-defined physical host / device group persisted in `/etc/config/network-topology`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_mac: Option<MacAddr>,
+    pub members: Vec<MacAddr>,
 }
 
 /// User-defined metadata persisted per MAC in `/etc/config/network-topology`.
@@ -301,7 +408,7 @@ pub struct DeviceOverride {
     pub known: bool,
     pub links: Vec<String>,
     pub switch_ports: u16,
-    pub switch_sealed: bool,
+    pub switch_only_linked: bool,
 }
 
 impl DeviceOverride {
@@ -312,7 +419,7 @@ impl DeviceOverride {
             && !self.known
             && self.links.is_empty()
             && self.switch_ports == 0
-            && !self.switch_sealed
+            && !self.switch_only_linked
     }
 }
 
@@ -336,6 +443,7 @@ impl Default for DaemonConfig {
             ha_state_sync: true,
             ha_state_sync_interval: 1800,
             devices: BTreeMap::new(),
+            groups: BTreeMap::new(),
         }
     }
 }
@@ -388,7 +496,7 @@ impl DaemonConfig {
         let mut cfg = Self::default();
         let sections = parse_uci_allowlisted(
             text,
-            &["global", "device"],
+            &["global", "device", "group"],
             &[
                 "enabled",
                 "interval",
@@ -412,14 +520,20 @@ impl DaemonConfig {
                 "known",
                 "link_to",
                 "switch_ports",
+                "switch_only_linked",
                 "switch_sealed",
+                "primary_mac",
+                "member_mac",
             ],
         );
+        let mut assigned_macs = BTreeSet::new();
         for sec in sections {
             if sec.stype == "global" {
                 cfg.apply_global_section(&sec);
             } else if sec.stype == "device" {
                 cfg.apply_device_section(&sec);
+            } else if sec.stype == "group" {
+                cfg.apply_group_section(&sec, &mut assigned_macs);
             }
         }
         // Ensure `total_rate >= rate_per_iface` up to hard 50 pps cap.
@@ -525,7 +639,7 @@ impl DaemonConfig {
                 break;
             }
             if let Some(canon) = validate_link_target(&raw) {
-                if canon != own_target {
+                if link_target_base(&canon) != own_target {
                     link_set.insert(canon);
                 }
             }
@@ -536,9 +650,10 @@ impl DaemonConfig {
             .get("switch_ports")
             .and_then(|s| s.parse::<u16>().ok())
             .map_or(0, |v| v.min(MAX_SWITCH_PORTS));
-        let switch_sealed = sec
+        let switch_only_linked = sec
             .options
-            .get("switch_sealed")
+            .get("switch_only_linked")
+            .or_else(|| sec.options.get("switch_sealed"))
             .is_some_and(|s| parse_uci_bool(s, false));
         self.devices.insert(
             mac,
@@ -548,7 +663,66 @@ impl DaemonConfig {
                 known,
                 links,
                 switch_ports,
-                switch_sealed,
+                switch_only_linked,
+            },
+        );
+    }
+
+    fn apply_group_section(&mut self, sec: &UciSection, assigned_macs: &mut BTreeSet<MacAddr>) {
+        if self.groups.len() >= MAX_DEVICE_GROUPS {
+            return;
+        }
+        let Some(id) = sec.name.as_deref().and_then(validate_group_id) else {
+            return;
+        };
+        let name = sec
+            .options
+            .get("name")
+            .map(|s| sanitize_label(s, MAX_ALIAS_CHARS))
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let kind = sec
+            .options
+            .get("kind")
+            .filter(|s| is_valid_device_kind(s))
+            .cloned()
+            .unwrap_or_default();
+        let primary_mac = sec
+            .options
+            .get("primary_mac")
+            .and_then(|s| MacAddr::parse(s))
+            .filter(|m| m.is_usable_unicast() && !assigned_macs.contains(m));
+        let mut member_set = BTreeSet::new();
+        if let Some(pm) = primary_mac {
+            member_set.insert(pm);
+        }
+        for raw in sec.multi_values("member_mac", true) {
+            if member_set.len() >= MAX_GROUP_MEMBERS {
+                break;
+            }
+            if let Some(mac) = MacAddr::parse(&raw).filter(|m| m.is_usable_unicast()) {
+                if !assigned_macs.contains(&mac) {
+                    member_set.insert(mac);
+                }
+            }
+        }
+        if member_set.is_empty() {
+            return;
+        }
+        for &m in &member_set {
+            assigned_macs.insert(m);
+        }
+        let members: Vec<MacAddr> = member_set.into_iter().collect();
+        self.groups.insert(
+            id.clone(),
+            DeviceGroup {
+                id,
+                name,
+                kind,
+                primary_mac: primary_mac.filter(|m| members.contains(m)),
+                members,
             },
         );
     }
@@ -630,8 +804,8 @@ impl DaemonConfig {
                     dev.switch_ports.min(MAX_SWITCH_PORTS)
                 );
             }
-            if dev.switch_sealed {
-                out.push_str("\toption switch_sealed '1'\n");
+            if dev.switch_only_linked {
+                out.push_str("\toption switch_only_linked '1'\n");
             }
             for link in &dev.links {
                 if let Some(canon) = validate_link_target(link) {
@@ -639,7 +813,32 @@ impl DaemonConfig {
                 }
             }
         }
+
+        self.render_groups_uci(&mut out);
         out
+    }
+
+    fn render_groups_uci(&self, out: &mut String) {
+        for grp in self.groups.values() {
+            if grp.name.is_empty() || grp.members.is_empty() {
+                continue;
+            }
+            let Some(gid) = validate_group_id(&grp.id) else {
+                continue;
+            };
+            out.push('\n');
+            let _ = writeln!(out, "config group '{gid}'");
+            let _ = writeln!(out, "\toption name '{}'", escape_uci_single(&grp.name));
+            if !grp.kind.is_empty() {
+                let _ = writeln!(out, "\toption kind '{}'", escape_uci_single(&grp.kind));
+            }
+            if let Some(pm) = grp.primary_mac {
+                let _ = writeln!(out, "\toption primary_mac '{pm}'");
+            }
+            for mac in &grp.members {
+                let _ = writeln!(out, "\tlist member_mac '{mac}'");
+            }
+        }
     }
 
     /// Persist `/etc/config/network-topology` atomically where parent is writable,
@@ -1331,6 +1530,8 @@ config peer
     #[test]
     fn device_link_to_validates_canonicalizes_and_roundtrips() {
         let sw_mac = MacAddr::parse("02:00:00:00:00:50").unwrap();
+        let m1 = MacAddr::parse("02:00:00:00:00:1a").unwrap();
+        let m2 = MacAddr::parse("02:00:00:00:00:1b").unwrap();
         let raw = r"
 config global 'main'
 	option enabled '1'
@@ -1341,30 +1542,54 @@ config device 'd_020000000050'
 	option kind 'switch'
 	option known '1'
 	option switch_ports '8'
-	option switch_sealed '1'
-	list link_to 'router:router-primary'
-	list link_to 'ap:apcontroller:ap1'
-	list link_to 'dev:02:00:00:00:00:1A'
-	list link_to 'dev:02:00:00:00:00:50'
+	option switch_only_linked '1'
+	list link_to 'router:router-primary@p1'
+	list link_to 'ap:apcontroller:ap1@p4'
+	list link_to 'group:g_proxmox@p2'
+	list link_to 'dev:02:00:00:00:00:1A@p2'
+	list link_to 'dev:02:00:00:00:00:50@p3'
 	list link_to 'dev:ff:ff:ff:ff:ff:ff'
+	list link_to 'router:bad@p0'
+	list link_to 'router:bad@p999'
 	list link_to 'invalid:foo'
-	list link_to 'router:router-primary'
+	list link_to 'router:router-primary@p1'
+
+config group 'g_proxmox'
+	option name 'Proxmox-01'
+	option kind 'server'
+	option primary_mac '02:00:00:00:00:1a'
+	list member_mac '02:00:00:00:00:1a'
+	list member_mac '02:00:00:00:00:1b'
 ";
         let cfg = DaemonConfig::parse_uci(raw);
         let dev = &cfg.devices[&sw_mac];
         assert_eq!(
             dev.links,
             vec![
-                "ap:apcontroller:ap1".to_owned(),
-                "dev:02:00:00:00:00:1a".to_owned(),
-                "router:router-primary".to_owned(),
+                "ap:apcontroller:ap1@p4".to_owned(),
+                "dev:02:00:00:00:00:1a@p2".to_owned(),
+                "group:g_proxmox@p2".to_owned(),
+                "router:router-primary@p1".to_owned(),
             ]
         );
+        let grp = &cfg.groups["g_proxmox"];
+        assert_eq!(grp.name, "Proxmox-01");
+        assert_eq!(grp.kind, "server");
+        assert_eq!(grp.primary_mac, Some(m1));
+        assert_eq!(grp.members, vec![m1, m2]);
+
         let reparsed = DaemonConfig::parse_uci(&cfg.render_uci());
         assert_eq!(reparsed.devices[&sw_mac], *dev);
+        assert_eq!(reparsed.groups["g_proxmox"], *grp);
         assert_eq!(dev.switch_ports, 8);
-        assert!(dev.switch_sealed);
+        assert!(dev.switch_only_linked);
         assert!(validate_link_target("router:bad\nline").is_none());
         assert!(validate_link_target("dev:00:00:00:00:00:00").is_none());
+        assert!(validate_link_target("group:BAD-ID").is_none());
+        // Legacy switch_sealed remains readable as switch_only_linked
+        let legacy = DaemonConfig::parse_uci(
+            "config device 'd_020000000050'\n\toption mac '02:00:00:00:00:50'\n\toption switch_sealed '1'\n",
+        );
+        assert!(legacy.devices[&sw_mac].switch_only_linked);
     }
 }

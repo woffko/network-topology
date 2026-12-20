@@ -47,6 +47,17 @@ function uplinkActivePeer(u) {
 	return !!(u.peer_up && u.peer_mwan3_status !== 'offline' && u.peer_mwan3_status !== 'disabled');
 }
 
+function parseLinkTarget(raw) {
+	const s = String(raw || '');
+	const m = s.match(/^(.*)@p(\d+)$/);
+	if (m) {
+		const p = Number(m[2]);
+		if (Number.isInteger(p) && p >= 1 && p <= 256)
+			return { raw: s, base: m[1], port: p };
+	}
+	return { raw: s, base: s, port: null };
+}
+
 function parseMac(s) {
 	if (!s || typeof s !== 'string') return null;
 	const parts = s.trim().split(':');
@@ -313,6 +324,14 @@ function build(snap) {
 	}
 
 	const apById = new Map((snap.access_points || []).map(a => [a.id, a]));
+	const groupsById = new Map();
+	const groupByMac = new Map();
+	for (const g of snap.groups || []) {
+		if (!g || !g.id) continue;
+		groupsById.set(g.id, g);
+		for (const mac of g.members || [])
+			groupByMac.set(String(mac).toLowerCase(), g);
+	}
 	const wiredSwitches = Array.from(devices.values())
 		.filter(d => (d.kind || d.inferred_kind) === 'switch' && Array.isArray(d.links) && d.links.length > 0)
 		.sort((a, b) => (a.alias || a.hostname || a.mac).localeCompare(b.alias || b.hostname || b.mac) || a.mac.localeCompare(b.mac));
@@ -325,7 +344,10 @@ function build(snap) {
 			linkedApIds: [],
 			directDeviceMacs: new Set(),
 			directSegIds: new Set(),
-			linkedLabels: [],
+			portBindings: [],
+			devicePort: new Map(),
+			groupPort: new Map(),
+			usedPorts: new Set(),
 			parentSwitch: null,
 			childSwitches: [],
 			depth: -1
@@ -339,7 +361,12 @@ function build(snap) {
 	for (const rec of switchRecs.values()) {
 		const d = rec.dev;
 		const seenRouterKeys = new Set();
-		for (const target of d.links || []) {
+		for (const rawTarget of d.links || []) {
+			const parsed = parseLinkTarget(rawTarget);
+			const target = parsed.base;
+			const port = parsed.port;
+			if (port != null) rec.usedPorts.add(port);
+
 			if (target.startsWith('router:')) {
 				const rName = target.slice(7).toLowerCase();
 				const matched = routerNodes.filter(r =>
@@ -350,20 +377,29 @@ function build(snap) {
 						seenRouterKeys.add(r.key);
 						rec.linkedRouters.push(r);
 					}
+					const rIp = (r.raw.addresses || []).find(a => !a.startsWith('fe80:'));
+					rec.portBindings.push({
+						port, kind: 'router', label: r.title, sub: rIp || '',
+						key: r.key, online: r.raw.online !== false
+					});
 				}
-				if (!matched.length)
-					rec.linkedLabels.push(target.slice(7));
+				if (!matched.length) {
+					rec.portBindings.push({
+						port, kind: 'router', label: target.slice(7), sub: _('Offline'), online: false
+					});
+				}
 			} else if (target.startsWith('ap:')) {
 				const apId = target.slice(3);
 				if (!rec.linkedApIds.includes(apId))
 					rec.linkedApIds.push(apId);
 				const ap = apById.get(apId);
 				if (ap) {
-					rec.linkedLabels.push(join([ap.name, ap.ip]));
 					const cands = byIp.get(ap.ip);
 					const owner = cands && cands.size === 1 ? devices.get(cands.values().next().value) : null;
 					if (owner) {
 						rec.directDeviceMacs.add(owner.mac);
+						if (port != null && !rec.devicePort.has(owner.mac))
+							rec.devicePort.set(owner.mac, port);
 						for (const a of owner.addresses || [])
 							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
 					}
@@ -371,8 +407,53 @@ function build(snap) {
 						for (const s of regularSegments)
 							if (cidrContainsIp(s.cidr, ap.ip)) rec.directSegIds.add(s.id);
 					}
+					rec.portBindings.push({
+						port, kind: 'ap', label: ap.name, sub: join([ap.model, ap.ip]),
+						mac: owner ? owner.mac : null, key: key('access_point', apId),
+						online: ap.online !== false
+					});
 				} else {
-					rec.linkedLabels.push(apId);
+					rec.portBindings.push({
+						port, kind: 'ap', label: apId, sub: _('Offline'), online: false
+					});
+				}
+			} else if (target.startsWith('group:')) {
+				const gid = target.slice(6);
+				const grp = groupsById.get(gid);
+				if (grp) {
+					if (port != null && !rec.groupPort.has(gid))
+						rec.groupPort.set(gid, port);
+					const memberMacs = [];
+					let anyOnline = false;
+					let primaryIp = '';
+					for (const rawMac of grp.members || []) {
+						const mac = String(rawMac).toLowerCase();
+						if (mac === d.mac.toLowerCase()) continue;
+						const ld = devices.get(mac);
+						if (ld) {
+							memberMacs.push(ld.mac);
+							rec.directDeviceMacs.add(ld.mac);
+							if (port != null && !rec.devicePort.has(ld.mac))
+								rec.devicePort.set(ld.mac, port);
+							if ((ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok))
+								anyOnline = true;
+							if (!primaryIp || (grp.primary_mac && mac === grp.primary_mac.toLowerCase())) {
+								const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
+								if (firstIp) primaryIp = firstIp.ip;
+							}
+							for (const a of ld.addresses || [])
+								if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
+						}
+					}
+					rec.portBindings.push({
+						port, kind: 'group', groupId: gid, label: grp.name,
+						sub: join([primaryIp, _('%d devices').format((grp.members || []).length)]),
+						macs: memberMacs, online: anyOnline
+					});
+				} else {
+					rec.portBindings.push({
+						port, kind: 'group', groupId: gid, label: gid, sub: _('Offline'), macs: [], online: false
+					});
 				}
 			} else if (target.startsWith('dev:')) {
 				const mac = target.slice(4).toLowerCase();
@@ -381,21 +462,40 @@ function build(snap) {
 					if (!rec.linkedSwitchMacs.includes(mac))
 						rec.linkedSwitchMacs.push(mac);
 					const peerSw = switchRecs.get(mac).dev;
-					rec.linkedLabels.push(peerSw.alias || peerSw.hostname || peerSw.mac);
+					if (port != null && !rec.devicePort.has(peerSw.mac))
+						rec.devicePort.set(peerSw.mac, port);
+					const firstIp = (peerSw.addresses || []).find(a => !a.ip.startsWith('fe80:'));
+					rec.portBindings.push({
+						port, kind: 'switch', label: peerSw.alias || peerSw.hostname || peerSw.mac,
+						sub: firstIp ? firstIp.ip : peerSw.mac, mac: peerSw.mac,
+						key: key('switch', peerSw.mac),
+						online: (peerSw.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
+					});
 				} else {
 					const ld = devices.get(mac);
 					if (ld) {
 						rec.directDeviceMacs.add(ld.mac);
+						if (port != null && !rec.devicePort.has(ld.mac))
+							rec.devicePort.set(ld.mac, port);
 						const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
-						rec.linkedLabels.push(join([ld.alias || ld.hostname || ld.mac, firstIp && firstIp.ip]));
+						rec.portBindings.push({
+							port, kind: 'device', label: ld.alias || ld.hostname || ld.mac,
+							sub: firstIp ? firstIp.ip : ld.mac, mac: ld.mac,
+							online: (ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
+						});
 						for (const a of ld.addresses || [])
 							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
 					} else {
-						rec.linkedLabels.push(mac);
+						rec.portBindings.push({
+							port, kind: 'device', label: mac, sub: _('Offline'), mac, online: false
+						});
 					}
 				}
 			}
 		}
+		rec.portBindings.sort((a, b) =>
+			(a.port == null ? 9999 : a.port) - (b.port == null ? 9999 : b.port) ||
+			a.label.localeCompare(b.label));
 	}
 
 	// Symmetrize switch-to-switch links so BFS finds parent -> child regardless of which switch saved the link.
@@ -472,14 +572,18 @@ function build(snap) {
 
 		const attachedCount = (d.links || []).length;
 		const ports = Number(d.switch_ports) || 0;
-		const sealed = !!d.switch_sealed;
-		const allPortsFilled = ports > 0 && attachedCount >= ports;
-		const strictMembers = sealed || allPortsFilled;
+		const onlyLinked = !!(d.switch_only_linked || d.switch_sealed);
+		const usedPorts = rec.usedPorts.size;
+		const freePorts = [];
+		if (ports > 0) {
+			for (let p = 1; p <= ports; p++)
+				if (!rec.usedPorts.has(p)) freePorts.push(p);
+		}
 
 		const members = new Set([d.mac]);
 		for (const mac of rec.directDeviceMacs) members.add(mac);
 		for (const ch of rec.childSwitches) members.add(ch.dev.mac);
-		if (!strictMembers) {
+		if (!onlyLinked) {
 			for (const sid of rec.derivedSegIds) {
 				const segMembers = bySegment.get(sid);
 				if (segMembers)
@@ -494,11 +598,13 @@ function build(snap) {
 		const rawName = d.alias || d.hostname || d.mac;
 		const title = /switch|коммутатор|свитч/i.test(rawName) ? rawName : rawName + ' · ' + _('Switch');
 		const portLine = ports > 0
-			? join([_('Ports: %d/%d').format(attachedCount, ports), strictMembers ? (sealed ? _('sealed') : _('full')) : null])
-			: join([_('Linked: %d').format(attachedCount), sealed ? _('sealed') : null]);
-		const countLine = rec.derivedSegIds.size
-			? join([_('%d subnets').format(rec.derivedSegIds.size), _('%d devices').format(members.size)])
-			: _('%d devices').format(members.size);
+			? join([_('Ports: %d/%d').format(usedPorts, ports), _('%d linked').format(attachedCount)])
+			: _('Linked: %d').format(attachedCount);
+		const countLine = onlyLinked
+			? join([_('Connected only'), _('%d devices').format(members.size)])
+			: (rec.derivedSegIds.size
+				? join([_('%d subnets').format(rec.derivedSegIds.size), _('%d devices').format(members.size)])
+				: _('%d devices').format(members.size));
 
 		const onActivePath = rec.linkedRouters.length > 0
 			? rec.linkedRouters.some(r => r.isPrimary)
@@ -518,13 +624,13 @@ function build(snap) {
 			vendor: d.vendor,
 			up,
 			ports,
+			used_ports: usedPorts,
+			free_ports: freePorts,
 			attached_count: attachedCount,
-			sealed,
-			all_ports_filled: allPortsFilled,
-			strict_members: strictMembers,
+			only_linked: onlyLinked,
 			upstream: upstreamLabels,
 			subnets: subnetLabels,
-			linked_labels: rec.linkedLabels
+			port_bindings: rec.portBindings
 		}, title, [
 			join([nonLlIps[0], d.vendor]),
 			portLine,
@@ -532,6 +638,11 @@ function build(snap) {
 		], members, up, tone);
 		node._depth = rec.depth;
 		node.onFlowPath = !!(onActivePath && up !== false);
+		node.onlyLinked = onlyLinked;
+		node.portBindings = rec.portBindings;
+		node.devicePort = rec.devicePort;
+		node.groupPort = rec.groupPort;
+		node.switchPorts = ports;
 		rec.node = node;
 
 		if (rec.linkedRouters.length > 0) {
@@ -667,7 +778,7 @@ function build(snap) {
 		});
 	}
 
-	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, internetKey, devices, bySegment, byAp, problems, unmapped, uplinkOnly };
+	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, internetKey, devices, groupsById, groupByMac, bySegment, byAp, problems, unmapped, uplinkOnly };
 }
 
 function mark(root, selected, hover) {

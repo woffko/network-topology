@@ -56,10 +56,29 @@ var callRefresh = rpc.declare({
 var callSetAlias = rpc.declare({
 	object: 'network-topology',
 	method: 'set_alias',
-	params: ['mac', 'name', 'kind', 'links', 'switch_ports', 'switch_sealed'],
+	params: ['mac', 'name', 'kind', 'links', 'switch_ports', 'switch_only_linked'],
 	reject: true,
 	expect: {}
 });
+
+var callSetGroup = rpc.declare({
+	object: 'network-topology',
+	method: 'set_group',
+	params: ['id', 'name', 'kind', 'primary_mac', 'members', 'delete'],
+	reject: true,
+	expect: {}
+});
+
+function parseLinkTarget(raw) {
+	var s = String(raw || '');
+	var m = s.match(/^(.*)@p(\d+)$/);
+	if (m) {
+		var p = Number(m[2]);
+		if (Number.isInteger(p) && p >= 1 && p <= 256)
+			return { raw: s, base: m[1], port: p };
+	}
+	return { raw: s, base: s, port: null };
+}
 
 var callAck = rpc.declare({
 	object: 'network-topology',
@@ -137,7 +156,7 @@ function roleLabel(role) {
 	}
 }
 
-const collections = ['uplinks','nodes','segments','access_points','wireguard','lldp_neighbors','devices','findings'];
+const collections = ['uplinks','nodes','segments','access_points','wireguard','lldp_neighbors','groups','devices','findings'];
 const kinds = new Map(DEVICE_KINDS);
 
 function kindLabel(kind) {
@@ -183,10 +202,11 @@ async function snapshot(since, retry) {
 	return snap;
 }
 
-function searchable(d) {
+function searchable(d, model) {
 	const f = d.fingerprint || {}, w = d.wifi || {}, l = d.lldp || {};
+	const grp = model && d.group_id && model.groupsById ? model.groupsById.get(d.group_id) : null;
 	return [d.alias, d.hostname, d.vendor, d.mac, d.kind, d.inferred_kind,
-		kindLabel(d.kind || d.inferred_kind), d.bridge_port, w.ap, w.ssid, l.sys_name, l.port_id,
+		kindLabel(d.kind || d.inferred_kind), grp && grp.name, d.bridge_port, w.ap, w.ssid, l.sys_name, l.port_id,
 		l.port_desc, f.ptr, f.ssh_banner, f.http_title, f.http_server, f.https_cn,
 		...d.addresses.map(a => a.ip)].filter(Boolean).join(' ').toLowerCase();
 }
@@ -233,6 +253,12 @@ function groupsFor(view, model, records) {
 		case 'kind':
 			add(d.kind || d.inferred_kind, kindLabel(d.kind || d.inferred_kind), d, undefined, d.kind || d.inferred_kind ? 0 : 2);
 			break;
+		case 'host': {
+			const grp = d.group_id && model.groupsById ? model.groupsById.get(d.group_id) : null;
+			if (grp) add('host:' + grp.id, grp.name, d, undefined, 0);
+			else add('standalone', _('Standalone devices'), d, undefined, 1);
+			break;
+		}
 		default:
 			add(null, _('Devices'), d, undefined, 0);
 		}
@@ -283,8 +309,8 @@ return view.extend({
 		this.scope = E('select', { 'aria-label': _('Selected node'),
 			change: () => this.selectNode(this.scope.value || null, true) });
 		this.grouping = E('select', { 'aria-label': _('Group by'), change: () => this.updateList() }, [
-			option('segment', _('By segment')), option('ap', _('By access point')),
-			option('kind', _('By type')), option('flat', _('Flat list'))
+			option('segment', _('By segment')), option('host', _('By physical host')),
+			option('ap', _('By access point')), option('kind', _('By type')), option('flat', _('Flat list'))
 		]);
 		const filters = E('div', { 'class': 'ntopo-chips' });
 		for (const [id,label] of [['all',_('All')],['online',_('Online')],['wifi',_('Wi-Fi')],
@@ -309,6 +335,8 @@ return view.extend({
 		}
 		this.ackButton = button('', () => this.confirmAck());
 		if (!this.writable) this.ackButton.hidden = true;
+		this.groupsButton = button(_('Physical hosts'), () => this.openGroupsModal());
+		this.expandedHosts = new Set();
 		const reset = button(_('All nodes'), () => this.selectNode(null, true));
 		this.rootEl = E('div', { 'class': 'ntopo-root', keydown: ev => {
 			if (ev.key === 'Escape' && !ev.target.matches('input, select, textarea') && !this.dialog)
@@ -323,7 +351,7 @@ return view.extend({
 				this.diagram, this.panel
 			]),
 			E('section', { 'class': 'ntopo-card' }, [
-				E('div', { 'class': 'ntopo-tools' }, [this.search, this.grouping, this.count, this.ackButton,
+				E('div', { 'class': 'ntopo-tools' }, [this.search, this.grouping, this.groupsButton, this.count, this.ackButton,
 					button(_('Back to map'), () => {
 						const target = this.diagram.querySelector('[aria-pressed="true"]') || this.scope;
 						target.focus({ preventScroll: true });
@@ -396,7 +424,10 @@ return view.extend({
 		this.model = graph.build(snap);
 		this.model.segmentNames = new Map();
 		this.index = new Map();
-		for (const d of this.model.devices.values()) this.index.set(d.mac, searchable(d));
+		for (const d of this.model.devices.values()) this.index.set(d.mac, searchable(d, this.model));
+		const groupCount = this.model.groupsById ? this.model.groupsById.size : 0;
+		this.groupsButton.hidden = !this.writable && groupCount === 0;
+		this.groupsButton.textContent = groupCount > 0 ? _('Physical hosts (%d)').format(groupCount) : _('Physical hosts');
 		this.scope.replaceChildren(option('', _('All nodes')));
 		for (const n of this.model.nodes.values()) {
 			let label = n.type === 'segment' ? n.raw.interface + ' · ' + n.title : n.title;
@@ -417,7 +448,7 @@ return view.extend({
 		])));
 		this.draw();
 		this.showSelection();
-		if (this.dialog) this.refreshDialog();
+		if (this.dialog && this.dialog.type === 'device') this.refreshDialog();
 	},
 
 	draw: function () {
@@ -466,7 +497,7 @@ return view.extend({
 		this.ackButton.hidden = !this.writable || !this.unconfirmed.length;
 		this.ackButton.textContent = _('Confirm shown (%d)').format(this.unconfirmed.length);
 		const view = this.grouping.value;
-		const groups = groupsFor(view, m, records);
+		const selectedSwitch = n && n.type === 'switch' ? n : null;
 		const nodes = [], keep = new Map();
 		const focus = document.activeElement;
 		const focusedRow = this.results.contains(focus) && focus.closest('.ntopo-dev');
@@ -475,36 +506,236 @@ return view.extend({
 		const anchor = Array.from(this.results.querySelectorAll('.ntopo-dev')).find(row => row.getBoundingClientRect().bottom > 0);
 		const oldTop = anchor && anchor.getBoundingClientRect().top;
 		if (!this.collapsedGroups) this.collapsedGroups = new Set();
-		for (const g of groups) {
-			if (view === 'segment' && n && n.type === 'segment' && n.id !== g.segment) continue;
-			const gKey = view + ':' + g.id;
-			const grid = E('div', { 'class': 'ntopo-dev-grid' });
-			const head = E('summary', { 'class': 'ntopo-seg-head' }, [
-				textEl('span', { 'class': 'ntopo-seg-title' }, g.title),
-				textEl('span', { 'class': 'ntopo-seg-count' }, _('%d devices').format(g.devices.length))
-			]);
-			const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
-			card.open = !this.collapsedGroups.has(gKey);
-			card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
-			for (const dev of g.devices) {
-				const id = JSON.stringify([g.segment || view, dev.mac]);
-				const signature = details.presence(dev) + '\0' + JSON.stringify(dev);
+
+		const renderDeviceGrid = (grid, devList, scopeKey, segment, portOverride) => {
+			const seenHost = new Set();
+			const byHost = new Map();
+			for (const dev of devList) {
+				const gid = dev.group_id && m.groupsById && m.groupsById.has(dev.group_id) ? dev.group_id : null;
+				if (gid) {
+					if (!byHost.has(gid)) byHost.set(gid, []);
+					byHost.get(gid).push(dev);
+				}
+			}
+			for (const dev of devList) {
+				const gid = dev.group_id && m.groupsById && m.groupsById.has(dev.group_id) ? dev.group_id : null;
+				if (gid) {
+					if (seenHost.has(gid)) continue;
+					seenHost.add(gid);
+					const grp = m.groupsById.get(gid);
+					const members = byHost.get(gid) || [];
+					const swPort = portOverride != null
+						? portOverride
+						: (selectedSwitch && selectedSwitch.groupPort && selectedSwitch.groupPort.get(gid)) ||
+						  (selectedSwitch && selectedSwitch.devicePort && members.map(x => selectedSwitch.devicePort.get(x.mac)).find(Boolean)) || null;
+					grid.appendChild(this.buildHostCard(grp, members, scopeKey, segment, query, swPort));
+					continue;
+				}
+				const swPort = portOverride != null ? portOverride : (selectedSwitch && selectedSwitch.devicePort ? selectedSwitch.devicePort.get(dev.mac) : null);
+				const id = JSON.stringify([scopeKey, dev.mac]);
+				const signature = details.presence(dev) + '\0' + String(swPort || '') + '\0' + JSON.stringify(dev);
 				let item = this.rows.get(id);
 				if (!item || item.signature !== signature)
-					item = { signature, row: this.buildDeviceRow(dev, g.segment) };
+					item = { signature, row: this.buildDeviceRow(dev, segment, { switchPort: swPort }) };
 				if (focusedRow && this.rows.get(id)?.row === focusedRow)
 					restore = item.row.querySelectorAll('button')[focusedAction] || item.row.querySelector('button');
 				keep.set(id, item);
 				grid.appendChild(item.row);
 			}
-			nodes.push(card);
+		};
+
+		if (selectedSwitch && selectedSwitch.onlyLinked) {
+			const recordMap = new Map(records.map(d => [d.mac, d]));
+			const byPort = new Map();
+			for (const b of selectedSwitch.portBindings || []) {
+				const pk = b.port != null ? b.port : 0;
+				if (!byPort.has(pk)) byPort.set(pk, []);
+				byPort.get(pk).push(b);
+			}
+			const portKeys = Array.from(byPort.keys()).sort((a, b) => (a === 0 ? 9999 : a) - (b === 0 ? 9999 : b));
+			const shownMacs = new Set();
+			for (const pk of portKeys) {
+				const entries = byPort.get(pk);
+				const portDevs = [];
+				const portDevSeen = new Set();
+				const extraCards = [];
+				for (const entry of entries) {
+					if (entry.kind === 'router') {
+						if (!query || (entry.label + ' ' + entry.sub).toLowerCase().includes(query))
+							extraCards.push(this.buildPortNodeCard(entry, pk));
+					} else if (entry.kind === 'ap') {
+						const owner = entry.mac && recordMap.get(entry.mac);
+						if (owner && !portDevSeen.has(owner.mac)) {
+							portDevSeen.add(owner.mac);
+							portDevs.push(owner);
+							shownMacs.add(owner.mac);
+						} else if (!owner && (!query || (entry.label + ' ' + entry.sub).toLowerCase().includes(query))) {
+							extraCards.push(this.buildPortNodeCard(entry, pk));
+						}
+					} else if (entry.kind === 'group') {
+						for (const mac of entry.macs || []) {
+							const dev = recordMap.get(mac);
+							if (dev && !portDevSeen.has(dev.mac)) {
+								portDevSeen.add(dev.mac);
+								portDevs.push(dev);
+								shownMacs.add(dev.mac);
+							}
+						}
+					} else if (entry.mac) {
+						const dev = recordMap.get(entry.mac);
+						if (dev && !portDevSeen.has(dev.mac)) {
+							portDevSeen.add(dev.mac);
+							portDevs.push(dev);
+							shownMacs.add(dev.mac);
+						}
+					}
+				}
+				if (!extraCards.length && !portDevs.length) continue;
+				const gKey = 'swport:' + selectedSwitch.id + ':' + pk;
+				const grid = E('div', { 'class': 'ntopo-dev-grid' });
+				for (const c of extraCards) grid.appendChild(c);
+				renderDeviceGrid(grid, portDevs, gKey, undefined, pk > 0 ? pk : null);
+				const totalHere = extraCards.length + portDevs.length;
+				const head = E('summary', { 'class': 'ntopo-seg-head' }, [
+					textEl('span', { 'class': 'ntopo-seg-title' }, pk > 0 ? _('Port %d').format(pk) : _('Unassigned port')),
+					textEl('span', { 'class': 'ntopo-seg-count' }, _('%d connected').format(totalHere))
+				]);
+				const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
+				card.open = !this.collapsedGroups.has(gKey);
+				card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
+				nodes.push(card);
+			}
+			const remaining = records.filter(d => !shownMacs.has(d.mac));
+			if (remaining.length) {
+				const gKey = 'swself:' + selectedSwitch.id;
+				const grid = E('div', { 'class': 'ntopo-dev-grid' });
+				renderDeviceGrid(grid, remaining, gKey, undefined, null);
+				const head = E('summary', { 'class': 'ntopo-seg-head' }, [
+					textEl('span', { 'class': 'ntopo-seg-title' }, selectedSwitch.title),
+					textEl('span', { 'class': 'ntopo-seg-count' }, _('%d devices').format(remaining.length))
+				]);
+				const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
+				card.open = !this.collapsedGroups.has(gKey);
+				card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
+				nodes.push(card);
+			}
+		} else {
+			const groups = groupsFor(view, m, records);
+			for (const g of groups) {
+				if (view === 'segment' && n && n.type === 'segment' && n.id !== g.segment) continue;
+				const gKey = view + ':' + g.id;
+				const grid = E('div', { 'class': 'ntopo-dev-grid' });
+				const head = E('summary', { 'class': 'ntopo-seg-head' }, [
+					textEl('span', { 'class': 'ntopo-seg-title' }, g.title),
+					textEl('span', { 'class': 'ntopo-seg-count' }, _('%d devices').format(g.devices.length))
+				]);
+				const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
+				card.open = !this.collapsedGroups.has(gKey);
+				card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
+				renderDeviceGrid(grid, g.devices, g.segment || view, g.segment, null);
+				nodes.push(card);
+			}
 		}
 		this.rows = keep;
-		this.results.className = view === 'flat' ? 'nt-flat' : 'ntopo-groups';
+		this.results.className = view === 'flat' && !(selectedSwitch && selectedSwitch.onlyLinked) ? 'nt-flat' : 'ntopo-groups';
 		this.results.replaceChildren(...(nodes.length ? nodes : [textEl('p', {}, _('No matching devices'))]));
 		if (restore) restore.focus({ preventScroll: true });
 		if (anchor && anchor.isConnected && oldTop < 100 && !this.dialog) window.scrollBy(0, anchor.getBoundingClientRect().top - oldTop);
 		this.showFindings(new Set(records.map(d => d.mac)));
+	},
+
+	buildPortNodeCard: function (entry, portNum) {
+		const roleTag = entry.kind === 'router' ? _('Router') : _('Access point');
+		const tags = [
+			textEl('span', { 'class': 'ntopo-tag' + (entry.online ? ' ok' : ' warn') }, entry.online ? _('Online') : _('Offline')),
+			textEl('span', { 'class': 'ntopo-tag' }, roleTag)
+		];
+		if (portNum > 0) tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, _('Port %d').format(portNum)));
+		const children = [
+			E('div', { 'class': 'ntopo-dev-top' }, [
+				textEl('span', { 'class': 'ntopo-dev-name' }, entry.label),
+				textEl('span', { 'class': 'ntopo-dev-ip' }, entry.sub || '')
+			]),
+			E('div', { 'class': 'ntopo-tags' }, tags)
+		];
+		if (entry.key && this.model.nodes.has(entry.key)) {
+			children.push(E('div', { 'class': 'ntopo-dev-actions' }, [
+				button(_('Select on map'), () => this.selectNode(entry.key, true), 'btn ntopo-dev-btn')
+			]));
+		}
+		return E('div', { 'class': 'ntopo-dev ntopo-port-node' }, children);
+	},
+
+	buildHostCard: function (grp, members, scopeKey, segment, query, switchPort) {
+		const hostKey = scopeKey + ':host:' + grp.id;
+		const sorted = members.slice().sort((a, b) => {
+			const pa = grp.primary_mac && a.mac.toLowerCase() === grp.primary_mac.toLowerCase() ? 0 : 1;
+			const pb = grp.primary_mac && b.mac.toLowerCase() === grp.primary_mac.toLowerCase() ? 0 : 1;
+			if (pa !== pb) return pa - pb;
+			const ia = (a.addresses || [])[0] ? ipSortKey(a.addresses[0].ip) : '9:' + a.mac;
+			const ib = (b.addresses || [])[0] ? ipSortKey(b.addresses[0].ip) : '9:' + b.mac;
+			return ia.localeCompare(ib) || a.mac.localeCompare(b.mac);
+		});
+		const primaryDev = sorted[0];
+		const primaryIp = primaryDev && primaryDev.addresses && primaryDev.addresses.length
+			? primaryDev.addresses[0].ip : '-';
+		const onlineCount = sorted.filter(d => details.presence(d) === 'online').length;
+		const newCount = sorted.filter(d => !d.known).length;
+		const totalCount = (grp.members || []).length;
+		const metaParts = [
+			grp.kind ? kindLabel(grp.kind) : _('Physical host'),
+			totalCount > sorted.length
+				? _('%d/%d devices').format(sorted.length, totalCount)
+				: _('%d devices').format(sorted.length),
+			onlineCount ? _('%d online').format(onlineCount) : null
+		].filter(Boolean);
+
+		const tags = [
+			textEl('span', { 'class': 'ntopo-tag' + (onlineCount > 0 ? ' ok' : '') },
+				onlineCount > 0 ? _('Online') : _('Previously seen')),
+			textEl('span', { 'class': 'ntopo-tag' }, _('Physical host'))
+		];
+		if (switchPort > 0)
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, _('Port %d').format(switchPort)));
+		if (newCount > 0)
+			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New') + ' (' + newCount + ')'));
+
+		const headChildren = [
+			E('div', { 'class': 'ntopo-dev-top' }, [
+				textEl('span', { 'class': 'ntopo-dev-name ntopo-host-title' }, grp.name),
+				textEl('span', { 'class': 'ntopo-dev-ip' }, primaryIp)
+			]),
+			textEl('div', { 'class': 'ntopo-dev-meta' }, metaParts.join(' · ')),
+			E('div', { 'class': 'ntopo-tags' }, tags)
+		];
+		if (this.writable) {
+			const editBtn = textEl('button', {
+				type: 'button',
+				'class': 'btn ntopo-dev-btn',
+				click: ev => {
+					ev.preventDefault();
+					ev.stopPropagation();
+					this.openGroupEditor(grp.id, ev.currentTarget);
+				}
+			}, _('Edit host'));
+			headChildren.push(E('div', { 'class': 'ntopo-dev-actions' }, [editBtn]));
+		}
+
+		const summary = E('summary', { 'class': 'ntopo-host-head' }, headChildren);
+		const list = E('div', { 'class': 'ntopo-host-members' }, sorted.map(dev =>
+			this.buildDeviceRow(dev, segment, {
+				inHost: true,
+				isPrimary: !!(grp.primary_mac && dev.mac.toLowerCase() === grp.primary_mac.toLowerCase()),
+				switchPort
+			})
+		));
+		const card = E('details', { 'class': 'ntopo-dev ntopo-host-card', 'data-group-id': grp.id }, [summary, list]);
+		card.open = this.expandedHosts.has(hostKey) || (query && query.length > 0);
+		card.addEventListener('toggle', () => {
+			if (card.open) this.expandedHosts.add(hostKey);
+			else this.expandedHosts.delete(hostKey);
+		});
+		return card;
 	},
 
 	showFindings: function (visible) {
@@ -545,8 +776,9 @@ return view.extend({
 		this.findings.replaceChildren(textEl('h3', {}, _('Findings')),
 			cards.length ? E('div', { 'class': 'ntopo-findings' }, cards) : textEl('p', {}, _('No matching findings')));
 	},
-	buildDeviceRow: function (dev, group) {
+	buildDeviceRow: function (dev, group, opts) {
 		var self = this;
+		var o = opts || {};
 		var displayName = dev.alias || dev.hostname || _('Unnamed device');
 		var addrs = (dev.addresses || []).slice().sort(function (a, b) {
 			return Number(b.segment_id === group) - Number(a.segment_id === group) || ipSortKey(a.ip).localeCompare(ipSortKey(b.ip));
@@ -587,14 +819,25 @@ return view.extend({
 		if (addrs.some(function (a) { return a.arp_seen && a.ping_ok === false; })) {
 			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('Silent on ICMP (ARP only)')));
 		}
+		if (o.isPrimary) {
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, _('Host')));
+		}
+		if (o.switchPort > 0 && !o.inHost) {
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, _('Port %d').format(o.switchPort)));
+		}
 		if (!dev.known) {
 			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New')));
 		}
 		if (Array.isArray(dev.links) && dev.links.length > 0) {
+			var usedPortSet = new Set();
+			dev.links.forEach(function (l) {
+				var p = parseLinkTarget(l).port;
+				if (p) usedPortSet.add(p);
+			});
 			var swTag = dev.switch_ports > 0
-				? _('Ports: %d/%d').format(dev.links.length, dev.switch_ports)
+				? _('Ports: %d/%d').format(usedPortSet.size, dev.switch_ports) + ' · ' + _('%d linked').format(dev.links.length)
 				: _('Linked: %d').format(dev.links.length);
-			if (dev.switch_sealed) swTag += ' · ' + _('sealed');
+			if (dev.switch_only_linked || dev.switch_sealed) swTag += ' · ' + _('Connected only');
 			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, swTag));
 		}
 		if (extraIps.length > 0) {
@@ -646,7 +889,7 @@ return view.extend({
 			rowChildren.push(E('div', { 'class': 'ntopo-tags' }, tags));
 		}
 		rowChildren.push(E('div', { 'class': 'ntopo-dev-actions' }, actionBtns));
-		return E('div', { 'class': 'ntopo-dev', 'data-mac': dev.mac }, rowChildren);
+		return E('div', { 'class': o.inHost ? 'ntopo-dev ntopo-host-child' : 'ntopo-dev', 'data-mac': dev.mac }, rowChildren);
 	},
 
 	updateRefreshButton: function () {
@@ -734,12 +977,17 @@ return view.extend({
 		const input = E('input', { id: 'nt-name', type: 'text', value: d.alias || '', placeholder: d.hostname || '' });
 		const select = E('select', { id: 'nt-kind' }, DEVICE_KINDS.map(pair => option(pair[0], pair[1])));
 		select.value = d.kind || '';
+		const groupOptions = [option('', _('None'))];
+		for (const grp of (this.model.groupsById ? this.model.groupsById.values() : []))
+			groupOptions.push(option(grp.id, grp.name));
+		const groupSelect = E('select', { id: 'nt-group' }, groupOptions);
+		groupSelect.value = d.group_id || '';
 		const info = E('div'), warning = E('p', { role: 'status' });
 		const close = () => {
 			if (this.busy) return;
 			ui.hideModal();
 			this.dialog = null;
-			(trigger.isConnected ? trigger : this.results).focus({ preventScroll: true });
+			(trigger && trigger.isConnected ? trigger : this.results).focus({ preventScroll: true });
 		};
 		const actions = E('div', { 'class': 'right' }, [button(_('Cancel'), close)]);
 		const body = E('div', { 'class': 'ntopo-modal-grid' }, [info, warning]);
@@ -747,7 +995,11 @@ return view.extend({
 		const confirm = button(_('Confirm type'), () => this.saveDevice(true), 'btn nt-confirm');
 
 		// Switch topology configuration block (shown when effective device type is 'switch').
-		const selectedLinks = new Set(Array.isArray(d.links) ? d.links : []);
+		const selectedPorts = new Map();
+		for (const rawLink of Array.isArray(d.links) ? d.links : []) {
+			const parsed = parseLinkTarget(rawLink);
+			if (parsed.base) selectedPorts.set(parsed.base, parsed.port);
+		}
 		const switchBox = E('div', { 'class': 'nt-switch-cfg' });
 		const portsInput = E('input', {
 			id: 'nt-sw-ports',
@@ -760,35 +1012,61 @@ return view.extend({
 		});
 		const presetBtns = [];
 		const presetRow = E('div', { 'class': 'nt-port-presets' });
-		const sealedCheck = E('input', { id: 'nt-sw-sealed', type: 'checkbox' });
-		sealedCheck.checked = !!d.switch_sealed;
+		const onlyLinkedCheck = E('input', { id: 'nt-sw-only-linked', type: 'checkbox' });
+		onlyLinkedCheck.checked = !!(d.switch_only_linked || d.switch_sealed);
 		const swSummary = E('div', { 'class': 'nt-switch-hint' });
 		const linkSearch = E('input', {
 			type: 'search',
 			'class': 'nt-link-search',
-			placeholder: _('Filter routers, APs, devices...'),
-			'aria-label': _('Filter routers, APs, devices...')
+			placeholder: _('Filter routers, hosts, APs, devices...'),
+			'aria-label': _('Filter routers, hosts, APs, devices...')
 		});
 		const linkList = E('div', { 'class': 'nt-link-list' });
 		const linkItems = [];
+		const portPickers = [];
+
+		const currentPortCount = () => {
+			const pv = parseInt(portsInput.value, 10);
+			return Number.isInteger(pv) && pv > 0 && pv <= 256 ? pv : 0;
+		};
+
+		const syncPortPickerOptions = () => {
+			const ports = currentPortCount();
+			for (const p of portPickers) {
+				const chosen = selectedPorts.has(p.value) ? selectedPorts.get(p.value) : null;
+				p.control.disabled = !selectedPorts.has(p.value);
+				if (p.control.tagName === 'SELECT') {
+					const opts = [option('', '—')];
+					const maxOpt = ports > 0 ? ports : 48;
+					for (let i = 1; i <= maxOpt; i++)
+						opts.push(option(String(i), 'P' + i));
+					if (chosen && chosen > maxOpt)
+						opts.push(option(String(chosen), 'P' + chosen));
+					p.control.replaceChildren(...opts);
+					p.control.value = chosen ? String(chosen) : '';
+				} else {
+					p.control.value = chosen ? String(chosen) : '';
+				}
+			}
+		};
 
 		const syncSwitchUi = () => {
 			const effKind = select.value || d.inferred_kind || '';
 			switchBox.hidden = effKind !== 'switch';
-			const pv = parseInt(portsInput.value, 10);
-			const ports = Number.isInteger(pv) && pv > 0 ? pv : 0;
+			const ports = currentPortCount();
 			presetBtns.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.ports) === ports)));
-			const count = selectedLinks.size;
-			const strict = sealedCheck.checked || (ports > 0 && count >= ports);
+			const count = selectedPorts.size;
+			const usedSet = new Set();
+			for (const p of selectedPorts.values())
+				if (p != null) usedSet.add(p);
 			const base = ports > 0
-				? _('Ports: %d/%d').format(count, ports)
+				? _('Ports: %d/%d').format(usedSet.size, ports) + ' · ' + _('%d linked').format(count)
 				: _('Linked: %d').format(count);
-			const mode = strict
-				? (sealedCheck.checked
-					? _('Linked devices only (nothing else connected)')
-					: _('Linked devices only (all ports occupied)'))
-				: _('All subnet devices (open ports)');
+			const mode = onlyLinkedCheck.checked
+				? _('Connected devices only')
+				: _('All subnet devices');
 			swSummary.textContent = base + ' — ' + mode;
+			syncPortPickerOptions();
 		};
 
 		for (const p of [5, 8, 16, 32, 48]) {
@@ -807,7 +1085,7 @@ return view.extend({
 		}
 		presetRow.appendChild(portsInput);
 		portsInput.addEventListener('input', syncSwitchUi);
-		sealedCheck.addEventListener('change', syncSwitchUi);
+		onlyLinkedCheck.addEventListener('change', syncSwitchUi);
 		select.addEventListener('change', syncSwitchUi);
 
 		const knownTargets = new Set();
@@ -818,15 +1096,31 @@ return view.extend({
 			for (const entry of entries) {
 				knownTargets.add(entry.value);
 				const cb = E('input', { type: 'checkbox', value: entry.value });
-				cb.checked = selectedLinks.has(entry.value);
-				cb.addEventListener('change', () => {
-					if (cb.checked) selectedLinks.add(entry.value);
-					else selectedLinks.delete(entry.value);
+				cb.checked = selectedPorts.has(entry.value);
+				const portSel = E('select', {
+					'class': 'nt-port-pick',
+					'aria-label': _('Port') + ' · ' + entry.label
+				});
+				portSel.addEventListener('change', () => {
+					const pv = parseInt(portSel.value, 10);
+					if (selectedPorts.has(entry.value))
+						selectedPorts.set(entry.value, Number.isInteger(pv) && pv > 0 ? pv : null);
 					syncSwitchUi();
 				});
+				cb.addEventListener('change', () => {
+					if (cb.checked) {
+						const pv = parseInt(portSel.value, 10);
+						selectedPorts.set(entry.value, Number.isInteger(pv) && pv > 0 ? pv : null);
+					} else {
+						selectedPorts.delete(entry.value);
+					}
+					syncSwitchUi();
+				});
+				portPickers.push({ value: entry.value, control: portSel });
 				const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, entry.label)]);
-				rows.push({ el: opt, search: entry.search });
-				groupEl.appendChild(opt);
+				const rowEl = E('div', { 'class': 'nt-link-row' }, [opt, portSel]);
+				rows.push({ el: rowEl, search: entry.search });
+				groupEl.appendChild(rowEl);
 			}
 			linkItems.push({ groupEl, rows });
 			linkList.appendChild(groupEl);
@@ -840,6 +1134,12 @@ return view.extend({
 				return { value: 'router:' + r.raw.hostname, label: lbl, search: lbl.toLowerCase() };
 			});
 		addGroup(_('Router / HA'), routerEntries);
+
+		const hostEntries = Array.from(this.model.groupsById ? this.model.groupsById.values() : []).map(grp => {
+			const lbl = [grp.name, grp.kind && kindLabel(grp.kind), _('%d devices').format((grp.members || []).length)].filter(Boolean).join(' · ');
+			return { value: 'group:' + grp.id, label: lbl, search: lbl.toLowerCase() };
+		});
+		addGroup(_('Physical hosts'), hostEntries);
 
 		const apEntries = (this.snapshot && this.snapshot.access_points || []).map(ap => {
 			const lbl = [ap.name, ap.model, ap.ip].filter(Boolean).join(' · ');
@@ -860,12 +1160,13 @@ return view.extend({
 				const name = other.alias || other.hostname || other.mac;
 				const ip = (other.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
 				const k = other.kind || other.inferred_kind;
-				const lbl = [name, k && kindLabel(k), ip, other.mac].filter(Boolean).join(' · ');
+				const grp = other.group_id && this.model.groupsById ? this.model.groupsById.get(other.group_id) : null;
+				const lbl = [name, grp && '[' + grp.name + ']', k && kindLabel(k), ip, other.mac].filter(Boolean).join(' · ');
 				return { value: 'dev:' + other.mac, label: lbl, search: lbl.toLowerCase() };
 			});
 		addGroup(_('Devices'), devEntries);
 
-		const orphanEntries = Array.from(selectedLinks)
+		const orphanEntries = Array.from(selectedPorts.keys())
 			.filter(t => !knownTargets.has(t))
 			.sort()
 			.map(t => ({ value: t, label: t, search: t.toLowerCase() }));
@@ -884,30 +1185,34 @@ return view.extend({
 			}
 		});
 
-		const sealedLabel = E('label', { 'class': 'nt-sw-sealed' }, [
-			sealedCheck,
-			textEl('span', {}, _('Nothing else connected'))
+		const onlyLinkedLabel = E('label', { 'class': 'nt-sw-sealed' }, [
+			onlyLinkedCheck,
+			textEl('span', {}, _('Show only connected devices'))
 		]);
 		switchBox.append(
 			textEl('label', { for: 'nt-sw-ports' }, _('Switch ports')),
 			presetRow,
-			sealedLabel,
+			onlyLinkedLabel,
 			swSummary,
-			textEl('label', {}, _('Connected nodes on map')),
+			textEl('label', {}, _('Connected nodes and switch ports')),
 			linkSearch,
 			linkList,
-			textEl('div', { 'class': 'nt-switch-hint' }, _('Subnets are inferred automatically from linked devices and access points.'))
+			textEl('div', { 'class': 'nt-switch-hint' }, _('Multiple devices or physical hosts can share the same switch port. Subnets are inferred automatically.'))
 		);
 
 		if (this.writable) {
 			body.append(textEl('label', { for: 'nt-name' }, _('Display alias')), input,
-				textEl('label', { for: 'nt-kind' }, _('Device type')), select, switchBox);
+				textEl('label', { for: 'nt-kind' }, _('Device type')), select);
+			if (this.model.groupsById && this.model.groupsById.size > 0)
+				body.append(textEl('label', { for: 'nt-group' }, _('Physical host')), groupSelect);
+			body.append(switchBox);
 			actions.append(confirm, save);
 			syncSwitchUi();
 		}
 		this.dialog = {
-			mac, input, select, info, warning, close, save, confirm,
-			portsInput, sealedCheck, selectedLinks, syncSwitchUi, original: d
+			type: 'device',
+			mac, input, select, groupSelect, info, warning, close, save, confirm,
+			portsInput, onlyLinkedCheck, selectedPorts, syncSwitchUi, original: d
 		};
 		this.refreshDialog();
 		ui.showModal(textEl('span', {}, this.writable ? _('Edit device') : _('Details')), [body, actions]);
@@ -915,11 +1220,14 @@ return view.extend({
 	},
 
 	refreshDialog: function () {
-		const state = this.dialog, d = this.model.devices.get(state.mac);
+		const state = this.dialog;
+		if (!state || state.type !== 'device') return;
+		const d = this.model.devices.get(state.mac);
 		const sameLinks = d && JSON.stringify(d.links || []) === JSON.stringify(state.original.links || []);
 		const conflict = !d || d.alias !== state.original.alias || d.kind !== state.original.kind ||
 			!sameLinks || (d.switch_ports || 0) !== (state.original.switch_ports || 0) ||
-			!!d.switch_sealed !== !!state.original.switch_sealed;
+			!!(d.switch_only_linked || d.switch_sealed) !== !!(state.original.switch_only_linked || state.original.switch_sealed) ||
+			(d.group_id || '') !== (state.original.group_id || '');
 		state.warning.textContent = conflict ? _('Device changed or disappeared. Reopen to edit.') : '';
 		state.save.disabled = conflict;
 		state.confirm.hidden = conflict || !d.inferred_kind || !!d.kind || !kinds.has(d.inferred_kind);
@@ -928,7 +1236,7 @@ return view.extend({
 
 	saveDevice: async function (automatic) {
 		const state = this.dialog;
-		if (!state || this.busy || !this.writable || state.save.disabled) return;
+		if (!state || state.type !== 'device' || this.busy || !this.writable || state.save.disabled) return;
 		const d = this.model.devices.get(state.mac);
 		const name = state.input.value.trim();
 		const kind = automatic ? d.inferred_kind : state.select.value;
@@ -937,7 +1245,7 @@ return view.extend({
 			return;
 		}
 		const effKind = kind || d.inferred_kind || '';
-		let linksArg, portsArg, sealedArg;
+		let linksArg, portsArg, onlyLinkedArg;
 		if (effKind === 'switch') {
 			const rawPorts = state.portsInput.value.trim();
 			let ports = 0;
@@ -952,21 +1260,43 @@ return view.extend({
 					return;
 				}
 			}
-			linksArg = Array.from(state.selectedLinks).sort();
+			linksArg = Array.from(state.selectedPorts.entries())
+				.map(([base, port]) => port ? base + '@p' + port : base)
+				.sort();
 			portsArg = ports;
-			sealedArg = !!state.sealedCheck.checked;
-		} else if ((d.links && d.links.length) || d.switch_ports || d.switch_sealed) {
+			onlyLinkedArg = !!state.onlyLinkedCheck.checked;
+		} else if ((d.links && d.links.length) || d.switch_ports || d.switch_only_linked || d.switch_sealed) {
 			linksArg = [];
 			portsArg = 0;
-			sealedArg = false;
+			onlyLinkedArg = false;
 		}
+		const oldGid = d.group_id || '';
+		const newGid = state.groupSelect && state.groupSelect.isConnected ? state.groupSelect.value : oldGid;
 		this.busy = true;
 		++this.generation;
 		try {
 			const result = linksArg !== undefined
-				? await callSetAlias(state.mac, name, kind, linksArg, portsArg, sealedArg)
+				? await callSetAlias(state.mac, name, kind, linksArg, portsArg, onlyLinkedArg)
 				: await callSetAlias(state.mac, name, kind);
 			if (!result.ok || result.mac !== state.mac) throw new Error(_('Request failed'));
+			if (newGid !== oldGid) {
+				if (newGid) {
+					const targetGrp = this.model.groupsById.get(newGid);
+					if (targetGrp) {
+						const members = Array.from(new Set([...(targetGrp.members || []), state.mac]));
+						const gr = await callSetGroup(targetGrp.id, targetGrp.name, targetGrp.kind || '', targetGrp.primary_mac || '', members, false);
+						if (!gr.ok) throw new Error(_('Request failed'));
+					}
+				} else if (oldGid) {
+					const oldGrp = this.model.groupsById.get(oldGid);
+					if (oldGrp) {
+						const members = (oldGrp.members || []).filter(m => m.toLowerCase() !== state.mac.toLowerCase());
+						const primary = oldGrp.primary_mac && oldGrp.primary_mac.toLowerCase() === state.mac.toLowerCase() ? '' : (oldGrp.primary_mac || '');
+						const gr = await callSetGroup(oldGrp.id, oldGrp.name, oldGrp.kind || '', primary, members, members.length === 0);
+						if (!gr.ok) throw new Error(_('Request failed'));
+					}
+				}
+			}
 			this.busy = false;
 			state.close();
 			await this.reload(true);
@@ -975,6 +1305,174 @@ return view.extend({
 		} finally {
 			this.busy = false;
 		}
+	},
+
+	openGroupsModal: function () {
+		if (!this.model) return;
+		const close = () => {
+			if (this.busy) return;
+			ui.hideModal();
+			this.dialog = null;
+		};
+		const listEl = E('div', { 'class': 'nt-groups-mgr' });
+		const groups = Array.from(this.model.groupsById ? this.model.groupsById.values() : []);
+		if (!groups.length) {
+			listEl.appendChild(textEl('p', { 'class': 'ntopo-empty' }, _('No physical hosts configured yet. Group virtual machines or multi-NIC interfaces under one physical device.')));
+		} else {
+			for (const grp of groups) {
+				const rowActions = [];
+				if (this.writable) {
+					rowActions.push(button(_('Edit'), () => this.openGroupEditor(grp.id), 'btn ntopo-dev-btn'));
+					rowActions.push(button(_('Delete'), () => this.deleteGroup(grp.id, grp.name), 'btn ntopo-dev-btn'));
+				}
+				const info = E('div', {}, [
+					textEl('strong', {}, grp.name),
+					textEl('div', { 'class': 'ntopo-dev-meta' }, [
+						grp.kind ? kindLabel(grp.kind) : _('Physical host'),
+						_('%d devices').format((grp.members || []).length)
+					].join(' · '))
+				]);
+				listEl.appendChild(E('div', { 'class': 'nt-group-row' }, [info, E('div', { 'class': 'ntopo-dev-actions' }, rowActions)]));
+			}
+		}
+		const actions = [button(_('Close'), close)];
+		if (this.writable)
+			actions.push(button(_('Add physical host'), () => this.openGroupEditor(null), 'btn cbi-button-action important'));
+		this.dialog = { type: 'groups', close };
+		ui.showModal(textEl('span', {}, _('Physical hosts')), [listEl, E('div', { 'class': 'right' }, actions)]);
+	},
+
+	deleteGroup: async function (id, name) {
+		if (!this.writable || this.busy) return;
+		this.busy = true;
+		++this.generation;
+		try {
+			const res = await callSetGroup(id, '', '', '', [], true);
+			if (!res.ok) throw new Error(_('Request failed'));
+			this.busy = false;
+			ui.hideModal();
+			this.dialog = null;
+			await this.reload(true);
+			this.openGroupsModal();
+		} catch (err) {
+			failure(new Error(_('Delete failed: %s').format(name) + ' · ' + (err && err.message ? err.message : String(err))));
+		} finally {
+			this.busy = false;
+		}
+	},
+
+	openGroupEditor: function (groupId, trigger) {
+		if (!this.writable || !this.model) return;
+		const existing = groupId && this.model.groupsById ? this.model.groupsById.get(groupId) : null;
+		const nameInput = E('input', { id: 'nt-grp-name', type: 'text', value: existing ? existing.name : '', placeholder: 'Proxmox-01' });
+		const kindSelect = E('select', { id: 'nt-grp-kind' }, DEVICE_KINDS.map(pair => option(pair[0], pair[1])));
+		kindSelect.value = existing ? (existing.kind || 'server') : 'server';
+		const primarySelect = E('select', { id: 'nt-grp-primary' });
+		const warning = E('p', { role: 'status' });
+		const memberSearch = E('input', {
+			type: 'search',
+			'class': 'nt-link-search',
+			placeholder: _('Filter devices...'),
+			'aria-label': _('Filter devices...')
+		});
+		const memberList = E('div', { 'class': 'nt-link-list' });
+		const selected = new Set((existing ? existing.members : []).map(m => String(m).toLowerCase()));
+		let primaryVal = existing && existing.primary_mac ? existing.primary_mac.toLowerCase() : '';
+
+		const labelForMac = mac => {
+			const d = this.model.devices.get(mac);
+			if (!d) return mac;
+			const ip = (d.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
+			return [d.alias || d.hostname || mac, ip, mac].filter(Boolean).join(' · ');
+		};
+
+		const syncPrimary = () => {
+			if (primaryVal && !selected.has(primaryVal)) primaryVal = '';
+			const opts = [option('', _('None (auto)'))];
+			for (const mac of Array.from(selected).sort())
+				opts.push(option(mac, labelForMac(mac)));
+			primarySelect.replaceChildren(...opts);
+			primarySelect.value = primaryVal;
+		};
+		primarySelect.addEventListener('change', () => { primaryVal = primarySelect.value; });
+
+		const rows = [];
+		const allMacs = Array.from(new Set([...this.model.devices.keys(), ...selected])).sort((a, b) => {
+			const sa = selected.has(a) ? 0 : 1, sb = selected.has(b) ? 0 : 1;
+			if (sa !== sb) return sa - sb;
+			return labelForMac(a).localeCompare(labelForMac(b));
+		});
+		for (const mac of allMacs) {
+			const d = this.model.devices.get(mac);
+			const otherGrp = d && d.group_id && d.group_id !== groupId && this.model.groupsById
+				? this.model.groupsById.get(d.group_id) : null;
+			const lbl = labelForMac(mac) + (otherGrp ? ' · [' + otherGrp.name + ']' : '');
+			const cb = E('input', { type: 'checkbox', value: mac });
+			cb.checked = selected.has(mac);
+			cb.addEventListener('change', () => {
+				if (cb.checked) selected.add(mac);
+				else selected.delete(mac);
+				syncPrimary();
+			});
+			const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, lbl)]);
+			rows.push({ el: opt, search: lbl.toLowerCase() });
+			memberList.appendChild(opt);
+		}
+		memberSearch.addEventListener('input', () => {
+			const q = memberSearch.value.trim().toLowerCase();
+			for (const r of rows) r.el.hidden = !(!q || r.search.includes(q));
+		});
+		syncPrimary();
+
+		const close = () => {
+			if (this.busy) return;
+			ui.hideModal();
+			this.dialog = null;
+			if (trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
+		};
+		const save = async () => {
+			if (this.busy) return;
+			const name = nameInput.value.trim();
+			if (!name || Array.from(name).length > 40 || /[\x00-\x1f\x7f-\x9f]/.test(name)) {
+				warning.textContent = _('Enter a name up to 40 characters without control characters.');
+				return;
+			}
+			const members = Array.from(selected).sort();
+			if (!members.length) {
+				warning.textContent = _('Select at least one device.');
+				return;
+			}
+			this.busy = true;
+			++this.generation;
+			try {
+				const res = await callSetGroup(existing ? existing.id : '', name, kindSelect.value, primarySelect.value, members, false);
+				if (!res.ok) throw new Error(_('Request failed'));
+				this.busy = false;
+				close();
+				await this.reload(true);
+			} catch (err) {
+				warning.textContent = _('Save failed: %s').format(err && err.message ? err.message : String(err));
+			} finally {
+				this.busy = false;
+			}
+		};
+
+		const body = E('div', { 'class': 'ntopo-modal-grid' }, [
+			warning,
+			textEl('label', { for: 'nt-grp-name' }, _('Host name')), nameInput,
+			textEl('label', { for: 'nt-grp-kind' }, _('Device type')), kindSelect,
+			textEl('label', { for: 'nt-grp-primary' }, _('Primary (physical) device')), primarySelect,
+			textEl('label', {}, _('Devices belonging to this physical host')),
+			memberSearch,
+			memberList
+		]);
+		const btns = [button(_('Cancel'), close)];
+		if (existing)
+			btns.push(button(_('Delete'), () => this.deleteGroup(existing.id, existing.name), 'btn'));
+		btns.push(button(_('Save'), save, 'btn cbi-button-action important'));
+		this.dialog = { type: 'group-edit', close };
+		ui.showModal(textEl('span', {}, existing ? _('Edit physical host') : _('Add physical host')), [body, E('div', { 'class': 'right' }, btns)]);
+		nameInput.focus();
 	},
 
 	handleSaveApply: null,

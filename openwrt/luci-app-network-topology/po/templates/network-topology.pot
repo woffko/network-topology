@@ -778,3 +778,123 @@ msgstr ""
 
 msgid "Linked nodes"
 msgstr ""
+
+msgid "%d / %d used"
+msgstr ""
+
+msgid "%d connected"
+msgstr ""
+
+msgid "%d free"
+msgstr ""
+
+msgid "%d linked"
+msgstr ""
+
+msgid "%d online"
+msgstr ""
+
+msgid "%d/%d devices"
+msgstr ""
+
+msgid "Add physical host"
+msgstr ""
+
+msgid "All subnet devices"
+msgstr ""
+
+msgid "By physical host"
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "Connected devices only"
+msgstr ""
+
+msgid "Connected nodes and switch ports"
+msgstr ""
+
+msgid "Connected only"
+msgstr ""
+
+msgid "Delete"
+msgstr ""
+
+msgid "Delete failed: %s"
+msgstr ""
+
+msgid "Devices belonging to this physical host"
+msgstr ""
+
+msgid "Edit host"
+msgstr ""
+
+msgid "Edit physical host"
+msgstr ""
+
+msgid "Enter a name up to 40 characters without control characters."
+msgstr ""
+
+msgid "Filter devices..."
+msgstr ""
+
+msgid "Filter routers, hosts, APs, devices..."
+msgstr ""
+
+msgid "Free ports (%d): %s"
+msgstr ""
+
+msgid "Free ports: %d"
+msgstr ""
+
+msgid "Host"
+msgstr ""
+
+msgid "Host name"
+msgstr ""
+
+msgid "Multiple devices or physical hosts can share the same switch port. Subnets are inferred automatically."
+msgstr ""
+
+msgid "No physical hosts configured yet. Group virtual machines or multi-NIC interfaces under one physical device."
+msgstr ""
+
+msgid "None"
+msgstr ""
+
+msgid "None (auto)"
+msgstr ""
+
+msgid "Physical host"
+msgstr ""
+
+msgid "Physical hosts"
+msgstr ""
+
+msgid "Physical hosts (%d)"
+msgstr ""
+
+msgid "Port %d"
+msgstr ""
+
+msgid "Port assignments"
+msgstr ""
+
+msgid "Primary (physical) device"
+msgstr ""
+
+msgid "Select at least one device."
+msgstr ""
+
+msgid "Select on map"
+msgstr ""
+
+msgid "Show only connected devices"
+msgstr ""
+
+msgid "Standalone devices"
+msgstr ""
+
+msgid "Unassigned port"
+msgstr ""

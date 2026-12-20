@@ -32,22 +32,65 @@ function nodeInfo(n, age) {
 			[_('LAN segments'), d.lan_segments],
 			[_('Access points'), d.access_points]
 		]);
-	case 'switch':
-		return facts([
+	case 'switch': {
+		const wrap = E('div', { 'class': 'nt-switch-details' });
+		const portSummary = d.ports > 0
+			? _('%d / %d used').format(d.used_ports || 0, d.ports) + ' (' + _('%d free').format(Math.max(0, d.ports - (d.used_ports || 0))) + ', ' + _('%d linked').format(d.attached_count || 0) + ')'
+			: _('%d linked').format(d.attached_count || 0);
+		wrap.appendChild(facts([
 			[_('Status'), up(d.up)],
 			['IP', d.ips && d.ips.length ? d.ips : null],
 			['MAC', d.mac],
 			[_('Vendor'), d.vendor],
-			[_('Ports'), d.ports > 0
-				? d.attached_count + ' / ' + d.ports + (d.all_ports_filled ? ' (' + _('all occupied') + ')' : '')
-				: d.attached_count],
-			[_('Device filter'), d.strict_members
-				? (d.sealed ? _('Linked devices only (nothing else connected)') : _('Linked devices only (all ports occupied)'))
-				: _('All subnet devices (open ports)')],
+			[_('Ports'), portSummary],
+			[_('Device filter'), d.only_linked ? _('Connected devices only') : _('All subnet devices')],
 			[_('Upstream'), d.upstream && d.upstream.length ? d.upstream : null],
-			[_('Subnets'), d.subnets && d.subnets.length ? d.subnets : null],
-			[_('Linked nodes'), d.linked_labels && d.linked_labels.length ? d.linked_labels : null]
-		]);
+			[_('Subnets'), d.subnets && d.subnets.length ? d.subnets : null]
+		]));
+		const bindings = d.port_bindings || [];
+		if (bindings.length || d.ports > 0) {
+			const byPort = new Map();
+			for (const b of bindings) {
+				const k = b.port != null ? b.port : 0;
+				if (!byPort.has(k)) byPort.set(k, []);
+				byPort.get(k).push(b);
+			}
+			const kindTag = k => {
+				switch (k) {
+				case 'router': return _('Router');
+				case 'ap': return _('Access point');
+				case 'group': return _('Physical host');
+				case 'switch': return _('Switch');
+				default: return _('Device');
+				}
+			};
+			const tbl = E('div', { 'class': 'nt-port-table' });
+			const head = E('div', { 'class': 'nt-port-table-head' });
+			head.textContent = _('Port assignments');
+			tbl.appendChild(head);
+			const portKeys = Array.from(byPort.keys()).sort((a, b) => (a === 0 ? 9999 : a) - (b === 0 ? 9999 : b));
+			for (const pk of portKeys) {
+				const itemsWrap = E('div', { 'class': 'nt-port-items' });
+				for (const item of byPort.get(pk)) {
+					const chip = E('span', { 'class': 'nt-port-chip' + (item.online ? ' ok' : '') });
+					chip.textContent = '[' + kindTag(item.kind) + '] ' + item.label + (item.sub ? ' · ' + item.sub : '');
+					itemsWrap.appendChild(chip);
+				}
+				const num = E('span', { 'class': 'nt-port-num' });
+				num.textContent = pk > 0 ? _('Port %d').format(pk) : _('Unassigned port');
+				tbl.appendChild(E('div', { 'class': 'nt-port-row' }, [num, itemsWrap]));
+			}
+			if (d.ports > 0 && d.free_ports && d.free_ports.length > 0) {
+				const freeEl = E('div', { 'class': 'nt-port-free' });
+				freeEl.textContent = d.ports <= 48
+					? _('Free ports (%d): %s').format(d.free_ports.length, d.free_ports.join(', '))
+					: _('Free ports: %d').format(d.free_ports.length);
+				tbl.appendChild(freeEl);
+			}
+			wrap.appendChild(tbl);
+		}
+		return wrap;
+	}
 	case 'uplink':
 		return facts([
 			[_('Interface'), d.interface], [_('Device'), d.device], [_('Zone'), d.zone],

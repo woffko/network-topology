@@ -783,3 +783,123 @@ msgstr "Подсети"
 
 msgid "Linked nodes"
 msgstr "Привязанные узлы"
+
+msgid "%d / %d used"
+msgstr "Занято %d из %d"
+
+msgid "%d connected"
+msgstr "Подключено: %d"
+
+msgid "%d free"
+msgstr "свободно: %d"
+
+msgid "%d linked"
+msgstr "привязано: %d"
+
+msgid "%d online"
+msgstr "в сети: %d"
+
+msgid "%d/%d devices"
+msgstr "%d из %d устройств"
+
+msgid "Add physical host"
+msgstr "Добавить физический хост"
+
+msgid "All subnet devices"
+msgstr "Все устройства подсетей"
+
+msgid "By physical host"
+msgstr "По физическим хостам"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Connected devices only"
+msgstr "Только подключённые устройства"
+
+msgid "Connected nodes and switch ports"
+msgstr "Подключённые узлы и порты коммутатора"
+
+msgid "Connected only"
+msgstr "Только подключённые"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Delete failed: %s"
+msgstr "Не удалось удалить: %s"
+
+msgid "Devices belonging to this physical host"
+msgstr "Устройства этого физического хоста"
+
+msgid "Edit host"
+msgstr "Изменить хост"
+
+msgid "Edit physical host"
+msgstr "Редактировать физический хост"
+
+msgid "Enter a name up to 40 characters without control characters."
+msgstr "Введите имя до 40 символов без управляющих символов."
+
+msgid "Filter devices..."
+msgstr "Поиск устройств..."
+
+msgid "Filter routers, hosts, APs, devices..."
+msgstr "Поиск роутеров, хостов, ТД, устройств..."
+
+msgid "Free ports (%d): %s"
+msgstr "Свободные порты (%d): %s"
+
+msgid "Free ports: %d"
+msgstr "Свободные порты: %d"
+
+msgid "Host"
+msgstr "Хост"
+
+msgid "Host name"
+msgstr "Имя физического хоста"
+
+msgid "Multiple devices or physical hosts can share the same switch port. Subnets are inferred automatically."
+msgstr "К одному порту коммутатора можно привязать несколько устройств или физических хостов. Подсети определяются автоматически."
+
+msgid "No physical hosts configured yet. Group virtual machines or multi-NIC interfaces under one physical device."
+msgstr "Физические хосты пока не настроены. Объединяйте виртуальные машины или несколько сетевых интерфейсов под одним физическим устройством."
+
+msgid "None"
+msgstr "Нет"
+
+msgid "None (auto)"
+msgstr "Не выбрано (авто)"
+
+msgid "Physical host"
+msgstr "Физический хост"
+
+msgid "Physical hosts"
+msgstr "Физические хосты"
+
+msgid "Physical hosts (%d)"
+msgstr "Физические хосты (%d)"
+
+msgid "Port %d"
+msgstr "Порт %d"
+
+msgid "Port assignments"
+msgstr "Назначение портов"
+
+msgid "Primary (physical) device"
+msgstr "Основное (физическое) устройство"
+
+msgid "Select at least one device."
+msgstr "Выберите хотя бы одно устройство."
+
+msgid "Select on map"
+msgstr "Показать на карте"
+
+msgid "Show only connected devices"
+msgstr "Показывать только подключённые устройства"
+
+msgid "Standalone devices"
+msgstr "Отдельные устройства"
+
+msgid "Unassigned port"
+msgstr "Порт не указан"

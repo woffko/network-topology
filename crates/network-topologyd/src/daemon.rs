@@ -45,9 +45,11 @@ use crate::ubus::{
     UBUS_STATUS_NOT_FOUND, UBUS_STATUS_OK, UBUS_STATUS_UNKNOWN_ERROR,
 };
 use crate::uci::{
-    is_valid_device_kind, parse_dhcp_uci, parse_firewall_zones, parse_ha_cluster_uci,
-    parse_wireguard_uci, read_bounded_file, validate_alias, validate_link_target, DaemonConfig,
-    DeviceOverride, HaClusterUci, WireguardPeerUci, MAX_DEVICE_LINKS, MAX_SWITCH_PORTS,
+    generate_group_id, is_valid_device_kind, link_target_base, parse_dhcp_uci,
+    parse_firewall_zones, parse_ha_cluster_uci, parse_wireguard_uci, read_bounded_file,
+    validate_alias, validate_group_id, validate_link_target, DaemonConfig, DeviceGroup,
+    DeviceOverride, HaClusterUci, WireguardPeerUci, MAX_DEVICE_GROUPS, MAX_DEVICE_LINKS,
+    MAX_GROUP_MEMBERS, MAX_SWITCH_PORTS,
 };
 use crate::wireguard::{
     merge_wireguard_state, query_wireguard_devices, RawWgDevice, WireguardInterfaceView,
@@ -118,7 +120,34 @@ const SET_ALIAS_ARGS: &[MethodArg] = &[
         blob_type: BLOBMSG_TYPE_INT32,
     },
     MethodArg {
-        name: "switch_sealed",
+        name: "switch_only_linked",
+        blob_type: BLOBMSG_TYPE_INT8,
+    },
+];
+
+const SET_GROUP_ARGS: &[MethodArg] = &[
+    MethodArg {
+        name: "id",
+        blob_type: BLOBMSG_TYPE_STRING,
+    },
+    MethodArg {
+        name: "name",
+        blob_type: BLOBMSG_TYPE_STRING,
+    },
+    MethodArg {
+        name: "kind",
+        blob_type: BLOBMSG_TYPE_STRING,
+    },
+    MethodArg {
+        name: "primary_mac",
+        blob_type: BLOBMSG_TYPE_STRING,
+    },
+    MethodArg {
+        name: "members",
+        blob_type: BLOBMSG_TYPE_ARRAY,
+    },
+    MethodArg {
+        name: "delete",
         blob_type: BLOBMSG_TYPE_INT8,
     },
 ];
@@ -153,6 +182,10 @@ pub const UBUS_METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "sync_state",
         args: &[],
+    },
+    MethodSpec {
+        name: "set_group",
+        args: SET_GROUP_ARGS,
     },
 ];
 
@@ -1544,6 +1577,7 @@ impl Daemon {
                 "set_alias" => self.rpc_set_alias(&data),
                 "ack" => self.rpc_ack(&data),
                 "sync_state" => (Some(self.rpc_sync_state()), UBUS_STATUS_OK),
+                "set_group" => self.rpc_set_group(&data),
                 _ => (None, UBUS_STATUS_METHOD_NOT_FOUND),
             }
         };
@@ -1715,7 +1749,8 @@ impl Daemon {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
         }
 
-        let Some((links, switch_ports, switch_sealed)) = parse_switch_args(args, mac, &previous)
+        let Some((links, switch_ports, switch_only_linked)) =
+            parse_switch_args(args, mac, &previous)
         else {
             return (None, UBUS_STATUS_INVALID_ARGUMENT);
         };
@@ -1726,7 +1761,7 @@ impl Daemon {
         kind.clone_into(&mut entry.kind);
         entry.links.clone_from(&links);
         entry.switch_ports = switch_ports;
-        entry.switch_sealed = switch_sealed;
+        entry.switch_only_linked = switch_only_linked;
         if entry.is_empty() {
             self.cfg.devices.remove(&mac);
         }
@@ -1758,7 +1793,115 @@ impl Daemon {
             Value::Array(links.into_iter().map(Value::String).collect()),
         );
         map.insert("switch_ports".to_owned(), Value::from(switch_ports));
-        map.insert("switch_sealed".to_owned(), Value::Bool(switch_sealed));
+        map.insert(
+            "switch_only_linked".to_owned(),
+            Value::Bool(switch_only_linked),
+        );
+        map.insert("version".to_owned(), Value::from(self.cache.version()));
+        (Some(map), UBUS_STATUS_OK)
+    }
+
+    fn rpc_set_group(&mut self, args: &Value) -> (Option<Map<String, Value>>, u32) {
+        let delete = match args.get("delete") {
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return (None, UBUS_STATUS_INVALID_ARGUMENT),
+            },
+            None => false,
+        };
+        let raw_id = match args.get("id") {
+            Some(v) => match v.as_str() {
+                Some(s) => s.trim(),
+                None => return (None, UBUS_STATUS_INVALID_ARGUMENT),
+            },
+            None => "",
+        };
+
+        let prev_groups = self.cfg.groups.clone();
+        let prev_devices = self.cfg.devices.clone();
+
+        if delete {
+            let Some(gid) = validate_group_id(raw_id) else {
+                return (None, UBUS_STATUS_INVALID_ARGUMENT);
+            };
+            self.cfg.groups.remove(&gid);
+            strip_group_links(&mut self.cfg.devices, &gid);
+            if let Err(e) = self
+                .cfg
+                .write_safe(&self.paths.config, self.paths.backup_dir.as_deref())
+            {
+                self.cfg.groups = prev_groups;
+                self.cfg.devices = prev_devices;
+                self.logger
+                    .warn(&format!("set_group delete UCI write failed: {e}"));
+                return (None, UBUS_STATUS_UNKNOWN_ERROR);
+            }
+            self.rebuild_model();
+            let mut map = Map::new();
+            map.insert("ok".to_owned(), Value::Bool(true));
+            map.insert("id".to_owned(), Value::from(gid));
+            map.insert("deleted".to_owned(), Value::Bool(true));
+            map.insert("version".to_owned(), Value::from(self.cache.version()));
+            return (Some(map), UBUS_STATUS_OK);
+        }
+
+        let Some(parsed) = parse_group_upsert(args, raw_id, &self.cfg.groups) else {
+            return (None, UBUS_STATUS_INVALID_ARGUMENT);
+        };
+
+        if parsed.members.is_empty() {
+            self.cfg.groups.remove(&parsed.id);
+            strip_group_links(&mut self.cfg.devices, &parsed.id);
+        } else {
+            let mut emptied = Vec::new();
+            for (other_id, grp) in &mut self.cfg.groups {
+                if other_id == &parsed.id {
+                    continue;
+                }
+                grp.members.retain(|m| !parsed.members.contains(m));
+                if grp.primary_mac.is_some_and(|pm| !grp.members.contains(&pm)) {
+                    grp.primary_mac = None;
+                }
+                if grp.members.is_empty() {
+                    emptied.push(other_id.clone());
+                }
+            }
+            for dead_id in emptied {
+                self.cfg.groups.remove(&dead_id);
+                strip_group_links(&mut self.cfg.devices, &dead_id);
+            }
+            self.cfg.groups.insert(parsed.id.clone(), parsed.clone());
+        }
+
+        if let Err(e) = self
+            .cfg
+            .write_safe(&self.paths.config, self.paths.backup_dir.as_deref())
+        {
+            self.cfg.groups = prev_groups;
+            self.cfg.devices = prev_devices;
+            self.logger
+                .warn(&format!("set_group UCI write failed: {e}"));
+            return (None, UBUS_STATUS_UNKNOWN_ERROR);
+        }
+
+        self.rebuild_model();
+
+        let mut map = Map::new();
+        map.insert("ok".to_owned(), Value::Bool(true));
+        map.insert("id".to_owned(), Value::from(parsed.id.clone()));
+        map.insert("deleted".to_owned(), Value::Bool(parsed.members.is_empty()));
+        map.insert("name".to_owned(), Value::from(parsed.name));
+        map.insert("kind".to_owned(), Value::from(parsed.kind));
+        map.insert(
+            "members".to_owned(),
+            Value::Array(
+                parsed
+                    .members
+                    .iter()
+                    .map(|m| Value::String(m.to_string()))
+                    .collect(),
+            ),
+        );
         map.insert("version".to_owned(), Value::from(self.cache.version()));
         (Some(map), UBUS_STATUS_OK)
     }
@@ -2797,7 +2940,7 @@ fn parse_switch_args(
         for item in arr {
             let s = item.as_str()?;
             let canon = validate_link_target(s)?;
-            if canon == own_target {
+            if link_target_base(&canon) == own_target {
                 return None;
             }
             set.insert(canon);
@@ -2818,13 +2961,116 @@ fn parse_switch_args(
         previous.switch_ports
     };
 
-    let switch_sealed: bool = if let Some(v) = args.get("switch_sealed") {
+    let switch_only_linked: bool = if let Some(v) = args
+        .get("switch_only_linked")
+        .or_else(|| args.get("switch_sealed"))
+    {
         v.as_bool()?
     } else {
-        previous.switch_sealed
+        previous.switch_only_linked
     };
 
-    Some((links, switch_ports, switch_sealed))
+    Some((links, switch_ports, switch_only_linked))
+}
+
+fn parse_group_upsert(
+    args: &Value,
+    raw_id: &str,
+    existing: &BTreeMap<String, DeviceGroup>,
+) -> Option<DeviceGroup> {
+    if ["name", "kind", "primary_mac"]
+        .iter()
+        .any(|k| args.get(k).is_some_and(|v| !v.is_string()))
+    {
+        return None;
+    }
+    let existing_grp = if raw_id.is_empty() {
+        None
+    } else {
+        let gid = validate_group_id(raw_id)?;
+        existing.get(&gid)
+    };
+    let raw_name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| existing_grp.map(|g| g.name.as_str()))?;
+    let name = validate_alias(raw_name)?;
+    if name.is_empty() {
+        return None;
+    }
+    let id = if raw_id.is_empty() {
+        if existing.len() >= MAX_DEVICE_GROUPS {
+            return None;
+        }
+        generate_group_id(&name, existing)
+    } else {
+        let gid = validate_group_id(raw_id)?;
+        if !existing.contains_key(&gid) && existing.len() >= MAX_DEVICE_GROUPS {
+            return None;
+        }
+        gid
+    };
+    let kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| existing_grp.map(|g| g.kind.as_str()))
+        .unwrap_or("")
+        .trim();
+    if !is_valid_device_kind(kind) {
+        return None;
+    }
+    let primary_mac = match args.get("primary_mac").and_then(Value::as_str) {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(MacAddr::parse(t).filter(|m| m.is_usable_unicast())?)
+            }
+        }
+        None => existing_grp.and_then(|g| g.primary_mac),
+    };
+    let mut member_set = BTreeSet::new();
+    if let Some(members_val) = args.get("members") {
+        let arr = members_val.as_array()?;
+        if arr.len() > MAX_GROUP_MEMBERS {
+            return None;
+        }
+        for item in arr {
+            let s = item.as_str()?;
+            let mac = MacAddr::parse(s).filter(|m| m.is_usable_unicast())?;
+            member_set.insert(mac);
+        }
+    } else if let Some(prev) = existing_grp {
+        for &m in &prev.members {
+            member_set.insert(m);
+        }
+    }
+    if let Some(pm) = primary_mac {
+        if !member_set.is_empty() || args.get("members").is_none() || existing_grp.is_none() {
+            member_set.insert(pm);
+        }
+    }
+    if existing_grp.is_none() && member_set.is_empty() {
+        return None;
+    }
+    let members: Vec<MacAddr> = member_set.into_iter().collect();
+    let final_primary = primary_mac.filter(|pm| members.contains(pm));
+    Some(DeviceGroup {
+        id,
+        name,
+        kind: kind.to_owned(),
+        primary_mac: final_primary,
+        members,
+    })
+}
+
+fn strip_group_links(devices: &mut BTreeMap<MacAddr, DeviceOverride>, group_id: &str) {
+    let target = format!("group:{group_id}");
+    devices.retain(|_, dev| {
+        dev.links.retain(|l| link_target_base(l) != target);
+        !dev.is_empty()
+    });
 }
 
 fn select_cycle_source_ip(
@@ -2859,7 +3105,15 @@ mod tests {
         let names: Vec<&str> = UBUS_METHODS.iter().map(|m| m.name).collect();
         assert_eq!(
             names,
-            vec!["status", "get", "refresh", "set_alias", "ack", "sync_state"]
+            vec![
+                "status",
+                "get",
+                "refresh",
+                "set_alias",
+                "ack",
+                "sync_state",
+                "set_group"
+            ]
         );
     }
 

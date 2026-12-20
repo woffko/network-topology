@@ -20,7 +20,9 @@ use crate::netlink::{LinkKind, NeighState, NetlinkState};
 use crate::probe::{evaluate_ipv4_segment, ProbeContext, SegmentEligibility};
 use crate::sources::{AccessPointInfo, Mwan3InterfaceStatus, OuiCache, WifiClientInfo};
 use crate::types::{IpCidr, MacAddr};
-use crate::uci::{atomic_write_bytes, read_bounded_file, DaemonConfig};
+use crate::uci::{
+    atomic_write_bytes, link_target_base, read_bounded_file, DaemonConfig, DeviceGroup,
+};
 use crate::wireguard::WireguardInterfaceView;
 
 /// Current API schema version.
@@ -204,7 +206,9 @@ pub struct DeviceView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_ports: Option<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub switch_sealed: bool,
+    pub switch_only_linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub bridge_port: Option<String>,
     pub first_seen: u64,
     pub last_seen: u64,
@@ -257,6 +261,8 @@ pub struct TopologyContent {
     pub wireguard: Vec<WireguardInterfaceView>,
     #[serde(default)]
     pub lldp_neighbors: Vec<LldpNeighbor>,
+    #[serde(default)]
+    pub groups: Vec<DeviceGroup>,
 }
 
 /// Recorded active ARP observation for an IP address.
@@ -535,6 +541,7 @@ impl ModelCache {
         page.append(&mut map, "access_points", &c.access_points)?;
         page.append(&mut map, "wireguard", &c.wireguard)?;
         page.append(&mut map, "lldp_neighbors", &c.lldp_neighbors)?;
+        page.append(&mut map, "groups", &c.groups)?;
         page.append(&mut map, "devices", &c.devices)?;
         page.append(&mut map, "findings", &c.findings)?;
         if page.skip > 0 || (page.full && (cursor.is_none() || page.count == 0)) {
@@ -698,6 +705,9 @@ fn build_topology_content(
     let devices = finalize_devices(inputs, accums, &seg_lookups, history);
     let findings = build_findings(inputs, &devices, &active_ip_to_mac, &seg_lookups);
 
+    let mut groups: Vec<DeviceGroup> = inputs.cfg.groups.values().cloned().collect();
+    groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
     TopologyContent {
         uplinks,
         nodes,
@@ -707,6 +717,7 @@ fn build_topology_content(
         access_points: inputs.access_points.to_vec(),
         wireguard: inputs.wireguard.to_vec(),
         lldp_neighbors: inputs.lldp_neighbors.to_vec(),
+        groups,
     }
 }
 
@@ -1052,13 +1063,19 @@ fn finalize_devices(
             .map(|d| {
                 d.links
                     .iter()
-                    .filter(|l| **l != own_link)
+                    .filter(|l| link_target_base(l) != own_link)
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
         let switch_ports = uci_dev.and_then(|d| (d.switch_ports > 0).then_some(d.switch_ports));
-        let switch_sealed = uci_dev.is_some_and(|d| d.switch_sealed);
+        let switch_only_linked = uci_dev.is_some_and(|d| d.switch_only_linked);
+        let group_id = inputs
+            .cfg
+            .groups
+            .values()
+            .find(|g| g.members.contains(&mac))
+            .map(|g| g.id.clone());
 
         let mut addresses: Vec<DeviceAddressView> = accum
             .addresses
@@ -1155,7 +1172,8 @@ fn finalize_devices(
             known,
             links,
             switch_ports,
-            switch_sealed,
+            switch_only_linked,
+            group_id,
             bridge_port: inputs.netlink.bridge_port_for_mac(mac, None),
             first_seen: ts.first_seen,
             last_seen: ts.last_seen,
