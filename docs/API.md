@@ -146,7 +146,23 @@ The compact unchanged response is available for both initial request forms.
       "is_local": true,
       "online": true,
       "addresses": ["192.0.2.1", "198.51.100.1"],
-      "vips": ["192.0.2.5", "198.51.100.5"]
+      "vips": ["192.0.2.5", "198.51.100.5"],
+      "ports": [
+        {
+          "interface": "lan",
+          "device": "br-lan",
+          "mac": "02:00:00:00:00:01",
+          "ips": ["192.0.2.1", "198.51.100.1"],
+          "is_wan": false
+        },
+        {
+          "interface": "wan",
+          "device": "eth0",
+          "mac": "02:00:00:00:00:02",
+          "ips": ["203.0.113.2"],
+          "is_wan": true
+        }
+      ]
     },
     {
       "id": "peer:192.0.2.2",
@@ -155,7 +171,8 @@ The compact unchanged response is available for both initial request forms.
       "is_local": false,
       "online": true,
       "addresses": ["192.0.2.2"],
-      "vips": []
+      "vips": [],
+      "ports": []
     }
   ],
   "segments": [

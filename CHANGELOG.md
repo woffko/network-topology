@@ -2,6 +2,18 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r9] - 2026-12-20
+
+### Router Ports & WAN Nodes in Physical Hosts, Switch Connected-Only Polish
+- **Router port inventory & bidirectional HA sync (`model.rs`, `ha_sync.rs`)**:
+  - Exported local Ethernet router ports (`nodes[].ports`: `interface`, `device`, `mac`, `ips`, `is_wan`, excluding VIPs, loopback, link-local, `ifb*`, and `IFF_NOARP` virtual links) on `NodeView` without polluting `devices[]`, `findings[]`, KPI counts, or active prober targets.
+  - Replicated router `ports[]` bidirectionally inside `HaNodeSnapshot` across `/etc/config/network-topology_state` (`MASTER -> BACKUP`) and `/etc/config/network-topology_peer` (`BACKUP -> MASTER`) so both HA nodes expose primary and secondary router ports.
+- **Router ports & WAN devices in Physical hosts and Switch pickers (`graph.js`, `details.js`, `overview.js`, `po/ru`)**:
+  - Surfaced **Router ports** (from both `MASTER` and `BACKUP`, deduplicated against ARP entries), **LAN devices**, and **WAN devices** (`uplinkOnly`) in the **Physical hosts** editor (`openGroupEditor`) and **Switch** editor (`openDeviceModal`), and rendered router-port members inside expanded host cards, `By physical host`, switch per-port views, and the Router `#nt-details` inspector.
+- **Switch filter toggle rename & unassigned port hiding (`graph.js`, `details.js`, `overview.js`, `po/ru`)**:
+  - Renamed the switch filter checkbox to **`Show only connected devices in diagram view`** (RU: «Показывать только подключённые устройства на диаграмме»).
+  - When enabled, hides `Unassigned port` (`port == null`) entries and the `Free ports` footer from the diagram wiring, `#nt-details`, and per-port list below the diagram without losing saved link targets in the switch edit modal.
+
 ## [0.1.0-r8] (LuCI) - 2026-12-20
 
 - **Multi-port switch assignments for physical hosts and routers (`graph.js`, `overview.js`, `topology.css`, `po/ru`)**:
