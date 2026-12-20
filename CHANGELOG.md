@@ -2,6 +2,14 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r3] - 2026-12-20
+
+### Live HA Path Metadata & Top-Down Interactive Topology UI
+- Extended `ha-cluster` status parsing (`ha.rs`, `model.rs`) to expose optional live cluster health (`ha_state`), config sync timestamp (`config_last_sync`), per-instance VRRP states (`vrrp_instances`), and per-uplink HA tracking (`ha_mode`, `ha_role`, `ha_state`, `ha_vrrp_instance`), while inferring the peer's role (`MASTER`/`BACKUP`) only when a 2-node cluster is explicitly reported `HEALTHY` with the peer online.
+- Redesigned the desktop LuCI topology diagram (`graph.js`, `topology.css`) as a clean top-down HA architecture tree (`Internet -> WAN uplinks -> HA MASTER <-> BACKUP with live HA VRRP · HEALTHY sync pill -> LAN segments & WireGuard -> all APs & LLDP`). Permanent blue arrows indicate active HA traffic paths, green lines indicate online/standby-ready uplinks, and dashed lines indicate standby/offline/inferred paths; hovering or selecting a node preserves each edge's true semantic color while opening the detail inspector and filtering the device list.
+- Replaced the uneven multi-column segment staircase in `overview.js` with full-width collapsible group sections (`<details open>`) containing uniform multi-column IP-sorted device cards and compact extra-IP badges (`Also: ... (+N)`).
+- Updated Russian translations (`po/ru`), refreshed light/dark/400px real OpenWrt LuCI screenshots, and verified all 3 SDK architectures (`x86_64`, `aarch64_cortex-a53`, `mipsel_24kc`) plus two-VM QEMU functional and LuCI/XSS/Chromium labs.
+
 ## [0.1.0-r2] - 2026-12-20
 
 ### Daemon Hardening, Paged Snapshots, and Zero-Packet Device Classification

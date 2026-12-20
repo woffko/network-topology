@@ -208,8 +208,8 @@ function matches(filter, d, issues, model) {
 
 function groupsFor(view, model, records) {
 	const groups = new Map();
-	function add(id, title, dev, segment) {
-		if (!groups.has(id)) groups.set(id, { title, segment, devices: [] });
+	function add(id, title, dev, segment, rank) {
+		if (!groups.has(id)) groups.set(id, { id: String(id == null ? 'other' : id), title, segment, rank: rank || 0, devices: [] });
 		groups.get(id).devices.push(dev);
 	}
 	for (const d of records) {
@@ -220,24 +220,35 @@ function groupsFor(view, model, records) {
 				if (!model.bySegment.has(a.segment_id) || seen.has(a.segment_id)) continue;
 				seen.add(a.segment_id);
 				const s = model.segmentNames.get(a.segment_id);
-				add(a.segment_id, s, d, a.segment_id);
+				add(a.segment_id, s, d, a.segment_id, 0);
 			}
-			if (!seen.size) add(null, _('Other / link-local'), d);
+			if (!seen.size) add(null, _('Other / link-local'), d, undefined, 2);
 			break;
 		}
 		case 'ap':
-			if (d.wifi) add(d.wifi.ap_id, d.wifi.ap, d);
-			else if (matches('wired', d, null, model)) add('wired', _('Wired'), d);
-			else add(null, _('Connection unknown'), d);
+			if (d.wifi) add(d.wifi.ap_id, d.wifi.ap, d, undefined, 0);
+			else if (matches('wired', d, null, model)) add('wired', _('Wired'), d, undefined, 1);
+			else add(null, _('Connection unknown'), d, undefined, 2);
 			break;
 		case 'kind':
-			add(d.kind || d.inferred_kind, kindLabel(d.kind || d.inferred_kind), d);
+			add(d.kind || d.inferred_kind, kindLabel(d.kind || d.inferred_kind), d, undefined, d.kind || d.inferred_kind ? 0 : 2);
 			break;
 		default:
-			add(null, _('Devices'), d);
+			add(null, _('Devices'), d, undefined, 0);
 		}
 	}
-	return Array.from(groups.values()).sort((a,b) => a.title.localeCompare(b.title));
+	const list = Array.from(groups.values()).sort((a, b) => a.rank - b.rank || a.title.localeCompare(b.title));
+	for (const g of list) {
+		g.devices.sort((a, b) => {
+			const pickIp = d => {
+				const addrs = (d.addresses || []).slice().sort((x, y) =>
+					Number(y.segment_id === g.segment) - Number(x.segment_id === g.segment) || ipSortKey(x.ip).localeCompare(ipSortKey(y.ip)));
+				return addrs.length ? ipSortKey(addrs[0].ip) : '9:' + d.mac;
+			};
+			return pickIp(a).localeCompare(pickIp(b)) || a.mac.localeCompare(b.mac);
+		});
+	}
+	return list;
 }
 
 return view.extend({
@@ -463,11 +474,18 @@ return view.extend({
 		let restore;
 		const anchor = Array.from(this.results.querySelectorAll('.ntopo-dev')).find(row => row.getBoundingClientRect().bottom > 0);
 		const oldTop = anchor && anchor.getBoundingClientRect().top;
+		if (!this.collapsedGroups) this.collapsedGroups = new Set();
 		for (const g of groups) {
 			if (view === 'segment' && n && n.type === 'segment' && n.id !== g.segment) continue;
-			const card = E('section', { 'class': 'ntopo-seg' }, [
-				textEl('h4', { 'class': 'ntopo-seg-title' }, g.title + ' · ' + g.devices.length)
+			const gKey = view + ':' + g.id;
+			const grid = E('div', { 'class': 'ntopo-dev-grid' });
+			const head = E('summary', { 'class': 'ntopo-seg-head' }, [
+				textEl('span', { 'class': 'ntopo-seg-title' }, g.title),
+				textEl('span', { 'class': 'ntopo-seg-count' }, _('%d devices').format(g.devices.length))
 			]);
+			const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
+			card.open = !this.collapsedGroups.has(gKey);
+			card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
 			for (const dev of g.devices) {
 				const id = JSON.stringify([g.segment || view, dev.mac]);
 				const signature = details.presence(dev) + '\0' + JSON.stringify(dev);
@@ -477,12 +495,12 @@ return view.extend({
 				if (focusedRow && this.rows.get(id)?.row === focusedRow)
 					restore = item.row.querySelectorAll('button')[focusedAction] || item.row.querySelector('button');
 				keep.set(id, item);
-				card.appendChild(item.row);
+				grid.appendChild(item.row);
 			}
 			nodes.push(card);
 		}
 		this.rows = keep;
-		this.results.className = view === 'flat' ? 'nt-flat' : 'ntopo-grid';
+		this.results.className = view === 'flat' ? 'nt-flat' : 'ntopo-groups';
 		this.results.replaceChildren(...(nodes.length ? nodes : [textEl('p', {}, _('No matching devices'))]));
 		if (restore) restore.focus({ preventScroll: true });
 		if (anchor && anchor.isConnected && oldTop < 100 && !this.dialog) window.scrollBy(0, anchor.getBoundingClientRect().top - oldTop);
@@ -573,7 +591,10 @@ return view.extend({
 			tags.push(textEl('span', { 'class': 'ntopo-tag warn' }, _('New')));
 		}
 		if (extraIps.length > 0) {
-			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('Also: %s').format(extraIps.join(', '))));
+			var alsoText = extraIps.length <= 2
+				? _('Also: %s').format(extraIps.join(', '))
+				: _('Also: %s (+%d)').format(extraIps[0], extraIps.length - 1);
+			tags.push(textEl('span', { 'class': 'ntopo-tag', title: extraIps.join(', ') }, alsoText));
 		}
 		if (dev.lldp) {
 			tags.push(textEl('span', { 'class': 'ntopo-tag' }, _('LLDP: %s (%s)').format(

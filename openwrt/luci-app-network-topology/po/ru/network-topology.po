@@ -669,3 +669,6 @@ msgstr "активен на MASTER"
 
 msgid "standby (MASTER only)"
 msgstr "резерв (только на MASTER)"
+
+msgid "Also: %s (+%d)"
+msgstr "Также: %s (+%d)"

@@ -664,3 +664,6 @@ msgstr ""
 
 msgid "standby (MASTER only)"
 msgstr ""
+
+msgid "Also: %s (+%d)"
+msgstr ""
