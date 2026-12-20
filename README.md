@@ -85,13 +85,16 @@ spawning external commands or a shell:
 
 ## Installation from `.apk`
 
-OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
-(`x86_64`, `aarch64_cortex-a53`, or `mipsel_24kc`) and the architecture-independent
-(`noarch`) LuCI packages to `/tmp` on the router:
+OpenWrt 25.12 uses `apk`. Download the prebuilt packages from
+[GitHub Releases](https://github.com/woffko/network-topology/releases) (or
+build them with the SDK via [docs/BUILD.md](docs/BUILD.md)): pick the
+architecture-matching daemon package (`x86_64`, `aarch64_cortex-a53`, or
+`mipsel_24kc`) plus the architecture-independent (`noarch`) LuCI packages and
+copy them to `/tmp` on the router:
 
 ```sh
-# Install daemon + LuCI UI + optional Russian translation
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r11.apk \
+# Install daemon + LuCI UI + optional Russian translation (example for x86_64)
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r11-x86_64.apk \
   /tmp/luci-app-network-topology-0.1.0-r11.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
@@ -128,16 +131,18 @@ config sync_group 'network_topology'
 ```
 
 - `/etc/config/network-topology` carries settings, aliases, manual device types,
-  and confirmed ownership (`known='1'`).
+  switch port assignments, physical host groups (`config group`), and confirmed
+  ownership (`known='1'`).
 - `/etc/config/network-topology_state` is a valid UCI file written **only by
-  `MASTER`** carrying discovered LAN inventory, 24 h fingerprints, and
-  `MASTER`'s router/WAN uplink snapshot; `BACKUP` merges it automatically via
-  `owsync-changed -> reload_config` for instant failover and full visibility of
-  active `MASTER`-only WAN uplinks.
+  `MASTER`** carrying discovered LAN inventory, 24 h fingerprints (including
+  HTTP/HTTPS Web UI flags), and `MASTER`'s router ports/WAN uplink snapshot;
+  `BACKUP` merges it automatically via `owsync-changed -> reload_config` for
+  instant failover and full visibility of active `MASTER`-only WAN uplinks.
 - `/etc/config/network-topology_peer` is a compact (~500 B) valid UCI file
-  written **only by `BACKUP`** carrying `BACKUP`'s router/WAN uplink snapshot
-  so `MASTER` shows full secondary hostname, IPs, VIPs, VRRP states, and WAN
-  status — with strict single-writer-per-file ownership eliminating sync loops.
+  written **only by `BACKUP`** carrying `BACKUP`'s router ports/WAN uplink
+  snapshot so `MASTER` shows full secondary hostname, IPs, ports, VIPs, VRRP
+  states, and WAN status — with strict single-writer-per-file ownership
+  eliminating sync loops.
 - Live neighbor states (`neigh_state`, `ping_ok`), WAN neighbors, and all
   secrets are never synced and remain strictly local to each router.
 - Trigger an on-demand sync export/reload on either node anytime with:
@@ -204,8 +209,10 @@ LuCI under **Status -> Network topology -> Settings**):
 ## Limitations
 
 - **Physical switch ports**: managed/unmanaged switch port mappings cannot be
-  inferred from ARP/FDB alone and require adjacent switches to advertise IEEE
-  802.1AB **LLDP** frames (or `lldpd`).
+  inferred automatically from ARP/FDB alone without IEEE 802.1AB **LLDP** (or
+  `lldpd`), but can be configured manually per switch port in LuCI (with
+  multi-port assignments for any device, physical host, AP, or router port, and
+  automatic HA replication via `owsync`).
 - **WireGuard handshake timestamps**: Linux `WG_CMD_GET_DEVICE` requires
   `CAP_NET_ADMIN`, which is intentionally not granted to `ntopo` under least
   privilege. Without `CAP_NET_ADMIN`, `network-topologyd` degrades gracefully to
