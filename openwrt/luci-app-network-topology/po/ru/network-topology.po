@@ -675,3 +675,15 @@ msgstr "резерв (только на MASTER)"
 
 msgid "Also: %s (+%d)"
 msgstr "Также: %s (+%d)"
+
+msgid "HA inventory sync (owsync)"
+msgstr "Синхронизация базы устройств HA (owsync)"
+
+msgid "When ha-cluster is enabled, automatically export discovered LAN inventory and fingerprints from MASTER to /etc/config/network-topology_state for owsync replication and merge it on BACKUP. Inactive on standalone routers."
+msgstr "При включённом ha-cluster автоматически выгружает накопленную базу LAN-устройств и фингерпринтов с MASTER в /etc/config/network-topology_state для репликации через owsync и объединяет её на BACKUP. На одиночных роутерах не активно."
+
+msgid "HA sync interval (seconds)"
+msgstr "Интервал синхронизации базы HA (секунды)"
+
+msgid "Minimum interval between MASTER exports to /etc/config/network-topology_state when inventory changes (300 to 86400 s). Default: 1800 s (30 min). Zero flash writes when inventory is unchanged."
+msgstr "Минимальный интервал между выгрузками с MASTER в /etc/config/network-topology_state при изменении базы (от 300 до 86400 с). По умолчанию: 1800 с (30 мин). При отсутствии изменений запись во флеш не выполняется."

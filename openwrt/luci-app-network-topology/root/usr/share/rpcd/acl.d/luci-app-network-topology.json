@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"network-topology": [ "refresh", "set_alias", "ack" ]
+				"network-topology": [ "refresh", "set_alias", "ack", "sync_state" ]
 			},
 			"uci": [ "network-topology" ]
 		}

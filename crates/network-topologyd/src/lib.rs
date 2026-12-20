@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod event;
 pub mod fingerprint;
 pub mod ha;
+pub mod ha_sync;
 mod identify;
 pub mod leases;
 pub mod lldp;
@@ -80,6 +81,18 @@ pub fn self_test() -> bool {
         0x06, 0x02, 0, 120, // TTL
     ];
     if lldp::parse_lldp_tlvs(&lldp_raw, "eth0", 1_700_000_000).is_none() {
+        return false;
+    }
+    let ha_payload = ha_sync::HaInventoryPayload {
+        schema_version: ha_sync::HA_STATE_SCHEMA,
+        exported_at: 1_700_000_000,
+        origin: "lab".to_owned(),
+        devices: Vec::new(),
+    };
+    let Ok(ha_uci) = ha_sync::render_ha_state_uci(&ha_payload) else {
+        return false;
+    };
+    if ha_sync::parse_ha_state_uci(&ha_uci).ok().flatten() != Some(ha_payload) {
         return false;
     }
     fingerprint::parse_ssh_banner(b"SSH-2.0-dropbear\r\n").is_some()

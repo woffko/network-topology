@@ -238,7 +238,9 @@ try {
 		const settings = new Settings();
 		document.body.appendChild(await settings.render());
 	}, sources);
-	assert.equal(await page.locator('.cbi-map .cbi-value').count(),14);
+	assert.equal(await page.locator('.cbi-map .cbi-value').count(),16);
+	assert.equal(await page.locator('.cbi-map [data-name="ha_state_sync"]').isVisible(),true);
+	assert.equal(await page.locator('.cbi-map [data-name="ha_state_sync_interval"]').isVisible(),true);
 	await page.locator('.cbi-map').getByText('Optional passive sources',{exact:true}).click();
 	assert.equal(await page.locator('.cbi-map [data-name="source_oui"]').isVisible(),true);
 	assert.equal(await page.locator('img').count(),0);

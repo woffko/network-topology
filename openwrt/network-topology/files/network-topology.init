@@ -10,8 +10,9 @@ CAPS=/etc/capabilities/network-topology.json
 STATE_DIR=/tmp/network-topology
 RO_DIR=/tmp/network-topology-ro
 CFG_DIR=/etc/network-topology
-CFG_REAL=/etc/network-topology/network-topology
-CFG_LINK=/etc/config/network-topology
+CFG_FILE=/etc/config/network-topology
+CFG_LEGACY=/etc/network-topology/network-topology
+HA_STATE_FILE=/etc/config/network-topology_state
 
 # Re-encode only fields consumed by ntopo. UCI has already removed comments,
 # decoded quoting and separated lists. Never copy a raw configuration line.
@@ -22,9 +23,9 @@ project_section() {
 		firewall/zone) keys="name network masq" ;;
 		dhcp/dnsmasq) keys="leasefile" ;;
 		dhcp/host) keys="name mac ip dns" ;;
-		ha-cluster/ha-cluster) keys="enabled role peer_address" ;;
+		ha-cluster/ha-cluster|ha-cluster/global) keys="enabled role peer_address" ;;
 		ha-cluster/peer) keys="address" ;;
-		ha-cluster/vrrp) keys="virtual_ip" ;;
+		ha-cluster/vrrp|ha-cluster/vip) keys="enabled virtual_ip address address6" ;;
 		network/wireguard_*) keys="description public_key allowed_ips" ;;
 		*) return 0 ;;
 	esac
@@ -79,39 +80,58 @@ stage_ro_uci() {
 }
 
 prepare_storage() {
+	local tmp
 	mkdir -p "$STATE_DIR" && chown ntopo:ntopo "$STATE_DIR" && chmod 0750 "$STATE_DIR" || return 1
 
 	stage_ro_uci || return 1
 
-	# Keep /etc/config/ owned by root:root; allow ntopo to atomically rename
-	# only inside its dedicated /etc/network-topology directory.
+	# Keep /etc/config/ owned by root:root; keep regular UCI files there so
+	# ha-cluster/owsync can sync them natively, and grant ntopo write access
+	# only to those bind-mounted files plus its backup directory.
 	mkdir -p "$CFG_DIR" && chown ntopo:ntopo "$CFG_DIR" && chmod 0750 "$CFG_DIR" || return 1
 
-	[ ! -L "$CFG_REAL" ] || return 1
-	if [ -L "$CFG_LINK" ]; then
-		[ "$(readlink "$CFG_LINK")" = "$CFG_REAL" ] || return 1
-		[ -f "$CFG_REAL" ] || return 1
-	else
-		if [ -f "$CFG_LINK" ]; then
-			if [ -f "$CFG_REAL" ]; then
-				# Keep the existing writable configuration on reinstall.
-				# Preserve a differing incoming file for explicit reconciliation.
-				[ ! -L "$CFG_REAL.incoming" ] || return 1
-				if [ ! -e "$CFG_REAL.incoming" ]; then
-					mv "$CFG_LINK" "$CFG_REAL.incoming" || return 1
-				elif [ -f "$CFG_REAL.incoming" ] && cmp -s "$CFG_LINK" "$CFG_REAL.incoming"; then
-					rm -f "$CFG_LINK" || return 1
-				else
-					return 1
-				fi
-			else
-				mv "$CFG_LINK" "$CFG_REAL" || return 1
-			fi
-		fi
-		[ -f "$CFG_REAL" ] || return 1
-		ln -s "$CFG_REAL" "$CFG_LINK" || return 1
+	# Seamlessly migrate pre-0.1.0-r4 symlink layout to a regular UCI file.
+	if [ -L "$CFG_FILE" ]; then
+		[ "$(readlink "$CFG_FILE")" = "$CFG_LEGACY" ] || return 1
+		[ ! -L "$CFG_LEGACY" ] && [ -f "$CFG_LEGACY" ] || return 1
+		tmp="$CFG_FILE.migrate.$$"
+		cp -f "$CFG_LEGACY" "$tmp" &&
+			chown ntopo:ntopo "$tmp" && chmod 0640 "$tmp" &&
+			mv -f "$tmp" "$CFG_FILE" || { rm -f "$tmp"; return 1; }
+		cp -f "$CFG_FILE" "$CFG_DIR/config.bak" &&
+			chown ntopo:ntopo "$CFG_DIR/config.bak" && chmod 0640 "$CFG_DIR/config.bak" || true
+		rm -f "$CFG_LEGACY"
 	fi
-	chown ntopo:ntopo "$CFG_REAL" && chmod 0640 "$CFG_REAL"
+
+	# Recover from crash-recovery backup if CFG_FILE was truncated during power loss.
+	if [ ! -s "$CFG_FILE" ] && [ -s "$CFG_DIR/config.bak" ] && [ ! -L "$CFG_DIR/config.bak" ]; then
+		tmp="$CFG_FILE.recover.$$"
+		cp -f "$CFG_DIR/config.bak" "$tmp" &&
+			chown ntopo:ntopo "$tmp" && chmod 0640 "$tmp" &&
+			mv -f "$tmp" "$CFG_FILE" || { rm -f "$tmp"; return 1; }
+	fi
+
+	[ -f "$CFG_FILE" ] && [ ! -L "$CFG_FILE" ] || return 1
+	chown ntopo:ntopo "$CFG_FILE" && chmod 0640 "$CFG_FILE" || return 1
+	if [ ! -f "$CFG_DIR/config.bak" ] || ! cmp -s "$CFG_FILE" "$CFG_DIR/config.bak"; then
+		tmp="$CFG_DIR/.config.bak.tmp.$$"
+		cp -f "$CFG_FILE" "$tmp" &&
+			chown ntopo:ntopo "$tmp" && chmod 0640 "$tmp" &&
+			mv -f "$tmp" "$CFG_DIR/config.bak" || rm -f "$tmp"
+	fi
+
+	# Pre-create regular UCI HA inventory file for owsync replication.
+	[ ! -L "$HA_STATE_FILE" ] || return 1
+	if [ ! -s "$HA_STATE_FILE" ] && [ -s "$CFG_DIR/state.bak" ] && [ ! -L "$CFG_DIR/state.bak" ]; then
+		tmp="$HA_STATE_FILE.recover.$$"
+		cp -f "$CFG_DIR/state.bak" "$tmp" &&
+			chown ntopo:ntopo "$tmp" && chmod 0640 "$tmp" &&
+			mv -f "$tmp" "$HA_STATE_FILE" || { rm -f "$tmp"; return 1; }
+	elif [ ! -e "$HA_STATE_FILE" ]; then
+		(umask 037; printf '%s\n' "# network-topology HA inventory state" > "$HA_STATE_FILE") || return 1
+	fi
+	[ -f "$HA_STATE_FILE" ] && [ ! -L "$HA_STATE_FILE" ] || return 1
+	chown ntopo:ntopo "$HA_STATE_FILE" && chmod 0640 "$HA_STATE_FILE"
 }
 
 start_service() {
@@ -119,7 +139,9 @@ start_service() {
 
 	procd_open_instance network-topologyd
 	procd_set_param command "$PROG" \
-		--config "$CFG_REAL" \
+		--config "$CFG_FILE" \
+		--backup-dir "$CFG_DIR" \
+		--ha-state-file "$HA_STATE_FILE" \
 		--firewall "$RO_DIR/firewall" \
 		--dhcp "$RO_DIR/dhcp" \
 		--ha-config "$RO_DIR/ha-cluster" \
@@ -133,7 +155,7 @@ start_service() {
 	[ -d /var/lib/kea ] && procd_add_jail_mount /var/lib/kea
 	[ -d /usr/share/arp-scan ] && procd_add_jail_mount /usr/share/arp-scan
 	[ -d /var/run/network-topology ] && procd_add_jail_mount /var/run/network-topology
-	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR"
+	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR" "$CFG_FILE" "$HA_STATE_FILE"
 	procd_set_param capabilities "$CAPS"
 	procd_set_param no_new_privs 1
 	procd_set_param file /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster /etc/config/network
@@ -150,5 +172,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "network-topology" "firewall" "dhcp" "ha-cluster" "network"
+	procd_add_reload_trigger "network-topology" "network-topology_state" "firewall" "dhcp" "ha-cluster" "network"
 }

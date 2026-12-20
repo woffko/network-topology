@@ -10,8 +10,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::fingerprint::{FingerprintEngine, HostFingerprint};
+use crate::fingerprint::{FingerprintEngine, HostFingerprint, CACHE_TTL_SEC};
 use crate::ha::{HaRole, HaState};
+use crate::ha_sync::HaDeviceRecord;
 use crate::leases::LeaseTable;
 use crate::lldp::LldpNeighbor;
 use crate::netifd::{is_interface_wan, NetifdInterface, ZoneAssignment};
@@ -344,6 +345,7 @@ pub struct BuildInputs<'a> {
     pub lldp_neighbors: &'a [LldpNeighbor],
     pub oui: Option<&'a OuiCache>,
     pub fingerprints: Option<&'a FingerprintEngine>,
+    pub ha_peer_inventory: Option<&'a BTreeMap<MacAddr, HaDeviceRecord>>,
     pub now_epoch: u64,
 }
 
@@ -393,6 +395,25 @@ impl ModelCache {
         self.content = parsed.content;
         self.last_flushed_version = self.version;
         true
+    }
+
+    /// Merge `first_seen` / `last_seen` timestamps from an HA peer inventory baseline.
+    pub fn merge_ha_history(&mut self, peers: &BTreeMap<MacAddr, HaDeviceRecord>) {
+        for (&mac, rec) in peers {
+            if !mac.is_usable_unicast() {
+                continue;
+            }
+            let entry = self.history.entry(mac).or_insert(DeviceTimestamps {
+                first_seen: rec.first_seen,
+                last_seen: rec.last_seen,
+            });
+            if rec.first_seen > 0 && (entry.first_seen == 0 || rec.first_seen < entry.first_seen) {
+                entry.first_seen = rec.first_seen;
+            }
+            if rec.last_seen > entry.last_seen {
+                entry.last_seen = rec.last_seen;
+            }
+        }
     }
 
     #[must_use]
@@ -643,6 +664,14 @@ fn build_topology_content(
         prev_addr_seen,
         &mut accums,
     );
+    fold_ha_peer_inventory(
+        inputs,
+        &local_ips,
+        &static_ip_set,
+        &segments,
+        &seg_lookups,
+        &mut accums,
+    );
     attach_pings_and_fallback_hostnames(inputs, &ip_to_lease_host, &mut accums);
 
     let devices = finalize_devices(inputs, accums, &seg_lookups, history);
@@ -850,6 +879,87 @@ fn fold_wifi_clients(
     }
 }
 
+fn fold_ha_peer_inventory(
+    inputs: &BuildInputs<'_>,
+    local_ips: &[IpAddr],
+    static_ip_set: &BTreeSet<(MacAddr, IpAddr)>,
+    segments: &[SegmentView],
+    seg_lookups: &[SegmentLookup],
+    accums: &mut BTreeMap<MacAddr, DeviceAccum>,
+) {
+    let Some(peers) = inputs.ha_peer_inventory else {
+        return;
+    };
+    let local_macs: BTreeSet<MacAddr> = inputs
+        .netlink
+        .links
+        .values()
+        .filter_map(|l| l.mac)
+        .collect();
+    let wan_segments: BTreeSet<&str> = segments
+        .iter()
+        .filter(|s| s.is_wan)
+        .map(|s| s.id.as_str())
+        .collect();
+
+    for (&mac, rec) in peers {
+        if !mac.is_usable_unicast() || local_macs.contains(&mac) {
+            continue;
+        }
+        let had_local = accums.contains_key(&mac);
+        let mut added_peer_data = false;
+
+        let mut peer_addrs: Vec<(IpAddr, Option<String>, u64)> = Vec::new();
+        for a in &rec.addresses {
+            let Ok(ip) = a.ip.parse::<IpAddr>() else {
+                continue;
+            };
+            if inputs.ha.is_infrastructure_ip(ip, local_ips) {
+                continue;
+            }
+            let matched_seg = match_segment_id(ip, a.device.as_deref(), seg_lookups)
+                .or_else(|| match_segment_id(ip, None, seg_lookups));
+            if let Some(ref sid) = matched_seg {
+                if wan_segments.contains(sid.as_str()) {
+                    continue;
+                }
+            }
+            // Only import addresses that map onto a known local non-WAN LAN segment (or when device already exists locally).
+            if matched_seg.is_none() && !had_local {
+                continue;
+            }
+            peer_addrs.push((ip, a.device.clone(), a.last_seen));
+        }
+
+        if !had_local && peer_addrs.is_empty() && !inputs.cfg.devices.contains_key(&mac) {
+            continue;
+        }
+
+        let entry = accums.entry(mac).or_default();
+        if entry.hostname.is_empty() && !rec.hostname.is_empty() {
+            set_hostname_with_prio(entry, &rec.hostname, 0);
+            added_peer_data = true;
+        }
+        for (ip, dev_name, seen) in peer_addrs {
+            entry.addresses.entry(ip).or_insert_with(|| {
+                added_peer_data = true;
+                DeviceAddressAccum {
+                    ip,
+                    device: dev_name,
+                    neigh_state: NeighState::None,
+                    last_seen: seen,
+                    static_lease: static_ip_set.contains(&(mac, ip)),
+                    arp_seen: false,
+                    ping_ok: None,
+                }
+            });
+        }
+        if !had_local || added_peer_data {
+            entry.sources.insert("ha_sync".to_owned());
+        }
+    }
+}
+
 fn attach_pings_and_fallback_hostnames(
     inputs: &BuildInputs<'_>,
     ip_to_lease_host: &BTreeMap<IpAddr, String>,
@@ -882,10 +992,25 @@ fn finalize_devices(
 ) -> Vec<DeviceView> {
     let mut devices = Vec::with_capacity(accums.len().min(MAX_DEVICES));
     for (mac, accum) in accums {
+        let peer_rec = inputs.ha_peer_inventory.and_then(|map| map.get(&mac));
         let ts = history.entry(mac).or_insert(DeviceTimestamps {
-            first_seen: inputs.now_epoch,
-            last_seen: inputs.now_epoch,
+            first_seen: peer_rec
+                .map(|r| r.first_seen)
+                .filter(|&t| t > 0)
+                .unwrap_or(inputs.now_epoch),
+            last_seen: peer_rec
+                .map(|r| r.last_seen)
+                .filter(|&t| t > 0)
+                .unwrap_or(inputs.now_epoch),
         });
+        if let Some(rec) = peer_rec {
+            if rec.first_seen > 0 && (ts.first_seen == 0 || rec.first_seen < ts.first_seen) {
+                ts.first_seen = rec.first_seen;
+            }
+            if rec.last_seen > ts.last_seen {
+                ts.last_seen = rec.last_seen;
+            }
+        }
         let latest = accum
             .addresses
             .values()
@@ -951,12 +1076,23 @@ fn finalize_devices(
                 port_id: n.port_id.clone(),
                 port_desc: n.port_desc.clone(),
             });
-        let fingerprint = inputs.fingerprints.and_then(|eng| {
-            addresses
-                .iter()
-                .filter_map(|a| a.ip.parse::<IpAddr>().ok())
-                .find_map(|ip| eng.get(ip, mac, inputs.now_epoch).cloned())
-        });
+        let fingerprint = inputs
+            .fingerprints
+            .and_then(|eng| {
+                addresses
+                    .iter()
+                    .filter_map(|a| a.ip.parse::<IpAddr>().ok())
+                    .find_map(|ip| eng.get(ip, mac, inputs.now_epoch).cloned())
+            })
+            .or_else(|| {
+                peer_rec
+                    .and_then(|r| r.fingerprint.as_ref())
+                    .filter(|fp| {
+                        !fp.is_empty()
+                            && inputs.now_epoch.saturating_sub(fp.updated_at) < CACHE_TTL_SEC
+                    })
+                    .cloned()
+            });
         let mut hostname = accum.hostname;
         if hostname.is_empty() {
             if let Some(ptr) = fingerprint.as_ref().and_then(|fp| fp.ptr.as_deref()) {
@@ -1000,6 +1136,25 @@ fn finalize_devices(
             inputs.cfg.source_oui,
             accum.hostname_prio == 2,
         );
+        if let Some(rec) = peer_rec {
+            if device.vendor.is_none() && rec.vendor.is_some() {
+                device.vendor.clone_from(&rec.vendor);
+                device.vendor_source = rec
+                    .vendor_source
+                    .clone()
+                    .or_else(|| Some("ha_sync".to_owned()));
+            }
+            if device.inferred_kind.is_none() && rec.inferred_kind.is_some() {
+                device.inferred_kind.clone_from(&rec.inferred_kind);
+                if device.kind.is_empty() {
+                    device.kind_source = rec
+                        .kind_source
+                        .clone()
+                        .or_else(|| Some("ha_sync".to_owned()));
+                    device.kind_confidence.clone_from(&rec.kind_confidence);
+                }
+            }
+        }
         devices.push(device);
     }
 
@@ -1635,6 +1790,7 @@ mod tests {
             lldp_neighbors: &[],
             oui: None,
             fingerprints: None,
+            ha_peer_inventory: None,
             now_epoch: 1000,
         };
 
@@ -1765,5 +1921,201 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn merges_ha_peer_inventory_without_overwriting_local_live_state() {
+        let local_mac = MacAddr::new([0x00, 0x00, 0x5e, 0, 0x53, 1]);
+        let shared_mac = MacAddr::new([0x00, 0x00, 0x5e, 0, 0x53, 0x10]);
+        let peer_only_mac = MacAddr::new([0x00, 0x00, 0x5e, 0, 0x53, 0x20]);
+
+        let mut nl = NetlinkState::default();
+        nl.links.insert(
+            10,
+            LinkInfo {
+                ifindex: 10,
+                name: "br-lan".to_owned(),
+                mac: Some(local_mac),
+                mtu: 1500,
+                flags: 0x1 | 0x40,
+                operstate: 6,
+                master_ifindex: None,
+                parent_ifindex: None,
+                kind: LinkKind::Bridge,
+                slave_kind: None,
+                vlan_id: None,
+            },
+        );
+        nl.neighbors.insert(
+            (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            NeighEntry {
+                ifindex: 10,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                mac: Some(shared_mac),
+                state: NeighState::Reachable,
+                updated_mono_sec: 50,
+            },
+        );
+
+        let netifd = vec![NetifdInterface {
+            name: "lan".to_owned(),
+            up: true,
+            proto: "static".to_owned(),
+            l3_device: Some("br-lan".to_owned()),
+            device: None,
+            metric: None,
+            ipv4_addrs: vec![NetifdIpv4 {
+                address: Ipv4Addr::new(192, 0, 2, 2),
+                mask: 24,
+                cidr: Ipv4Cidr::parse("192.0.2.0/24").unwrap(),
+            }],
+            ipv6_addrs: Vec::new(),
+            gateway_v4: None,
+            gateway_v6: None,
+        }];
+        let mut zones = BTreeMap::new();
+        zones.insert(
+            "lan".to_owned(),
+            ZoneAssignment {
+                zone_name: "lan".to_owned(),
+                is_wan: false,
+            },
+        );
+
+        let mut peer_map = BTreeMap::new();
+        // Local router's own MAC must never be imported from peer state.
+        peer_map.insert(
+            local_mac,
+            HaDeviceRecord {
+                mac: local_mac,
+                first_seen: 10,
+                last_seen: 100,
+                hostname: "backup-router".into(),
+                vendor: None,
+                vendor_source: None,
+                inferred_kind: None,
+                kind_source: None,
+                kind_confidence: None,
+                fingerprint: None,
+                addresses: vec![crate::ha_sync::HaDeviceAddress {
+                    ip: "192.0.2.2".into(),
+                    segment_id: Some("lan:192.0.2.0/24".into()),
+                    device: Some("br-lan".into()),
+                    last_seen: 100,
+                }],
+            },
+        );
+        // Shared device seen locally: keeps live Reachable, merges earlier first_seen + fingerprint.
+        peer_map.insert(
+            shared_mac,
+            HaDeviceRecord {
+                mac: shared_mac,
+                first_seen: 500,
+                last_seen: 950,
+                hostname: "nas-from-master".into(),
+                vendor: Some("Synology".into()),
+                vendor_source: Some("oui".into()),
+                inferred_kind: Some("nas".into()),
+                kind_source: Some("fingerprint".into()),
+                kind_confidence: Some("medium".into()),
+                fingerprint: Some(HostFingerprint {
+                    ptr: Some("nas.lan".into()),
+                    ssh_banner: Some("SSH-2.0-OpenSSH".into()),
+                    http_title: None,
+                    http_server: None,
+                    https_cn: None,
+                    updated_at: 950,
+                }),
+                addresses: vec![crate::ha_sync::HaDeviceAddress {
+                    ip: "192.0.2.10".into(),
+                    segment_id: Some("lan:192.0.2.0/24".into()),
+                    device: Some("br-lan".into()),
+                    last_seen: 950,
+                }],
+            },
+        );
+        // Peer-only device not in local ARP: imported as historical (NeighState::None, arp_seen=false).
+        peer_map.insert(
+            peer_only_mac,
+            HaDeviceRecord {
+                mac: peer_only_mac,
+                first_seen: 400,
+                last_seen: 900,
+                hostname: "sleepy-printer".into(),
+                vendor: Some("Brother".into()),
+                vendor_source: Some("oui".into()),
+                inferred_kind: Some("printer".into()),
+                kind_source: Some("oui".into()),
+                kind_confidence: Some("low".into()),
+                fingerprint: None,
+                addresses: vec![crate::ha_sync::HaDeviceAddress {
+                    ip: "192.0.2.20".into(),
+                    segment_id: Some("lan:192.0.2.0/24".into()),
+                    device: Some("br-lan".into()),
+                    last_seen: 900,
+                }],
+            },
+        );
+
+        let cfg = DaemonConfig::default();
+        let ha = HaState::default();
+        let leases = LeaseTable::default();
+        let arp_seen = BTreeMap::new();
+        let ping_results = BTreeMap::new();
+        let empty_mwan3 = BTreeMap::new();
+        let empty_wifi = BTreeMap::new();
+        let mut cache = ModelCache::new();
+        cache.merge_ha_history(&peer_map);
+
+        let inputs = BuildInputs {
+            local_hostname: "backup-node",
+            cfg: &cfg,
+            netlink: &nl,
+            netifd: &netifd,
+            zone_map: &zones,
+            has_firewall_zones: true,
+            leases: &leases,
+            ha: &ha,
+            arp_seen: &arp_seen,
+            ping_results: &ping_results,
+            mwan3: &empty_mwan3,
+            access_points: &[],
+            wifi_clients: &empty_wifi,
+            wireguard: &[],
+            lldp_neighbors: &[],
+            oui: None,
+            fingerprints: None,
+            ha_peer_inventory: Some(&peer_map),
+            now_epoch: 1000,
+        };
+        assert!(cache.rebuild(&inputs));
+        assert_eq!(cache.content().devices.len(), 2);
+
+        let shared = cache
+            .content()
+            .devices
+            .iter()
+            .find(|d| d.mac == shared_mac)
+            .unwrap();
+        assert_eq!(shared.first_seen, 500);
+        assert_eq!(shared.addresses[0].neigh_state, NeighState::Reachable);
+        assert_eq!(shared.hostname, "nas-from-master");
+        assert_eq!(shared.vendor.as_deref(), Some("Synology"));
+        assert_eq!(shared.inferred_kind.as_deref(), Some("nas"));
+        assert!(shared.fingerprint.is_some());
+
+        let peer_only = cache
+            .content()
+            .devices
+            .iter()
+            .find(|d| d.mac == peer_only_mac)
+            .unwrap();
+        assert_eq!(peer_only.first_seen, 400);
+        assert_eq!(peer_only.addresses[0].neigh_state, NeighState::None);
+        assert!(!peer_only.addresses[0].arp_seen);
+        assert!(peer_only.sources.iter().any(|s| s == "ha_sync"));
+        assert_eq!(peer_only.vendor.as_deref(), Some("Brother"));
+        assert_eq!(peer_only.inferred_kind.as_deref(), Some("printer"));
     }
 }

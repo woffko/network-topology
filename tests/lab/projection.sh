@@ -14,12 +14,20 @@ config_load() {
 			option comment 'must-not-copy'
 			;;
 		ha-cluster)
-			config ha-cluster main
+			config global config
 			option enabled 1
+			option encryption_key 'must-not-copy'
 			option shared_secret 'must-not-copy'
+			config vip lan_v4
+			option enabled 1
+			option address 192.0.2.5
+			config vip lan_v6
+			option enabled 1
+			option address6 2001:db8::5
 			config vrrp group
-			list virtual_ip 192.0.2.5/24
-			list virtual_ip 2001:db8::5/64
+			list virtual_ip 192.0.2.6/24
+			config peer
+			option address 198.51.100.2
 			;;
 		network)
 			config interface lab
@@ -40,7 +48,8 @@ config_load() {
 }
 
 projected=$(for src in firewall ha-cluster network dhcp; do write_projection "$src" || exit 1; done)
-for expected in "name 'lan'" "network 'lab lab6'" "enabled '1'" "virtual_ip '192.0.2.5/24 2001:db8::5/64'" \
+for expected in "name 'lan'" "network 'lab lab6'" "enabled '1'" "address '192.0.2.5'" \
+	"address6 '2001:db8::5'" "virtual_ip '192.0.2.6/24'" "address '198.51.100.2'" \
 	"allowed_ips '192.0.2.1/32 2001:db8::1/128'" "ip '192.0.2.8'"; do
 	[[ $projected == *"$expected"* ]]
 done
@@ -49,22 +58,40 @@ done
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 STATE_DIR="$root/state"
-CFG_DIR="$root/config"
-CFG_REAL="$CFG_DIR/main"
-CFG_LINK="$root/uci"
+CFG_DIR="$root/etc-ntopo"
+CFG_LEGACY="$CFG_DIR/network-topology"
+CFG_FILE="$root/network-topology"
+HA_STATE_FILE="$root/network-topology_state"
 chown() { :; }
 stage_ro_uci() { :; }
-printf '%s\n' 'existing' > "$CFG_LINK"
+
+# 1. Pre-r4 symlink migration converts symlink to regular file for owsync compatibility.
+mkdir -p "$CFG_DIR"
+printf '%s\n' 'legacy-config' > "$CFG_LEGACY"
+ln -s "$CFG_LEGACY" "$CFG_FILE"
 prepare_storage
-for _ in 1 2; do
-	[[ -L $CFG_LINK && $(cat "$CFG_LINK") == existing ]]
-	rm "$CFG_LINK"
-	echo incoming > "$CFG_LINK"
-	prepare_storage
-done
-[[ $(cat "$CFG_REAL") == existing && $(cat "$CFG_REAL.incoming") == incoming ]]
-rm "$CFG_LINK"
-echo different > "$CFG_LINK"
+[[ ! -L $CFG_FILE && -f $CFG_FILE && $(cat "$CFG_FILE") == legacy-config ]]
+[[ ! -e $CFG_LEGACY && $(cat "$CFG_DIR/config.bak") == legacy-config ]]
+[[ ! -L $HA_STATE_FILE && -f $HA_STATE_FILE ]]
+
+# 2. Regular file updated by owsync / uci commit is accepted and backed up.
+printf '%s\n' 'synced-from-peer' > "$CFG_FILE"
+prepare_storage
+[[ $(cat "$CFG_FILE") == synced-from-peer && $(cat "$CFG_DIR/config.bak") == synced-from-peer ]]
+
+# 3. Empty/truncated CFG_FILE recovers automatically from config.bak.
+: > "$CFG_FILE"
+prepare_storage
+[[ $(cat "$CFG_FILE") == synced-from-peer ]]
+
+# 4. Unexpected symlink target is rejected cleanly.
+rm -f "$CFG_FILE"
+ln -s /etc/passwd "$CFG_FILE"
 if prepare_storage; then exit 1; fi
-[[ $(cat "$CFG_REAL") == existing && $(cat "$CFG_LINK") == different ]]
-echo 'PASS UCI field projection, list preservation, reinstall and conflict handling'
+rm -f "$CFG_FILE"
+printf '%s\n' 'ok' > "$CFG_FILE"
+rm -f "$HA_STATE_FILE"
+ln -s /etc/passwd "$HA_STATE_FILE"
+if prepare_storage; then exit 1; fi
+
+echo 'PASS UCI field projection, symlink migration, backup recovery and HA state storage checks'

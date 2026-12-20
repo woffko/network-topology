@@ -129,6 +129,18 @@ return view.extend({
 		o.default = '0';
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'ha_state_sync', _('HA inventory sync (owsync)'),
+			_('When ha-cluster is enabled, automatically export discovered LAN inventory and fingerprints from MASTER to /etc/config/network-topology_state for owsync replication and merge it on BACKUP. Inactive on standalone routers.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'ha_state_sync_interval', _('HA sync interval (seconds)'),
+			_('Minimum interval between MASTER exports to /etc/config/network-topology_state when inventory changes (300 to 86400 s). Default: 1800 s (30 min). Zero flash writes when inventory is unchanged.'));
+		o.datatype = 'range(300, 86400)';
+		o.default = '1800';
+		o.placeholder = '1800';
+		o.depends('ha_state_sync', '1');
+
 		o = s.option(form.Flag, 'source_hostapd', _('Local Wi-Fi (hostapd)'),
 			_('Discover local hostapd.* access points and subscribe to client events over ubus.'));
 		o.default = '1';

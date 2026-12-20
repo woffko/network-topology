@@ -186,19 +186,49 @@ impl FingerprintEngine {
         }
     }
 
+    /// Seed the fingerprint cache from an HA peer inventory record (within 24h TTL)
+    /// so failover does not re-probe hosts already fingerprinted by `MASTER`.
+    pub fn seed_from_ha(
+        &mut self,
+        ip: Ipv4Addr,
+        mac: MacAddr,
+        fp: HostFingerprint,
+        now_mono_sec: u64,
+        now_epoch: u64,
+    ) {
+        if fp.is_empty() || now_epoch.saturating_sub(fp.updated_at) >= CACHE_TTL_SEC {
+            return;
+        }
+        if let Some((existing, _, owner, _)) = self.cache.get(&ip) {
+            if *owner == mac && existing.updated_at >= fp.updated_at && !existing.is_empty() {
+                return;
+            }
+        }
+        if self.cache.len() >= MAX_CACHE_ENTRIES && !self.cache.contains_key(&ip) {
+            if let Some((&oldest_ip, _)) = self.cache.iter().min_by_key(|(_, (_, t, ..))| *t) {
+                self.cache.remove(&oldest_ip);
+            }
+        }
+        let age = now_epoch.saturating_sub(fp.updated_at);
+        let approx_mono = now_mono_sec.saturating_sub(age);
+        self.cache.insert(ip, (fp, approx_mono, mac, 0));
+    }
+
     /// Invalidate outstanding work on confirmed address reassignment.
     pub fn reconcile(&mut self, epoll: &Epoll, ip: Ipv4Addr, idx: u32, mac: Option<MacAddr>) {
-        if self
-            .cache
-            .get(&ip)
-            .is_some_and(|(_, _, old, dev)| *dev != idx || mac != Some(*old))
-        {
-            self.cache.remove(&ip);
-            self.queue.retain(|job| job.ip != ip);
-            for slot in &mut self.active {
-                if slot.as_ref().is_some_and(|p| p.ip == ip) {
-                    if let Some(p) = slot.take() {
-                        let _ = epoll.delete(p.fd.as_raw_fd());
+        if let Some((_, _, old, dev)) = self.cache.get_mut(&ip) {
+            if *dev == 0 && mac == Some(*old) {
+                *dev = idx;
+                return;
+            }
+            if (*dev != 0 && *dev != idx) || mac != Some(*old) {
+                self.cache.remove(&ip);
+                self.queue.retain(|job| job.ip != ip);
+                for slot in &mut self.active {
+                    if slot.as_ref().is_some_and(|p| p.ip == ip) {
+                        if let Some(p) = slot.take() {
+                            let _ = epoll.delete(p.fd.as_raw_fd());
+                        }
                     }
                 }
             }

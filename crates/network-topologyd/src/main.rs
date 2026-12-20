@@ -7,6 +7,7 @@ use network_topologyd::daemon::{Daemon, DaemonPaths};
 use network_topologyd::syslog::Logger;
 use network_topologyd::{self_test, VERSION};
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let mut paths = DaemonPaths::default();
     let mut foreground = false;
@@ -32,6 +33,16 @@ fn main() {
             "--config" => {
                 if let Some(v) = args.next() {
                     paths.config = PathBuf::from(v);
+                }
+            }
+            "--backup-dir" => {
+                if let Some(v) = args.next() {
+                    paths.backup_dir = (!v.is_empty()).then(|| PathBuf::from(v));
+                }
+            }
+            "--ha-state-file" => {
+                if let Some(v) = args.next() {
+                    paths.ha_state_file = PathBuf::from(v);
                 }
             }
             "--firewall" => {
@@ -119,6 +130,8 @@ fn print_help() {
          \x20 -f, --foreground          Log to stderr instead of syslog\n\
          \x20 -v, --verbose             Enable debug logging\n\
          \x20 --config <PATH>           UCI config path (default /etc/config/network-topology)\n\
+         \x20 --backup-dir <PATH>       Crash-recovery backup dir (default /etc/network-topology)\n\
+         \x20 --ha-state-file <PATH>    HA synced inventory UCI path (default /etc/config/network-topology_state)\n\
          \x20 --firewall <PATH>         Firewall UCI path (default /etc/config/firewall)\n\
          \x20 --dhcp <PATH>             DHCP UCI path (default /etc/config/dhcp)\n\
          \x20 --ha-config <PATH>        HA cluster UCI path (default /etc/config/ha-cluster)\n\

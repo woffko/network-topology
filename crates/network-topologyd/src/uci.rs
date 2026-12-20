@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -246,6 +247,10 @@ pub struct DaemonConfig {
     pub source_wireguard: bool,
     pub source_lldp: bool,
     pub source_oui: bool,
+    /// Enable automatic `MASTER -> BACKUP` inventory export/import when `ha-cluster` is active.
+    pub ha_state_sync: bool,
+    /// Minimum interval (seconds, clamped `300..=86400`) between `MASTER` exports to flash.
+    pub ha_state_sync_interval: u64,
     pub devices: BTreeMap<MacAddr, DeviceOverride>,
 }
 
@@ -274,6 +279,8 @@ impl Default for DaemonConfig {
             source_wireguard: true,
             source_lldp: true,
             source_oui: true,
+            ha_state_sync: true,
+            ha_state_sync_interval: 1800,
             devices: BTreeMap::new(),
         }
     }
@@ -343,6 +350,8 @@ impl DaemonConfig {
                 "source_wireguard",
                 "source_lldp",
                 "source_oui",
+                "ha_state_sync",
+                "ha_state_sync_interval",
                 "mac",
                 "name",
                 "kind",
@@ -418,6 +427,16 @@ impl DaemonConfig {
         if let Some(v) = sec.options.get("source_oui") {
             self.source_oui = parse_uci_bool(v, true);
         }
+        if let Some(v) = sec.options.get("ha_state_sync") {
+            self.ha_state_sync = parse_uci_bool(v, true);
+        }
+        if let Some(v) = sec
+            .options
+            .get("ha_state_sync_interval")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.ha_state_sync_interval = v.clamp(300, 86_400);
+        }
     }
 
     fn apply_device_section(&mut self, sec: &UciSection) {
@@ -484,6 +503,16 @@ impl DaemonConfig {
         );
         let _ = writeln!(out, "\toption source_lldp '{}'", u8::from(self.source_lldp));
         let _ = writeln!(out, "\toption source_oui '{}'", u8::from(self.source_oui));
+        let _ = writeln!(
+            out,
+            "\toption ha_state_sync '{}'",
+            u8::from(self.ha_state_sync)
+        );
+        let _ = writeln!(
+            out,
+            "\toption ha_state_sync_interval '{}'",
+            self.ha_state_sync_interval
+        );
         for ex in &self.exclude {
             if !ex.is_empty() && !ex.chars().any(char::is_control) {
                 let _ = writeln!(out, "\tlist exclude '{}'", escape_uci_single(ex));
@@ -510,14 +539,10 @@ impl DaemonConfig {
         out
     }
 
-    /// Atomically write `/etc/config/network-topology` via temporary file + `fsync` + `rename`.
-    /// Follows an existing symlink on `path` so `/etc/config/network-topology` may point into
-    /// a dedicated `ntopo`-owned directory without granting write access to `/etc/config/`.
-    pub fn write_atomic(&self, path: &Path) -> io::Result<()> {
+    /// Persist `/etc/config/network-topology` atomically where parent is writable,
+    /// or via atomic backup + locked in-place rewrite when bind-mounted inside `ujail`.
+    pub fn write_safe(&self, path: &Path, backup_dir: Option<&Path>) -> io::Result<()> {
         let target = resolve_write_target(path)?;
-        let parent = target.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent dir")
-        })?;
         let rendered = self.render_uci();
         if rendered.len() as u64 > MAX_UCI_FILE_BYTES {
             return Err(io::Error::new(
@@ -525,8 +550,81 @@ impl DaemonConfig {
                 "oversized configuration",
             ));
         }
-        atomic_write_bytes(parent, &target, rendered.as_bytes(), 0o640)
+        write_file_safe(
+            &target,
+            backup_dir,
+            "config.bak",
+            rendered.as_bytes(),
+            0o640,
+        )
     }
+
+    /// Atomically write `/etc/config/network-topology` via temporary file + `fsync` + `rename`.
+    pub fn write_atomic(&self, path: &Path) -> io::Result<()> {
+        self.write_safe(path, None)
+    }
+}
+
+/// Write `bytes` to `target` atomically when `target.parent()` is writable; if the parent
+/// directory is read-only or `target` is a single-file bind mount (`EACCES`/`EPERM`/`EROFS`/`EBUSY`),
+/// write an atomic crash-recovery backup to `backup_dir/backup_name` first, then acquire `flock`
+/// and rewrite `target` in place with `fsync`.
+pub fn write_file_safe(
+    target: &Path,
+    backup_dir: Option<&Path>,
+    backup_name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent dir")
+    })?;
+    match atomic_write_bytes(parent, target, bytes, mode) {
+        Ok(()) => {
+            if let Some(dir) = backup_dir.filter(|d| d.is_dir()) {
+                let _ = atomic_write_bytes(dir, &dir.join(backup_name), bytes, mode);
+            }
+            Ok(())
+        }
+        Err(e) if is_bind_or_ro_parent_error(&e) => {
+            if let Some(dir) = backup_dir.filter(|d| d.is_dir()) {
+                atomic_write_bytes(dir, &dir.join(backup_name), bytes, mode)?;
+            }
+            write_inplace_locked(target, bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_bind_or_ro_parent_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY | libc::EXDEV)
+    )
+}
+
+fn write_inplace_locked(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target)?;
+    // SAFETY: `file` is a valid open file descriptor for the duration of this call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let res = (|| {
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    // SAFETY: `file` is still open and locked by us.
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    res
 }
 
 /// Resolve symlink destination if `path` is a symlink; otherwise return `path` unchanged.
@@ -713,12 +811,19 @@ pub struct HaClusterUci {
 pub fn parse_ha_cluster_uci(text: &str) -> HaClusterUci {
     let sections = parse_uci_allowlisted(
         text,
-        &["ha-cluster", "vrrp", "peer"],
-        &["enabled", "role", "peer_address", "address", "virtual_ip"],
+        &["ha-cluster", "global", "vrrp", "vip", "peer"],
+        &[
+            "enabled",
+            "role",
+            "peer_address",
+            "address",
+            "address6",
+            "virtual_ip",
+        ],
     );
     let mut out = HaClusterUci::default();
     for sec in sections {
-        if sec.stype == "ha-cluster" {
+        if sec.stype == "ha-cluster" || sec.stype == "global" {
             if let Some(v) = sec.options.get("enabled") {
                 out.enabled = parse_uci_bool(v, false);
             }
@@ -736,10 +841,19 @@ pub fn parse_ha_cluster_uci(text: &str) -> HaClusterUci {
                     out.peer_addresses.insert(ip);
                 }
             }
-        } else if sec.stype == "vrrp" {
-            for vip in sec.multi_values("virtual_ip", true) {
-                if let Some(ip) = parse_ip_or_cidr_host(&vip) {
-                    out.vips.insert(ip);
+        } else if sec.stype == "vrrp" || sec.stype == "vip" {
+            if sec
+                .options
+                .get("enabled")
+                .is_some_and(|v| !parse_uci_bool(v, true))
+            {
+                continue;
+            }
+            for key in ["virtual_ip", "address", "address6"] {
+                for vip in sec.multi_values(key, true) {
+                    if let Some(ip) = parse_ip_or_cidr_host(&vip) {
+                        out.vips.insert(ip);
+                    }
                 }
             }
         }
@@ -1022,6 +1136,8 @@ config wireguard_wg0
     fn quoted_alias_and_fractional_limit_round_trip() {
         let mut cfg = DaemonConfig {
             load_limit: 0.125,
+            ha_state_sync: true,
+            ha_state_sync_interval: 1800,
             ..DaemonConfig::default()
         };
         let mac = MacAddr::parse("02:00:00:00:00:01").unwrap();
@@ -1029,5 +1145,83 @@ config wireguard_wg0
         let parsed = DaemonConfig::parse_uci(&cfg.render_uci());
         assert_eq!(parsed.devices[&mac].name, cfg.devices[&mac].name);
         assert_eq!(parsed.load_limit.to_bits(), cfg.load_limit.to_bits());
+        assert!(parsed.ha_state_sync);
+        assert_eq!(parsed.ha_state_sync_interval, 1800);
+
+        let clamped = DaemonConfig::parse_uci(
+            "config global 'main'\n\toption ha_state_sync '0'\n\toption ha_state_sync_interval '10'\n",
+        );
+        assert!(!clamped.ha_state_sync);
+        assert_eq!(clamped.ha_state_sync_interval, 300);
+    }
+
+    #[test]
+    fn ha_cluster_uci_supports_global_and_vip_sections() {
+        let ha = r"
+config global 'config'
+	option enabled '1'
+	option encryption_key 'NEVER_STORE'
+
+config vip 'lan_v4'
+	option enabled '1'
+	option address '192.0.2.5'
+
+config vip 'lan_v6'
+	option enabled '1'
+	option address6 '2001:db8::5'
+
+config vip 'disabled_vip'
+	option enabled '0'
+	option address '192.0.2.99'
+
+config peer
+	option address '198.51.100.2'
+";
+        let parsed = parse_ha_cluster_uci(ha);
+        assert!(parsed.enabled);
+        assert!(parsed
+            .vips
+            .contains(&"192.0.2.5".parse::<IpAddr>().unwrap()));
+        assert!(parsed
+            .vips
+            .contains(&"2001:db8::5".parse::<IpAddr>().unwrap()));
+        assert!(!parsed
+            .vips
+            .contains(&"192.0.2.99".parse::<IpAddr>().unwrap()));
+        assert!(parsed
+            .peer_addresses
+            .contains(&"198.51.100.2".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn write_file_safe_falls_back_to_backup_and_inplace_in_ro_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ntopo-ro-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ro_dir = base.join("etc-config");
+        let bak_dir = base.join("backup");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::create_dir_all(&bak_dir).unwrap();
+        let target = ro_dir.join("network-topology");
+        std::fs::write(&target, b"initial").unwrap();
+        // Make parent dir read-only while leaving target file writable (mirrors ujail bind mount).
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = write_file_safe(
+            &target,
+            Some(&bak_dir),
+            "config.bak",
+            b"updated-via-ha",
+            0o640,
+        );
+        // Restore permissions before assertions so cleanup always succeeds.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        res.expect("fallback write should succeed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated-via-ha");
+        assert_eq!(
+            std::fs::read(bak_dir.join("config.bak")).unwrap(),
+            b"updated-via-ha"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

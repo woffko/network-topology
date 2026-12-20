@@ -670,3 +670,15 @@ msgstr ""
 
 msgid "Also: %s (+%d)"
 msgstr ""
+
+msgid "HA inventory sync (owsync)"
+msgstr ""
+
+msgid "When ha-cluster is enabled, automatically export discovered LAN inventory and fingerprints from MASTER to /etc/config/network-topology_state for owsync replication and merge it on BACKUP. Inactive on standalone routers."
+msgstr ""
+
+msgid "HA sync interval (seconds)"
+msgstr ""
+
+msgid "Minimum interval between MASTER exports to /etc/config/network-topology_state when inventory changes (300 to 86400 s). Default: 1800 s (30 min). Zero flash writes when inventory is unchanged."
+msgstr ""

@@ -114,6 +114,9 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
     let dhcp_path = dir.join("dhcp");
     let kea_path = dir.join("kea-leases4.csv");
     let state_path = dir.join("state.json");
+    let ha_state_path = dir.join("network-topology_state");
+    let backup_dir = dir.join("backup");
+    std::fs::create_dir_all(&backup_dir).expect("mkdir backup");
 
     std::fs::write(
         &cfg_path,
@@ -167,6 +170,10 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
             kea_path.to_str().expect("kea"),
             "--state-file",
             state_path.to_str().expect("state"),
+            "--ha-state-file",
+            ha_state_path.to_str().expect("ha-state"),
+            "--backup-dir",
+            backup_dir.to_str().expect("backup"),
             "--ubus-socket",
             sock_path.to_str().expect("sock"),
         ])
@@ -339,6 +346,14 @@ fn daemon_serves_ubus_methods_and_persists_aliases_atomically() {
         .expect("findings")
         .iter()
         .all(|f| !(f["kind"] == "new_device" && f["mac"] == "02:00:00:00:00:10")));
+
+    // 7. sync_state reports standalone and never writes HA state file when ha-cluster is absent.
+    let (sync_res, st) = invoke_daemon(&mut s, 15, 500, "sync_state", &serde_json::json!({}));
+    assert_eq!(st, UBUS_STATUS_OK);
+    let sync_val = sync_res.expect("sync_state");
+    assert_eq!(sync_val["ok"], Value::Bool(false));
+    assert_eq!(sync_val["reason"], Value::String("standalone".to_owned()));
+    assert!(!ha_state_path.exists());
 
     // Cleanly terminate daemon via SIGTERM.
     // SAFETY: sending SIGTERM to our own child PID is safe.
