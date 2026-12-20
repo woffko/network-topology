@@ -2,6 +2,24 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r5] - 2026-12-20
+
+### Symmetric HA Peer Node/Uplink Visibility, Interactive Traffic Flow, and Manual Switch Topology
+- **Bidirectional single-writer-per-file HA node & uplink sync (`ha_sync.rs`, `model.rs`, `daemon.rs`, `network-topology.init`)**:
+  - Extended `/etc/config/network-topology_state` (written **only by `MASTER`**) to carry `MASTER`'s router snapshot (`node`) and WAN uplink snapshots (`uplinks`) alongside the LAN device inventory.
+  - Added compact `/etc/config/network-topology_peer` (written **only by `BACKUP`**, ~500 B valid UCI with FNV-1a verification, pre-created as `ntopo:ntopo`, backed up to `/etc/network-topology/peer.bak`, guarded against symlinks, and preserved across sysupgrade) carrying `BACKUP`'s router & WAN uplink snapshot.
+  - Strict single-writer ownership eliminates split-brain write conflicts and `owsync` loops while exposing full peer hostname, non-link-local IPs, VIPs, `ha_state`, `config_last_sync`, and `vrrp_instances` on **both** `MASTER` and `BACKUP` (matched strictly by peer IP with zero non-VIP IP overlap against the local router so failover can never self-mirror; live `online` state always comes from `ha-cluster`).
+  - Enriched `uplinks[]` with optional peer uplink telemetry (`peer_up`, `peer_mwan3_status`, `peer_metric`, `peer_device`, `peer_gateway_v4`, `peer_gateway_v6`, `peer_cidrs`) so `BACKUP` displays active `MASTER`-only uplinks (`ha_mode: "master"`) in green (`MASTER: online · m10`) with peer gateway/CIDR/device details and exposes peer uplink facts in the inspector.
+  - Updated `ubus call network-topology sync_state '{}'` to export & reload bidirectionally on both `MASTER` and `BACKUP`, and added `ha_peer_last_export` / `ha_peer_info_loaded` to `status`.
+- **Manual switch topology linking, port counts & sealed filter (`uci.rs`, `model.rs`, `daemon.rs`, `graph.js`, `details.js`, `overview.js`, `po/ru`)**:
+  - Added validated UCI fields `list link_to` (up to 256 HA-safe targets: `router:<hostname>`, `ap:<ap_id>`, `dev:<mac>`), `option switch_ports` (`0..=256`), and `option switch_sealed` (`0`/`1`) inside `config device`, persisted via `set_alias` and automatically replicated across HA pairs via `owsync`.
+  - Added a switch configuration panel inside the LuCI Edit Device modal (shown when device type is `Switch`) with port presets (`5`, `8`, `16`, `32`, `48`), custom port input (`0..256`), **"Nothing else connected"** (`switch_sealed`) toggle, live filter preview, and searchable multi-select checklist of routers, APs, other switches, and LAN devices.
+  - Renders linked switches in a dedicated **Switches** tier between **Router / HA** and **LAN & VPN** (`Router(s) -> Switch -> Derived Subnets -> APs`, with daisy-chained switch depth ordering), automatically inferring downstream subnets from linked devices & APs and integrating switches into the `Internet` traffic-flow animation.
+  - Clicking a switch filters the device list to **only linked devices** (+ switch) when all configured ports are occupied or **"Nothing else connected"** is checked, and to **all devices in the derived subnets** (+ switch and linked devices) while open ports remain.
+- **Interactive `Internet` traffic-flow animation (`graph.js`, `details.js`, `topology.css`, `po/ru`)**:
+  - Made the top `Internet` pill clickable (explicit click/keyboard activation only, not hover) to toggle live downstream traffic-flow visualization (`.nt-flow-active`).
+  - Highlights active downstream nodes (`Internet -> active WANs -> active MASTER -> Switches -> active LANs -> online APs/LLDP`), dims standby/inactive nodes and edges, animates downward SVG pulses along every active downstream wire (respecting `@media (prefers-reduced-motion: reduce)`), and shows an active-path summary in `#nt-details`.
+
 ## [0.1.0-r4] - 2026-12-20
 
 ### HA Inventory Synchronization (`owsync`), Same-Chassis AP MAC Matching, and Topology Map Polish

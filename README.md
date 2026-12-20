@@ -27,13 +27,17 @@ spawning external commands or a shell:
     (`Internet -> WAN uplinks -> MASTER <-> BACKUP -> LAN & VPN -> AP & LLDP`),
     automatically placing a dedicated HA peer-sync subnet directly above the
     `HA VRRP · HEALTHY` connector between the two routers.
-  - Supports **HA device inventory synchronization via `ha-cluster`/`owsync`**
-    (`/etc/config/network-topology` for settings/aliases/acknowledgements and
-    `/etc/config/network-topology_state` for discovered LAN inventory,
-    `first_seen` history, vendor/type hints, and 24 h fingerprints) — exported
-    only by `MASTER` when meaningful changes occur (default 30 min throttle,
-    0 flash writes on steady networks, inactive on standalone routers) and
-    merged cleanly on `BACKUP` for instant, zero-alarm failover.
+  - Supports **bidirectional HA inventory and node/uplink synchronization via
+    `ha-cluster`/`owsync`** with strict single-writer-per-file ownership:
+    `/etc/config/network-topology` (settings/aliases/acknowledgements),
+    `/etc/config/network-topology_state` (written **only by `MASTER`**:
+    discovered LAN inventory, `first_seen` history, vendor/type hints, 24 h
+    fingerprints, plus `MASTER` router & WAN uplink status), and
+    `/etc/config/network-topology_peer` (written **only by `BACKUP`**: `BACKUP`
+    router & WAN uplink status). Both `MASTER` and `BACKUP` display full host
+    details, IPs, VIPs, VRRP states, and active `MASTER` WAN uplinks for both
+    nodes with zero split-brain conflicts and zero flash writes on steady
+    networks (default 30 min throttle, inactive on standalone routers).
 - **Remote Access Points (`apcontroller`) & Local Wi-Fi (`hostapd`)**:
   - Polls `apcontroller` over `ubus` (at most once every 2 min; SSH credentials,
     usernames, ports, and keyfile paths are strictly excluded) to display every
@@ -62,11 +66,16 @@ spawning external commands or a shell:
 - **Interactive LuCI web UI** (`Status -> Network topology`): client-side SVG
   top-down topology map with mouse & keyboard (`Enter`/`Space`/`Esc`) node
   selection, permanent semantic path colors (solid blue = active HA route,
-  green = online links/LANs/APs, dashed = standby/offline/inferred), detail
-  inspector, collapsible IP-sorted device groups (by segment, AP, type, or flat
-  list), search & filters, device editor (`set_alias`), batch confirmation
-  (`ack`), discrepancy findings, Settings view, light & dark LuCI themes,
-  responsive mobile layout (`>= 360 px`), and full Russian localization.
+  green = online links/LANs/APs, dashed = standby/offline/inferred), clickable
+  **`Internet`** pill that highlights and animates live downstream traffic flow
+  (`Internet -> active WANs -> active MASTER -> Switches -> active LANs -> online APs`),
+  manual **Switch** wiring with port presets (`5/8/16/32/48` or custom),
+  **"Nothing else connected"** filter mode, and automatic subnet inference from
+  linked devices/APs (synced across HA via `owsync`), detail inspector,
+  collapsible IP-sorted device groups (by segment, AP, type, or flat list),
+  search & filters, device editor (`set_alias`), batch confirmation (`ack`),
+  discrepancy findings, Settings view, light & dark LuCI themes, responsive
+  mobile layout (`>= 360 px`), and full Russian localization.
 
 ## Installation from `.apk`
 
@@ -76,8 +85,8 @@ OpenWrt 25.12 uses `apk`. Copy the architecture-matching daemon package
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r4.apk \
-  /tmp/luci-app-network-topology-0.1.0-r4.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r5.apk \
+  /tmp/luci-app-network-topology-0.1.0-r5.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup
@@ -109,18 +118,23 @@ config sync_group 'network_topology'
 	option enabled '1'
 	list config_files 'network-topology'
 	list config_files 'network-topology_state'
+	list config_files 'network-topology_peer'
 ```
 
 - `/etc/config/network-topology` carries settings, aliases, manual device types,
   and confirmed ownership (`known='1'`).
 - `/etc/config/network-topology_state` is a valid UCI file written **only by
-  `MASTER`** (never by `BACKUP`, eliminating split-brain sync conflicts) when
-  meaningful LAN inventory or fingerprint data changes, and automatically merged
-  by `BACKUP` via `owsync-changed -> reload_config`.
-- Node-local topology (`nodes`, `uplinks`, `segments`, live `neigh_state`,
-  `ping_ok`, WAN neighbors, and all secrets) is never synced and is always
-  computed locally by each router.
-- Trigger an on-demand export on `MASTER` (or reload on `BACKUP`) anytime with:
+  `MASTER`** carrying discovered LAN inventory, 24 h fingerprints, and
+  `MASTER`'s router/WAN uplink snapshot; `BACKUP` merges it automatically via
+  `owsync-changed -> reload_config` for instant failover and full visibility of
+  active `MASTER`-only WAN uplinks.
+- `/etc/config/network-topology_peer` is a compact (~500 B) valid UCI file
+  written **only by `BACKUP`** carrying `BACKUP`'s router/WAN uplink snapshot
+  so `MASTER` shows full secondary hostname, IPs, VIPs, VRRP states, and WAN
+  status — with strict single-writer-per-file ownership eliminating sync loops.
+- Live neighbor states (`neigh_state`, `ping_ok`), WAN neighbors, and all
+  secrets are never synced and remain strictly local to each router.
+- Trigger an on-demand sync export/reload on either node anytime with:
 
 ```sh
 ubus call network-topology sync_state '{}'

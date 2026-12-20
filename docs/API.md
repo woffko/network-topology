@@ -39,7 +39,9 @@ Returns lightweight daemon health, version, HA role, and active scan status.
   "ha_state_sync_interval": 1800,
   "ha_state_last_export": 1797650000,
   "ha_state_peer_devices": 12,
-  "ha_state_peer_exported_at": 1797650000
+  "ha_state_peer_exported_at": 1797650000,
+  "ha_peer_last_export": null,
+  "ha_peer_info_loaded": true
 }
 ```
 
@@ -65,6 +67,8 @@ Returns lightweight daemon health, version, HA role, and active scan status.
 | `ha_state_last_export` | `u64 \| null` | UNIX epoch seconds of the last `MASTER` export to `/etc/config/network-topology_state`. |
 | `ha_state_peer_devices` | `u32` | Number of LAN devices loaded from `/etc/config/network-topology_state`. |
 | `ha_state_peer_exported_at` | `u64 \| null` | `exported_at` timestamp from the loaded `/etc/config/network-topology_state`. |
+| `ha_peer_last_export` | `u64 \| null` | UNIX epoch seconds of the last `BACKUP` peer-node export to `/etc/config/network-topology_peer`. |
+| `ha_peer_info_loaded` | `bool` | `true` when peer router/uplink metadata has been loaded from the synced HA state or peer file. |
 
 ---
 
@@ -304,6 +308,17 @@ The compact unchanged response is available for both initial request forms.
   it remains `unknown`. When reported by `ha-cluster`, `nodes[]` carries optional
   `ha_state`, `config_last_sync`, and `vrrp_instances`, and `uplinks[]` carries
   optional `ha_mode`, `ha_role`, `ha_state`, and `ha_vrrp_instance`.
+- When HA peer metadata is synced via `/etc/config/network-topology_state`
+  (`MASTER` -> `BACKUP`) and `/etc/config/network-topology_peer` (`BACKUP` ->
+  `MASTER`), the peer entry in `nodes[]` is enriched with the peer router's
+  full hostname, non-link-local addresses, VIPs, `ha_state`, `config_last_sync`,
+  and `vrrp_instances` (strictly matched by peer IP with zero non-VIP IP overlap
+  against the local router to prevent self-mirroring during failover; live
+  `online` status always comes from `ha-cluster`). Matching entries in
+  `uplinks[]` additionally expose optional peer uplink metadata (`peer_up`,
+  `peer_mwan3_status`, `peer_metric`, `peer_device`, `peer_gateway_v4`,
+  `peer_gateway_v6`, `peer_cidrs`) so `BACKUP` can display active `MASTER`-only
+  WAN uplinks accurately.
 - WireGuard `public_key_prefix` stays empty for compatibility. With
   `runtime_available: false`, the peer list comes from configuration.
   Handshakes, byte counters and peer activity are unavailable.
@@ -364,18 +379,22 @@ Possible `reason` values:
 
 ### 1.4 `set_alias`
 
-Assigns or clears a user-defined display name and device kind for a MAC address
-and persists the change atomically to `/etc/config/network-topology`.
-An omitted `name` or `kind` preserves its previous value. An explicit empty
-string clears the corresponding field.
+Assigns or clears a user-defined display name, device kind, and optional manual
+switch topology links / port settings for a MAC address, persisting the change
+atomically to `/etc/config/network-topology`.
+Any omitted optional parameter preserves its previous value. An explicit empty
+string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding field.
 
 - **Request:**
 
 ```json
 {
   "mac": "02:00:00:00:00:10",
-  "name": "Lab NAS",
-  "kind": "nas"
+  "name": "Core Switch",
+  "kind": "switch",
+  "links": ["router:router-primary", "ap:apcontroller:ap1", "dev:02:00:00:00:00:11"],
+  "switch_ports": 8,
+  "switch_sealed": false
 }
 ```
 
@@ -392,6 +411,15 @@ string clears the corresponding field.
     `"unknown"`, `"router"`, `"switch"`, `"ap"`, `"server"`, `"nas"`, `"vm"`,
     `"pc"`, `"laptop"`, `"phone"`, `"tablet"`, `"printer"`, `"iot"`, `"tv"`,
     `"camera"`, `"ups"`, `"kvm"`, `"phone_voip"`, `"other"`.
+  - `links` (optional, array of strings): `0..=256` unique targets; each item
+    must match `router:<hostname>`, `ap:<ap_id>` (non-empty, `<= 96` chars, no
+    control chars), or `dev:<unicast-mac>` (canonicalized to lowercase; self-MAC
+    rejected).
+  - `switch_ports` (optional, integer): `0..=256` (`0` = unspecified).
+  - `switch_sealed` (optional, bool): when `true` ("Nothing else connected") or
+    when `switch_ports > 0` and `links.length >= switch_ports`, clicking the
+    switch on the topology map filters strictly to linked devices; otherwise all
+    devices in derived subnets are shown.
   - Unknown or invalid input returns `UBUS_STATUS_INVALID_ARGUMENT`.
 
 - **Response:**
@@ -400,8 +428,11 @@ string clears the corresponding field.
 {
   "ok": true,
   "mac": "02:00:00:00:00:10",
-  "name": "Lab NAS",
-  "kind": "nas",
+  "name": "Core Switch",
+  "kind": "switch",
+  "links": ["ap:apcontroller:ap1", "dev:02:00:00:00:00:11", "router:router-primary"],
+  "switch_ports": 8,
+  "switch_sealed": false,
   "version": 43
 }
 ```
@@ -441,10 +472,15 @@ Marks one or more MAC addresses as known (`known = true`), clearing
 
 ### 1.6 `sync_state`
 
-Triggers an on-demand HA inventory export on `MASTER` (writing
-`/etc/config/network-topology_state` in valid UCI syntax for `ha-cluster` /
-`owsync` replication, bypassing the minimum export interval) or reloads the
-synced peer inventory on `BACKUP`.
+Triggers an on-demand bidirectional HA state export/reload for `ha-cluster` /
+`owsync` replication (bypassing the minimum export interval while keeping strict
+single-writer-per-file ownership):
+- On `MASTER`: exports discovered LAN inventory, `MASTER` node metadata, and
+  WAN uplink snapshots to `/etc/config/network-topology_state`, and reloads
+  `/etc/config/network-topology_peer`.
+- On `BACKUP`: exports `BACKUP` node metadata and WAN uplink snapshots to
+  `/etc/config/network-topology_peer`, and reloads
+  `/etc/config/network-topology_state`.
 
 - **Request:** `{}` (no arguments)
 - **Responses:**
@@ -455,6 +491,7 @@ On `MASTER`:
   "ok": true,
   "ha_role": "master",
   "exported": true,
+  "reloaded_peer": false,
   "devices": 49,
   "reason": "exported",
   "last_export": 1797650050
@@ -466,10 +503,11 @@ On `BACKUP`:
 {
   "ok": true,
   "ha_role": "backup",
-  "exported": false,
+  "exported": true,
   "reloaded": true,
   "peer_devices": 49,
-  "reason": "standby_import"
+  "reason": "exported",
+  "last_export": 1797650055
 }
 ```
 
@@ -525,7 +563,7 @@ config device 'd_020000000010'
 | `source_wireguard` | bool (`0`/`1`) | `1` | Collect public-only WireGuard peer metadata (no private/preshared keys, no external endpoints). |
 | `source_lldp` | bool (`0`/`1`) | `1` | Passively receive IEEE 802.1AB LLDP (`0x88cc`) frames and optional `lldpd` ubus status. |
 | `source_oui` | bool (`0`/`1`) | `1` | Use the installed `ieee-oui.txt` first, then the built-in subset for globally assigned unicast addresses. |
-| `ha_state_sync` | bool (`0`/`1`) | `1` | Automatically export LAN inventory & fingerprints from `MASTER` to `/etc/config/network-topology_state` and merge on `BACKUP` when `ha-cluster` is active (inactive on standalone routers). |
+| `ha_state_sync` | bool (`0`/`1`) | `1` | Automatically export LAN inventory & node/uplink metadata from `MASTER` to `/etc/config/network-topology_state` and `BACKUP` node/uplink metadata to `/etc/config/network-topology_peer`, merging symmetrically on both nodes when `ha-cluster` is active (inactive on standalone routers). |
 | `ha_state_sync_interval` | integer (sec) | `1800` | Minimum interval between `MASTER` exports when meaningful inventory changes occur (`300..=86400` s; `0` flash writes when unchanged). |
 
 ### Device Override Sections (`config device '<section>'`)
@@ -539,3 +577,6 @@ Written atomically by `set_alias` and `ack` using section name
 | `name` | string | Optional user alias (`<= 40` chars, no control chars). |
 | `kind` | string | Optional device kind from the fixed allowlist. |
 | `known` | bool (`0`/`1`) | `'1'` when acknowledged by the user. |
+| `switch_ports` | integer (`0..=256`) | Optional physical port count for `switch` devices (`0` = unspecified). |
+| `switch_sealed` | bool (`0`/`1`) | `'1'` when "Nothing else connected" is enabled for a switch. |
+| `link_to` | list of string | Optional manual topology links (`router:<hostname>`, `ap:<ap_id>`, `dev:<mac>`, up to 256). |
