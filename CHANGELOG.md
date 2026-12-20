@@ -2,6 +2,11 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r8] (LuCI) - 2026-12-20
+
+- **Multi-port switch assignments for physical hosts and routers (`graph.js`, `overview.js`, `topology.css`, `po/ru`)**:
+  - Added multi-port selection (`P2 ×`, `P4 ×`, `+ Port`) on **Physical hosts** and **Router / HA** rows inside the switch editor so a multi-NIC server, hypervisor, or router can be assigned to multiple ports of the same switch (`group:<id>@p2`, `group:<id>@p4`, ...), showing combined `Ports: 2, 4` badges and listing the host under every port it occupies.
+
 ## [0.1.0-r7] - 2026-12-20
 
 ### Per-Port Switch Assignments, Explicit Connected-Only Filter, and Physical Host Grouping

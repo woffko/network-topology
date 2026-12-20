@@ -139,6 +139,8 @@ Measured with `tests/lab/run_benchmark.py --with-goal2-sources --idle-seconds 30
 | `network-topology-0.1.0-r7.apk` | `ramips/mt7621` (`mipsel_24kc`) | `1,576,136 B` (`1.50 MiB`) | `720,678 B` | `ee16269d53f84c083f46f113b2d1e26e6bc20105e8c742b2c1395c1feefc0ec6` | `qemu-mipsel-static --self-test`: `ok` |
 | `luci-app-network-topology-0.1.0-r7.apk` | `noarch` (`all`) | — | `34,650 B` | `485f7f49bd25f3012c2575143bd6f8086b20215198c49c98b85a5f0b9f76925c` | Real QEMU LuCI/Chromium lab: `ok` |
 | `luci-i18n-network-topology-ru-26.354.40542~db6eb5a.apk` | `noarch` (`all`) | — | `8,347 B` | `35a135121e998f3b91f77e9ecd75539848835a332a1c4aa0c68ad86a1efb9095` | Installed + `msgfmt` 282/282 verified |
+| `luci-app-network-topology-0.1.0-r8.apk` | `noarch` (`all`) | — | `35,257 B` | `491b5bb720825d619b80632bd6dbbca609dbe9f00a98fb0447c91868142dd3d8` | Offline Playwright + live HA UI: `ok` |
+| `luci-i18n-network-topology-ru-26.354.53488~a2bcaab.apk` | `noarch` (`all`) | — | `8,372 B` | `e4f6266529f4ea372af9c31d2f4a2c55329124948925cd1287cd817748faae1d` | Installed + `msgfmt` 284/284 verified |
 
 ## Reproducing the Benchmarks
 
