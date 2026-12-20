@@ -903,3 +903,9 @@ msgstr "Отдельные устройства"
 
 msgid "Unassigned port"
 msgstr "Порт не указан"
+
+msgid "Ports: %s"
+msgstr "Порты: %s"
+
+msgid "Remove port %d"
+msgstr "Убрать порт %d"

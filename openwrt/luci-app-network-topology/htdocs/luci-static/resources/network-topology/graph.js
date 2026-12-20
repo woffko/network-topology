@@ -361,6 +361,11 @@ function build(snap) {
 	for (const rec of switchRecs.values()) {
 		const d = rec.dev;
 		const seenRouterKeys = new Set();
+		const addPort = (map, k, p) => {
+			if (p == null) return;
+			if (!map.has(k)) map.set(k, new Set());
+			map.get(k).add(p);
+		};
 		for (const rawTarget of d.links || []) {
 			const parsed = parseLinkTarget(rawTarget);
 			const target = parsed.base;
@@ -398,8 +403,7 @@ function build(snap) {
 					const owner = cands && cands.size === 1 ? devices.get(cands.values().next().value) : null;
 					if (owner) {
 						rec.directDeviceMacs.add(owner.mac);
-						if (port != null && !rec.devicePort.has(owner.mac))
-							rec.devicePort.set(owner.mac, port);
+						addPort(rec.devicePort, owner.mac, port);
 						for (const a of owner.addresses || [])
 							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
 					}
@@ -421,8 +425,7 @@ function build(snap) {
 				const gid = target.slice(6);
 				const grp = groupsById.get(gid);
 				if (grp) {
-					if (port != null && !rec.groupPort.has(gid))
-						rec.groupPort.set(gid, port);
+					addPort(rec.groupPort, gid, port);
 					const memberMacs = [];
 					let anyOnline = false;
 					let primaryIp = '';
@@ -433,8 +436,7 @@ function build(snap) {
 						if (ld) {
 							memberMacs.push(ld.mac);
 							rec.directDeviceMacs.add(ld.mac);
-							if (port != null && !rec.devicePort.has(ld.mac))
-								rec.devicePort.set(ld.mac, port);
+							addPort(rec.devicePort, ld.mac, port);
 							if ((ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok))
 								anyOnline = true;
 							if (!primaryIp || (grp.primary_mac && mac === grp.primary_mac.toLowerCase())) {
@@ -462,8 +464,7 @@ function build(snap) {
 					if (!rec.linkedSwitchMacs.includes(mac))
 						rec.linkedSwitchMacs.push(mac);
 					const peerSw = switchRecs.get(mac).dev;
-					if (port != null && !rec.devicePort.has(peerSw.mac))
-						rec.devicePort.set(peerSw.mac, port);
+					addPort(rec.devicePort, peerSw.mac, port);
 					const firstIp = (peerSw.addresses || []).find(a => !a.ip.startsWith('fe80:'));
 					rec.portBindings.push({
 						port, kind: 'switch', label: peerSw.alias || peerSw.hostname || peerSw.mac,
@@ -475,8 +476,7 @@ function build(snap) {
 					const ld = devices.get(mac);
 					if (ld) {
 						rec.directDeviceMacs.add(ld.mac);
-						if (port != null && !rec.devicePort.has(ld.mac))
-							rec.devicePort.set(ld.mac, port);
+						addPort(rec.devicePort, ld.mac, port);
 						const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
 						rec.portBindings.push({
 							port, kind: 'device', label: ld.alias || ld.hostname || ld.mac,

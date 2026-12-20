@@ -898,3 +898,9 @@ msgstr ""
 
 msgid "Unassigned port"
 msgstr ""
+
+msgid "Ports: %s"
+msgstr ""
+
+msgid "Remove port %d"
+msgstr ""

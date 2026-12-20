@@ -275,18 +275,23 @@ try {
 	assert.equal(await page.locator('.nt-switch-cfg').isVisible(), true);
 	await page.locator('.nt-port-btn[data-ports="8"]').click();
 	assert.equal(await page.locator('#nt-sw-ports').inputValue(), '8');
-	await page.locator('#nt-sw-ports').fill('3');
-	// Assign Router -> P1, Physical host Proxmox-01 -> P2, dev 04 -> P2 (shared port!), AP-1 -> P3.
+	await page.locator('#nt-sw-ports').fill('5');
+	// Assign Router -> P1, Physical host Proxmox-01 -> BOTH P2 AND P4 (multi-port physical host!), dev 04 -> P2 (shared port!), AP-1 -> P3.
 	const pickTarget = async (val, port) => {
 		const cb = page.locator(`.nt-link-list input[value="${val}"]`);
-		await cb.check();
+		if (!(await cb.isChecked())) await cb.check();
 		await cb.locator('xpath=ancestor::div[contains(@class,"nt-link-row")]//select').selectOption(String(port));
 	};
 	await pickTarget('router:Gateway', 1);
 	await pickTarget('group:g_proxmox_01', 2);
+	await pickTarget('group:g_proxmox_01', 4);
 	await pickTarget('dev:02:00:00:00:00:04', 2);
 	await pickTarget('ap:ap-1', 3);
-	// Leave "Show only connected devices" UNCHECKED even though 3/3 ports are occupied (4 links >= 3 ports) -> must still show ALL subnet devices!
+	// Verify both P2 and P4 chips appeared on Proxmox-01 in the switch modal.
+	const hostRow = page.locator('.nt-link-list input[value="group:g_proxmox_01"]').locator('xpath=ancestor::div[contains(@class,"nt-link-row")]');
+	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="2"]').count(), 1);
+	assert.equal(await hostRow.locator('.nt-port-chip-btn[data-port="4"]').count(), 1);
+	// Leave "Show only connected devices" UNCHECKED -> must still show ALL subnet devices, with "Ports: 2, 4" badge on Proxmox-01!
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
 	await page.waitForSelector('[data-type=switch]');
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
@@ -294,11 +299,12 @@ try {
 	await page.locator('[data-type=switch]').click();
 	assert.ok((await page.locator('#nt-details').textContent()).includes('All subnet devices'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 2'));
+	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Port 4'));
 	assert.ok((await page.locator('#nt-details .nt-port-table').textContent()).includes('Proxmox-01'));
-	// All 52 subnet devices present (53 minus 1 grouped host collapse + 2 inside host = 52 .ntopo-dev cards including host+children -> verify count text says "52 devices").
+	assert.ok((await page.locator('.ntopo-host-card[data-group-id="g_proxmox_01"]').textContent()).includes('Ports: 2, 4'));
 	assert.equal(await page.locator('.ntopo-tools strong').textContent(), '52 devices');
 	await page.locator('[data-type=switch]').press('Escape');
-	// Now check "Show only connected devices" -> clicking switch shows ONLY connected items grouped by Port 1, Port 2, Port 3!
+	// Now check "Show only connected devices" -> clicking switch shows ONLY connected items grouped by Port 1, Port 2, Port 3, Port 4 (Proxmox-01 appears under BOTH Port 2 and Port 4!).
 	await swRow.getByText('Edit', { exact: true }).click();
 	await page.locator('#nt-sw-only-linked').check();
 	await page.locator('.modal').getByText('Save', { exact: true }).click();
@@ -308,8 +314,9 @@ try {
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 1' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 2' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 3' }).count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-seg-title', { hasText: 'Port 4' }).count(), 1);
 	assert.equal(await page.locator('#nt-results .ntopo-port-node').count(), 1);
-	assert.equal(await page.locator('#nt-results .ntopo-host-card[data-group-id="g_proxmox_01"]').count(), 1);
+	assert.equal(await page.locator('#nt-results .ntopo-host-card[data-group-id="g_proxmox_01"]').count(), 2);
 	// Clicking Internet flows through the wired switch too.
 	await inet.click();
 	assert.equal(await page.locator('[data-type=switch].nt-flow-node').count(), 1);

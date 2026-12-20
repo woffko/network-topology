@@ -711,6 +711,47 @@ body.dark .ntopo-root {
 	font-size: 0.82rem;
 }
 
+.ntopo-modal-grid select.nt-port-pick.nt-port-add {
+	width: 82px;
+	flex: 0 0 82px;
+}
+
+.nt-link-row-multi {
+	flex-wrap: wrap;
+}
+
+.nt-port-multi {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 4px;
+}
+
+.nt-port-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.nt-port-chip-btn {
+	font-size: 0.76rem;
+	font-weight: 600;
+	padding: 1px 7px;
+	border-radius: 9px;
+	border: 1px solid var(--nt-ok);
+	background: var(--nt-ok-bg);
+	color: var(--nt-ok);
+	cursor: pointer;
+	line-height: 1.4;
+}
+
+.nt-port-chip-btn:hover {
+	border-color: var(--nt-warn);
+	color: var(--nt-warn);
+	background: var(--nt-warn-bg);
+}
+
 .ntopo-modal-grid select.nt-port-pick:disabled {
 	opacity: 0.45;
 }
