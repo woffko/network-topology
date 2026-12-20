@@ -114,7 +114,7 @@ try {
 			if (args[1]) return {version:snap.version,devices:devices.slice(25),segments:[],nodes:[],uplinks:[],access_points:[],findings:[],wireguard:[],lldp_neighbors:[]};
 			return {...structuredClone(snap),devices:structuredClone(devices.slice(0,25)),next_cursor:25};
 		}};
-		const poll = { add: fn => {window.tick = fn;},remove(){} };
+		const poll = { add: fn => { window.tick = fn; fn(); }, remove(){} };
 		const pageClass = new Function('view','rpc','poll','ui','graph','details',src.overview)(baseclass,rpc,poll,ui,graph,details);
 		window.PageClass = pageClass;
 		window.app = new pageClass();

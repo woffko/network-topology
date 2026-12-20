@@ -73,6 +73,32 @@ Comparing `/proc/diskstats` across the 300 s idle window in both Stage 2 runs:
 - `fp=0`: `vda` writes `282 -> 282`, sectors `228,782 -> 228,782`; `vda2` (`/overlay`) writes `272 -> 272`, sectors `228,758 -> 228,758`; files newer than `/tmp/idle_marker`: `0`.
 - `fp=1`: `vda` writes `296 -> 296`, sectors `228,832 -> 228,832`; `vda2` (`/overlay`) writes `286 -> 286`, sectors `228,808 -> 228,808`; files newer than `/tmp/idle_marker`: `0`.
 
+## Release `0.1.0-r2` Measurements (OpenWrt 25.12.6, Commit `1837c1c`)
+
+Measured with `tests/lab/run_benchmark.py --with-goal2-sources --idle-seconds 300`
+(501 devices, all 6 optional sources, 36,000-entry external `ieee-oui.txt` plus
+4,024-prefix built-in OUI fallback, device classifier, and paged `ubus get`):
+
+| Metric | Budget Limit | `0.1.0-r2` (All Sources, `fp=0`) | Status |
+|---|---|---|---|
+| Installed binary size (`x86_64`, `sstrip -z`) | `<= 2 MiB` (`2,097,152 B`) | `1,159,224 B` (`1.11 MiB`) | PASS |
+| Steady RSS (`VmRSS`) at 501 devices | `<= 10 MiB` (`10,240 KiB`) | `3,248 -> 3,288 KiB` (`3.21 MiB`) | PASS |
+| Peak RSS (`VmHWM`) at 501 devices | `<= 10 MiB` (`10,240 KiB`) | `6,184 KiB` (`6.04 MiB`) | PASS |
+| Idle CPU (`utime + stime`) | `~0` | `12` ticks / `300 s` (`0.04%`) | PASS |
+| Full `/24` ARP cycle duration (10 pps/iface) | Default 10 pps/iface + jitter | `27 s` | PASS |
+| Background flash writes (`/` & `/overlay`) | `0` | `0` files, `0` sectors (`vda`/`vda2`) | PASS |
+| `/tmp/network-topology/` (`state.json`) | `<= 1 MiB` (`1,048,576 B`) | `413,338 B` (`403.6 KiB`, cap `480 KiB`) | PASS |
+| `get {since}` unchanged latency | `< 5 ms` | `0.180 ms` RPC / `1.80 ms` CLI (`30 B`) | PASS |
+| Active probe rate cap (2-VM lab) | `<= 50` pps hard cap | Peak `11` ARP / `18` total pps (`0` WAN, `0` VIP) | PASS |
+
+| Package | Target / Arch | Installed Stripped Binary (`sstrip -z`) | `.apk` Size | SHA-256 | Verification |
+|---|---|---:|---:|---|---|
+| `network-topology-0.1.0-r2.apk` | `x86/64` (`x86_64`) | `1,159,224 B` (`1.11 MiB`) | `574,261 B` | `a69780069290ce0357e5e09a01a2df5273ef01b4b0928807abe89fe8ab3ed83b` | Native `--self-test` + QEMU labs: `ok` |
+| `network-topology-0.1.0-r2.apk` | `mediatek/filogic` (`aarch64_cortex-a53`) | `987,176 B` (`0.94 MiB`) | `555,789 B` | `75b6c1956dd5b0626d86ac10945d0fbc78de35735fd6d10c68a344f90f7b94d9` | `qemu-aarch64-static --self-test`: `ok` |
+| `network-topology-0.1.0-r2.apk` | `ramips/mt7621` (`mipsel_24kc`) | `1,379,516 B` (`1.32 MiB`) | `624,801 B` | `ac6cd121818f24209715314f31fafccad6755d626bb841050cebb8ecfa8a7f1e` | `qemu-mipsel-static --self-test`: `ok` |
+| `luci-app-network-topology-0.1.0-r2.apk` | `noarch` (`all`) | — | `18,499 B` | `9c41429c1dbe2f997386a7cebd52ff97cb16fb4951656dacbd67acb4b51e0320` | Real QEMU LuCI/Chromium lab: `ok` |
+| `luci-i18n-network-topology-ru-26.353.70632~02a35f1.apk` | `noarch` (`all`) | — | `6,187 B` | `e910a5b15ee125cfd794e64331cbff17a266677a2f284355f74bc2170a02b90f` | Installed + `msgfmt` 200/200 verified |
+
 ## Reproducing the Benchmarks
 
 ```sh

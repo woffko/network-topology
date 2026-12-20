@@ -325,7 +325,9 @@ return view.extend({
 		if (data[1]) this.applySnapshot(data[1]);
 		else this.warning.textContent = _('Unable to load topology. Retrying.');
 		this.updateStatus();
+		this.mounted = false;
 		this.resize = new ResizeObserver(entries => {
+			if (this.rootEl.isConnected) this.mounted = true;
 			const width = Math.floor(entries[0].contentRect.width);
 			if (width > 0 && this.width !== width) {
 				this.width = width;
@@ -334,10 +336,14 @@ return view.extend({
 		});
 		this.resize.observe(this.diagram);
 		this.pollFn = () => {
-			if (!this.rootEl.isConnected) {
+			if (this.rootEl.isConnected) {
+				this.mounted = true;
+			} else if (this.mounted) {
 				poll.remove(this.pollFn);
 				this.resize.disconnect();
 				document.removeEventListener('visibilitychange', this.onVisible);
+				return;
+			} else {
 				return;
 			}
 			if (!document.hidden && !this.busy) return this.reload(false);

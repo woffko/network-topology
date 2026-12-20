@@ -2,6 +2,21 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r2] - 2026-12-20
+
+### Daemon Hardening, Paged Snapshots, and Zero-Packet Device Classification
+- Hardened active probe & HA safety gating: fail-safe blocking on missing/unknown firewall zones, mixed or lost HA cluster responses, `enabled=0` with `fingerprint=1`, shared per-interface probe rate budget across multi-subnet bridges, `SO_BINDTOIFINDEX` binding for opt-in TCP fingerprinting, ARP/ICMP reply correlation (`sent_arp` + ICMP `seq`), and scoped probe aborts on relevant link changes.
+- Eliminated dynamic NUD state churn (`STALE`/`DELAY`/`PROBE`/`REACHABLE`) from triggering redundant model rebuilds and added 250 ms / 1 s publication coalescing.
+- Added cursor-based `ubus` snapshot paging (`cursor`, `snapshot_version`, `next_cursor`, `restart`) while preserving backward compatibility for unpaged `get {since}` callers, and bounded atomic warm-start snapshots (`480 KiB`, history-only fallback) to guarantee `< 1 MiB` peak `/tmp` usage.
+- Replaced regex UCI staging in `network-topology.init` with strict allowlisted UCI field projection, removed WireGuard `public_key_prefix` output, and fixed quote/backslash round-trip escaping in `uci.rs`.
+- Added unique AP identifiers, cross-radio unique client counts, 6 GHz support, a compact 4,024-prefix built-in OUI fallback (filtered from `hwdata 0.412`), and a conservative zero-packet device vendor/type classifier (`inferred_kind`, `kind_source`, `kind_confidence`, `vendor_source`) covering `apcontroller`, `LLDP`, opt-in fingerprint banners/titles, DHCP hostnames, and single-category OUI vendors.
+
+### Interactive LuCI Topology Map & UX Fixes
+- Split LuCI UI into modular `network-topology.graph` and `network-topology.details` views with a 3-column interactive SVG map (plus mobile `< 750 px` branch cards) displaying every AP, WAN uplink, WireGuard interface, LAN segment, and LLDP neighbor without clipping.
+- Added mouse and keyboard (`Enter`/`Space`/`Esc`) node selection with highlighted links, detail inspector panel, synchronized device filtering, segment/AP/type/flat grouping, preserved search/focus/scroll/modal state across polls, batch `ack` confirmation, and full Russian translation (200/200 strings).
+- Hardened LuCI SDK DOM boundaries (`ui.showModal`, `ui.addNotification`, `settings.js` `safeField` + `TextValue` exclude list) for zero `innerHTML` writes, and fixed real-LuCI `Poll.add` pre-mount teardown so the map and polling initialize reliably.
+- Verified across all 3 official OpenWrt 25.12.6 SDK targets (`x86_64`, `aarch64_cortex-a53`, `mipsel_24kc`), two-VM QEMU functional + `r1 -> r2` upgrade + 501-device KVM benchmark + real QEMU LuCI/XSS/Chromium labs.
+
 ## [0.1.0] - 2026-12-19
 
 ### Stage 1 — Core Daemon, OpenWrt Packaging, and QEMU Verification

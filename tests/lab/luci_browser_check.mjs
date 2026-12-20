@@ -234,13 +234,29 @@ async function navigateAndLogin(cdp, baseUrl, subPath, password) {
 	}
 }
 
-async function waitOverviewReady(cdp) {
-	await waitFor(async () => {
-		return await cdp.evalJson(`
-			return !!document.querySelector('.ntopo-svg, .nt-branches') &&
-				document.querySelectorAll('.ntopo-dev').length > 0;
-		`);
-	}, 20000);
+async function waitOverviewReady(cdp, exceptions, consoleErrors) {
+	try {
+		await waitFor(async () => {
+			return await cdp.evalJson(`
+				return !!document.querySelector('.ntopo-svg, .nt-branches') &&
+					document.querySelectorAll('.ntopo-dev').length > 0;
+			`);
+		}, 20000);
+	} catch (err) {
+		const diag = await cdp.evalJson(`
+			const root = document.querySelector('.ntopo-root');
+			return {
+				url: location.href,
+				hasRoot: !!root,
+				hasSvg: !!document.querySelector('.ntopo-svg'),
+				hasBranches: !!document.querySelector('.nt-branches'),
+				devCount: document.querySelectorAll('.ntopo-dev').length,
+				warning: (document.querySelector('.nt-warning') || {}).textContent || '',
+				rootText: root ? root.textContent.slice(0, 600) : document.body.textContent.slice(0, 600)
+			};
+		`).catch((e) => ({ evalErr: String(e) }));
+		throw new Error(`${err.message}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(exceptions)}\nconsoleErrors=${JSON.stringify(consoleErrors)}`);
+	}
 	// Let LuCI finish initial rendering & fonts/layout settle
 	await new Promise((r) => setTimeout(r, 400));
 }
@@ -308,7 +324,9 @@ async function main() {
 		} catch (_) {}
 	});
 	cdp.on('Runtime.exceptionThrown', (params) => {
-		exceptions.push(params.exceptionDetails ? params.exceptionDetails.text : 'unknown');
+		const d = params.exceptionDetails;
+		const desc = d && d.exception && d.exception.description ? d.exception.description : (d ? d.text : 'unknown');
+		exceptions.push(desc);
 	});
 	cdp.on('Runtime.consoleAPICalled', (params) => {
 		if (params.type === 'error') {
@@ -327,7 +345,7 @@ async function main() {
 		if (mode === 'verify') {
 			const expectedSnap = args.snapshot ? JSON.parse(fs.readFileSync(args.snapshot, 'utf8')) : null;
 			await navigateAndLogin(cdp, baseUrl, '/cgi-bin/luci/admin/status/network-topology/overview', password);
-			await waitOverviewReady(cdp);
+			await waitOverviewReady(cdp, exceptions, consoleErrors);
 
 			const domState = await cdp.evalJson(`
 				const root = document.querySelector('.ntopo-root');
@@ -490,7 +508,7 @@ async function main() {
 			}, null, 2));
 		} else if (mode === 'post-restart') {
 			await navigateAndLogin(cdp, baseUrl, '/cgi-bin/luci/admin/status/network-topology/overview', password);
-			await waitOverviewReady(cdp);
+			await waitOverviewReady(cdp, exceptions, consoleErrors);
 
 			const persisted = await cdp.evalJson(`
 				const row16 = document.querySelector('.ntopo-dev[data-mac="02:00:00:00:00:16"]');
@@ -515,7 +533,7 @@ async function main() {
 		} else if (mode === 'screenshots') {
 			const outDir = args.outdir || 'docs/screenshots';
 			await navigateAndLogin(cdp, baseUrl, '/cgi-bin/luci/admin/status/network-topology/overview', password);
-			await waitOverviewReady(cdp);
+			await waitOverviewReady(cdp, exceptions, consoleErrors);
 
 			const lightMetrics = await captureFullPage(
 				cdp, path.join(outDir, 'overview-light.png'), 1280, 900, false, false

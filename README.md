@@ -3,9 +3,7 @@
 Lightweight, privacy-preserving network topology discovery daemon (`network-topologyd`)
 and LuCI web interface (`luci-app-network-topology`) for **OpenWrt 25.12.x**.
 
-![Interactive map with a selected access point, synthetic data](docs/screenshots/audit-branch-desktop.png)
-
-[Mobile preview](docs/screenshots/audit-branch-mobile.png) · [Verification and remaining work](docs/BRANCH_CHECKS.md)
+![Network topology Overview (light theme)](docs/screenshots/overview-light.png)
 
 ## What It Does
 
@@ -125,7 +123,7 @@ LuCI under **Status -> Network topology -> Settings**):
 - **Large subnets**: subnets larger than `/22` (> 1022 hosts) are excluded from
   active ARP sweeps and tracked passively.
 
-## Earlier r1 lab screenshots
+## Screenshots
 
 - Light theme (`1280 px`): [overview-light.png](docs/screenshots/overview-light.png)
 - Dark theme (`1280 px`): [overview-dark.png](docs/screenshots/overview-dark.png)
