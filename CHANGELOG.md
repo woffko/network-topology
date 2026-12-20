@@ -2,6 +2,10 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r6] (LuCI) - 2026-12-20
+
+- **Single-row `LAN & VPN` layout (`graph.js`)**: Dynamically fits up to 8 LAN & VPN tiles on a single horizontal row (down to `132 px` card width with compact `10 px` gaps and `9 px` inner text padding on narrow cards), eliminating unnecessary 2-row wrapping and crossed wires when 5–8 subnets/VPNs are present on desktop screens.
+
 ## [0.1.0-r5] - 2026-12-20
 
 ### Symmetric HA Peer Node/Uplink Visibility, Interactive Traffic Flow, and Manual Switch Topology

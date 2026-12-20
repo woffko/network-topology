@@ -421,7 +421,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r5.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r6.apk",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(

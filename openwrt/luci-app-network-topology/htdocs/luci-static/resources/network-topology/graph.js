@@ -833,16 +833,18 @@ function render(root, model, selected, select, width) {
 	const maxCols = svgW >= 1120 ? 4 : (svgW >= 880 ? 3 : 2);
 
 	function measureCard(node, cardW) {
+		const pad = cardW < 168 ? 9 : 12;
 		const text = [node.title, ...node.lines];
 		const wrapped = [];
 		let dy = 21;
 		text.forEach((line, j) => {
 			ctx.font = j ? '12px sans-serif' : 'bold 13.5px sans-serif';
-			for (const part of wrap(ctx, line, cardW - 24)) {
+			for (const part of wrap(ctx, line, cardW - pad * 2)) {
 				wrapped.push({ part, y: dy, title: j === 0 });
 				dy += j ? 16 : 19;
 			}
 		});
+		node._pad = pad;
 		node._wrapped = wrapped;
 		node._h = Math.max(52, dy);
 		return node._h;
@@ -858,8 +860,9 @@ function render(root, model, selected, select, width) {
 		el.setAttribute('aria-controls', 'nt-details nt-results');
 
 		el.appendChild(svg('rect', { width: cardW, height: cardH, rx: node.type === 'router' ? 12 : 10 }));
+		const tx = node._pad || 12;
 		for (const item of node._wrapped)
-			el.appendChild(svg('text', { x: 12, y: item.y, 'class': item.title ? 'nt-title' : 'nt-sub' }, item.part));
+			el.appendChild(svg('text', { x: tx, y: item.y, 'class': item.title ? 'nt-title' : 'nt-sub' }, item.part));
 
 		node.pos = {
 			xLeft: x, xRight: x + cardW, xMid: x + cardW / 2,
@@ -890,7 +893,10 @@ function render(root, model, selected, select, width) {
 
 		const isRouterTier = tier === 1;
 		const isSwitchTier = tier === 2;
-		const gapX = isRouterTier ? routerGapX : cardGapX;
+		const isLanTier = tier === 3;
+		const gapX = isRouterTier ? routerGapX : (isLanTier && items.length > maxCols ? 10 : cardGapX);
+		const lanMinW = 132;
+		const lanMaxCols = Math.max(maxCols, Math.min(8, Math.floor((innerW + gapX) / (lanMinW + gapX))));
 		let rows;
 		if (isRouterTier) {
 			rows = [items];
@@ -904,6 +910,8 @@ function render(root, model, selected, select, width) {
 			rows = [];
 			for (const dp of Array.from(byDepth.keys()).sort((a, b) => a - b))
 				rows.push(...chunk(byDepth.get(dp), maxCols));
+		} else if (isLanTier) {
+			rows = chunk(items, lanMaxCols);
 		} else {
 			rows = chunk(items, maxCols);
 		}
@@ -911,7 +919,8 @@ function render(root, model, selected, select, width) {
 		rows.forEach((row, rIdx) => {
 			const count = row.length;
 			const maxCardW = isRouterTier ? 310 : (tier === 0 ? 270 : 280);
-			const cardW = Math.max(170, Math.min(maxCardW, Math.floor((innerW - gapX * (count - 1)) / count)));
+			const minCardW = isLanTier ? lanMinW : 170;
+			const cardW = Math.max(minCardW, Math.min(maxCardW, Math.floor((innerW - gapX * (count - 1)) / count)));
 			const rowW = count * cardW + gapX * (count - 1);
 			const startX = Math.round((svgW - rowW) / 2);
 			let rowH = isRouterTier && hasSyncSeg ? 48 + model.haSyncNodes.length * 60 : 0;
