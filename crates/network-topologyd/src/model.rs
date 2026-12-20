@@ -109,6 +109,18 @@ pub struct UplinkView {
     pub peer_cidrs: Vec<String>,
 }
 
+/// One Ethernet port / L3 interface owned by a router node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePortView {
+    pub interface: String,
+    pub device: String,
+    pub mac: MacAddr,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub is_wan: bool,
+}
+
 /// Router or HA peer infrastructure node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeView {
@@ -125,6 +137,8 @@ pub struct NodeView {
     pub config_last_sync: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vrrp_instances: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<NodePortView>,
 }
 
 /// Logical L2/L3 network segment.
@@ -1331,6 +1345,146 @@ fn match_peer_snapshot<'a>(
     })
 }
 
+fn is_link_local_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+struct LocalPortAcc {
+    ifaces: BTreeSet<String>,
+    device: String,
+    ips: BTreeSet<String>,
+    is_wan: bool,
+}
+
+fn is_selectable_eth_link(link: &crate::netlink::LinkInfo) -> bool {
+    const IFF_NOARP: u32 = 0x80;
+    !link.is_loopback()
+        && !link.name.starts_with("ifb")
+        && (link.flags & IFF_NOARP) == 0
+        && link.mac.is_some_and(MacAddr::is_usable_unicast)
+}
+
+fn append_unaddressed_eth_links(
+    inputs: &BuildInputs<'_>,
+    by_mac: &mut BTreeMap<MacAddr, LocalPortAcc>,
+) {
+    for link in inputs.netlink.links.values() {
+        if !is_selectable_eth_link(link) {
+            continue;
+        }
+        let Some(mac) = link.mac else {
+            continue;
+        };
+        if by_mac.contains_key(&mac)
+            || !matches!(
+                link.kind,
+                LinkKind::Ethernet | LinkKind::Bridge | LinkKind::Bond | LinkKind::Vlan
+            )
+        {
+            continue;
+        }
+        let mut ips = BTreeSet::new();
+        for addr in inputs.netlink.addrs.values() {
+            if addr.ifindex == link.ifindex
+                && !addr.is_secondary()
+                && !inputs.ha.vips.contains(&addr.ip)
+                && !addr.ip.is_loopback()
+                && !is_link_local_addr(addr.ip)
+            {
+                ips.insert(addr.ip.to_string());
+            }
+        }
+        by_mac.insert(
+            mac,
+            LocalPortAcc {
+                ifaces: BTreeSet::new(),
+                device: link.name.clone(),
+                ips,
+                is_wan: false,
+            },
+        );
+    }
+}
+
+/// Collect Ethernet ports / L3 interfaces owned by the local router (grouped by MAC).
+fn build_local_node_ports(inputs: &BuildInputs<'_>) -> Vec<NodePortView> {
+    let mut by_mac: BTreeMap<MacAddr, LocalPortAcc> = BTreeMap::new();
+
+    for iface in inputs.netifd {
+        if iface.name == "loopback" {
+            continue;
+        }
+        let link = iface
+            .l3_device
+            .as_deref()
+            .and_then(|d| inputs.netlink.link_by_name(d))
+            .filter(|l| is_selectable_eth_link(l))
+            .or_else(|| {
+                iface
+                    .device
+                    .as_deref()
+                    .and_then(|d| inputs.netlink.link_by_name(d))
+                    .filter(|l| is_selectable_eth_link(l))
+            });
+        let Some((link, mac)) = link.and_then(|l| l.mac.map(|m| (l, m))) else {
+            continue;
+        };
+        let is_wan = is_interface_wan(&iface.name, inputs.zone_map);
+        let entry = by_mac.entry(mac).or_insert_with(|| LocalPortAcc {
+            ifaces: BTreeSet::new(),
+            device: link.name.clone(),
+            ips: BTreeSet::new(),
+            is_wan,
+        });
+        entry.ifaces.insert(iface.name.clone());
+        entry.is_wan |= is_wan;
+        for ip in iface
+            .ipv4_addrs
+            .iter()
+            .map(|a| IpAddr::V4(a.address))
+            .chain(iface.ipv6_addrs.iter().map(|a| IpAddr::V6(a.address)))
+        {
+            if !inputs.ha.vips.contains(&ip) && !ip.is_loopback() && !is_link_local_addr(ip) {
+                entry.ips.insert(ip.to_string());
+            }
+        }
+    }
+
+    append_unaddressed_eth_links(inputs, &mut by_mac);
+
+    let mut ports: Vec<NodePortView> = by_mac
+        .into_iter()
+        .map(|(mac, acc)| {
+            let mut ips: Vec<String> = acc.ips.into_iter().collect();
+            ips.sort_by(|a, b| a.contains(':').cmp(&b.contains(':')).then_with(|| a.cmp(b)));
+            ips.truncate(8);
+            let interface = if acc.ifaces.is_empty() {
+                acc.device.clone()
+            } else {
+                acc.ifaces.into_iter().collect::<Vec<_>>().join("/")
+            };
+            NodePortView {
+                interface,
+                device: acc.device,
+                mac,
+                ips,
+                is_wan: acc.is_wan,
+            }
+        })
+        .collect();
+    ports.sort_by(|a, b| {
+        a.is_wan
+            .cmp(&b.is_wan)
+            .then_with(|| a.interface.cmp(&b.interface))
+            .then_with(|| a.device.cmp(&b.device))
+    });
+    ports.truncate(32);
+    ports
+}
+
 fn build_nodes<'a>(
     inputs: &BuildInputs<'a>,
     local_ips: &[IpAddr],
@@ -1355,6 +1509,7 @@ fn build_nodes<'a>(
         ha_state: inputs.ha.cluster_state.clone(),
         config_last_sync: inputs.ha.config_last_sync,
         vrrp_instances: inputs.ha.instances.clone(),
+        ports: build_local_node_ports(inputs),
     });
 
     let cluster_healthy = inputs.ha.ubus_available
@@ -1379,7 +1534,7 @@ fn build_nodes<'a>(
         };
         let matched =
             match_peer_snapshot(inputs.ha_peer_candidates, peer.address, &non_vip_local_set);
-        let (hostname, addresses, peer_vips, ha_state, config_last_sync, vrrp_instances) =
+        let (hostname, addresses, peer_vips, ha_state, config_last_sync, vrrp_instances, ports) =
             if let Some((snap, uplinks)) = matched {
                 if peer.online && matched_uplinks.is_empty() {
                     matched_uplinks = uplinks;
@@ -1404,6 +1559,7 @@ fn build_nodes<'a>(
                     } else {
                         BTreeMap::new()
                     },
+                    snap.ports.clone(),
                 )
             } else {
                 (
@@ -1413,6 +1569,7 @@ fn build_nodes<'a>(
                     None,
                     None,
                     BTreeMap::new(),
+                    Vec::new(),
                 )
             };
         nodes.push(NodeView {
@@ -1426,6 +1583,7 @@ fn build_nodes<'a>(
             ha_state,
             config_last_sync,
             vrrp_instances,
+            ports,
         });
     }
     (nodes, matched_uplinks)
@@ -2249,6 +2407,7 @@ mod tests {
             ha_state: Some("HEALTHY".into()),
             config_last_sync: Some(1000),
             vrrp_instances: BTreeMap::from([("lan".into(), "MASTER".into())]),
+            ports: Vec::new(),
         };
         let remote_snap = HaNodeSnapshot {
             hostname: "router-secondary".into(),
@@ -2257,6 +2416,13 @@ mod tests {
             ha_state: Some("HEALTHY".into()),
             config_last_sync: Some(1005),
             vrrp_instances: BTreeMap::from([("lan".into(), "BACKUP".into())]),
+            ports: vec![NodePortView {
+                interface: "lan".into(),
+                device: "br-lan".into(),
+                mac: MacAddr::parse("02:00:00:00:00:aa").unwrap(),
+                ips: vec!["192.0.2.2".into()],
+                is_wan: false,
+            }],
         };
         let remote_uplinks = vec![HaUplinkSnapshot {
             interface: "wan".into(),

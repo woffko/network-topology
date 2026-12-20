@@ -904,3 +904,15 @@ msgstr ""
 
 msgid "Remove port %d"
 msgstr ""
+
+msgid "Router port"
+msgstr ""
+
+msgid "Router port · WAN"
+msgstr ""
+
+msgid "Router ports"
+msgstr ""
+
+msgid "WAN devices"
+msgstr ""

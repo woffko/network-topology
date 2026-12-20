@@ -160,7 +160,7 @@ function build(snap) {
 	const segments = snap.segments.filter(s => !s.is_wan);
 	const lan = new Set(segments.map(s => s.id));
 	const wan = new Set(snap.segments.filter(s => s.is_wan).map(s => s.id));
-	const devices = new Map(), bySegment = new Map(), byAp = new Map(), byIp = new Map();
+	const devices = new Map(), allDevices = new Map(), bySegment = new Map(), byAp = new Map(), byIp = new Map();
 	const nodes = new Map(), edges = [];
 	const unmapped = new Set(), problems = new Map(), uplinkOnly = new Set();
 	const wanAddresses = new Map();
@@ -171,6 +171,7 @@ function build(snap) {
 	const columns = [[], [], [], [], []];
 
 	for (const d of snap.devices) {
+		allDevices.set(d.mac, d);
 		const addresses = d.addresses || [];
 		for (const a of addresses) {
 			if (interfaces.has(a.segment_id))
@@ -232,6 +233,26 @@ function build(snap) {
 		routerNodes.push(node);
 	}
 	const primaryRouter = routerNodes.find(r => r.isPrimary) || routerNodes[0] || null;
+	const routerPortByMac = new Map();
+	for (const r of routerNodes) {
+		for (const p of (r.raw && r.raw.ports) || []) {
+			if (!p || !p.mac) continue;
+			const mac = String(p.mac).toLowerCase();
+			if (!routerPortByMac.has(mac)) {
+				routerPortByMac.set(mac, {
+					mac,
+					interface: p.interface || p.device || '',
+					device: p.device || '',
+					ips: Array.isArray(p.ips) ? p.ips : [],
+					is_wan: !!p.is_wan,
+					routerNode: r,
+					hostname: (r.raw && r.raw.hostname) || r.title,
+					role: r.raw && r.raw.role,
+					online: r.raw ? r.raw.online !== false : true
+				});
+			}
+		}
+	}
 
 	// Avoid duplicating a WireGuard interface in the WAN tier when already rendered as a WireGuard node.
 	const wgIfaces = new Set((snap.wireguard || []).map(w => w.interface));
@@ -432,10 +453,11 @@ function build(snap) {
 					for (const rawMac of grp.members || []) {
 						const mac = String(rawMac).toLowerCase();
 						if (mac === d.mac.toLowerCase()) continue;
-						const ld = devices.get(mac);
+						const ld = devices.get(mac) || allDevices.get(mac);
+						const rp = routerPortByMac.get(mac);
 						if (ld) {
 							memberMacs.push(ld.mac);
-							rec.directDeviceMacs.add(ld.mac);
+							if (devices.has(ld.mac)) rec.directDeviceMacs.add(ld.mac);
 							addPort(rec.devicePort, ld.mac, port);
 							if ((ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok))
 								anyOnline = true;
@@ -445,6 +467,23 @@ function build(snap) {
 							}
 							for (const a of ld.addresses || [])
 								if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
+						}
+						if (rp) {
+							if (!ld) memberMacs.push(rp.mac);
+							addPort(rec.devicePort, rp.mac, port);
+							if (rp.online) anyOnline = true;
+							if (!primaryIp || (grp.primary_mac && mac === grp.primary_mac.toLowerCase())) {
+								if (rp.ips.length) primaryIp = rp.ips[0];
+							}
+							if (rp.routerNode && !seenRouterKeys.has(rp.routerNode.key)) {
+								seenRouterKeys.add(rp.routerNode.key);
+								rec.linkedRouters.push(rp.routerNode);
+							}
+							if (!rp.is_wan) {
+								for (const ip of rp.ips)
+									for (const s of regularSegments)
+										if (cidrContainsIp(s.cidr, ip)) rec.directSegIds.add(s.id);
+							}
 						}
 					}
 					rec.portBindings.push({
@@ -472,24 +511,49 @@ function build(snap) {
 						key: key('switch', peerSw.mac),
 						online: (peerSw.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
 					});
-				} else {
+				} else if (devices.has(mac)) {
 					const ld = devices.get(mac);
-					if (ld) {
-						rec.directDeviceMacs.add(ld.mac);
-						addPort(rec.devicePort, ld.mac, port);
-						const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
-						rec.portBindings.push({
-							port, kind: 'device', label: ld.alias || ld.hostname || ld.mac,
-							sub: firstIp ? firstIp.ip : ld.mac, mac: ld.mac,
-							online: (ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
-						});
-						for (const a of ld.addresses || [])
-							if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
-					} else {
-						rec.portBindings.push({
-							port, kind: 'device', label: mac, sub: _('Offline'), mac, online: false
-						});
+					rec.directDeviceMacs.add(ld.mac);
+					addPort(rec.devicePort, ld.mac, port);
+					const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
+					rec.portBindings.push({
+						port, kind: 'device', label: ld.alias || ld.hostname || ld.mac,
+						sub: firstIp ? firstIp.ip : ld.mac, mac: ld.mac,
+						online: (ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
+					});
+					for (const a of ld.addresses || [])
+						if (regularLanIds.has(a.segment_id)) rec.directSegIds.add(a.segment_id);
+				} else if (routerPortByMac.has(mac)) {
+					const rp = routerPortByMac.get(mac);
+					addPort(rec.devicePort, rp.mac, port);
+					if (rp.routerNode && !seenRouterKeys.has(rp.routerNode.key)) {
+						seenRouterKeys.add(rp.routerNode.key);
+						rec.linkedRouters.push(rp.routerNode);
 					}
+					if (!rp.is_wan) {
+						for (const ip of rp.ips)
+							for (const s of regularSegments)
+								if (cidrContainsIp(s.cidr, ip)) rec.directSegIds.add(s.id);
+					}
+					rec.portBindings.push({
+						port, kind: 'router_port',
+						label: rp.hostname + ' · ' + (rp.interface || rp.device),
+						sub: join([rp.device !== rp.interface ? rp.device : null, rp.ips[0]]),
+						mac: rp.mac, key: rp.routerNode && rp.routerNode.key, online: rp.online
+					});
+				} else if (allDevices.has(mac)) {
+					const ld = allDevices.get(mac);
+					addPort(rec.devicePort, ld.mac, port);
+					const firstIp = (ld.addresses || []).find(a => !a.ip.startsWith('fe80:'));
+					rec.portBindings.push({
+						port, kind: 'device', label: ld.alias || ld.hostname || ld.mac,
+						sub: firstIp ? firstIp.ip : ld.mac, mac: ld.mac,
+						online: (ld.addresses || []).some(a => a.neigh_state === 'reachable' || a.arp_seen || a.ping_ok)
+					});
+				} else {
+					rec.portBindings.push({
+						port, kind: 'device', label: mac, sub: _('Offline'), mac, online: false
+					});
 				}
 			}
 		}
@@ -778,7 +842,7 @@ function build(snap) {
 		});
 	}
 
-	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, internetKey, devices, groupsById, groupByMac, bySegment, byAp, problems, unmapped, uplinkOnly };
+	return { nodes, columns, edges, routerNodes, uplinkNodes, haSyncNodes, haHealth, internetKey, devices, allDevices, routerPortByMac, groupsById, groupByMac, bySegment, byAp, problems, unmapped, uplinkOnly };
 }
 
 function mark(root, selected, hover) {

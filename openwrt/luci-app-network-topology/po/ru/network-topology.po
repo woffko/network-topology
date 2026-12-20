@@ -909,3 +909,15 @@ msgstr "Порты: %s"
 
 msgid "Remove port %d"
 msgstr "Убрать порт %d"
+
+msgid "Router port"
+msgstr "Порт роутера"
+
+msgid "Router port · WAN"
+msgstr "Порт роутера · WAN"
+
+msgid "Router ports"
+msgstr "Порты роутеров"
+
+msgid "WAN devices"
+msgstr "WAN-устройства"

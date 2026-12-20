@@ -89,8 +89,10 @@ try {
 				{interface:'wan-master',device:'eth4',up:false,mwan3_status:'disabled',ha_mode:'master',ha_role:'BACKUP',peer_up:true,peer_mwan3_status:'online',peer_metric:10,peer_device:'pppoe-wan',peer_gateway_v4:'203.0.113.1',peer_cidrs:['203.0.113.2/32']}
 			],
 			nodes:[
-				{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true,ha_state:'HEALTHY',addresses:['192.0.2.1','198.18.88.1'],vips:['192.0.2.5']},
-				{id:'peer:198.18.88.2',hostname:'BackupNode',role:'backup',is_local:false,online:true,ha_state:'HEALTHY',addresses:['192.0.2.2','198.18.88.2'],vips:['192.0.2.5'],vrrp_instances:{lan:'BACKUP'}}
+				{id:'local',hostname:'Gateway',role:'master',is_local:true,online:true,ha_state:'HEALTHY',addresses:['192.0.2.1','198.18.88.1'],vips:['192.0.2.5'],
+					ports:[{interface:'lan',device:'br-lan',mac:'02:00:00:00:00:aa',ips:['192.0.2.1'],is_wan:false},{interface:'sync',device:'eth5',mac:'02:00:00:00:00:ab',ips:['198.18.88.1'],is_wan:false}]},
+				{id:'peer:198.18.88.2',hostname:'BackupNode',role:'backup',is_local:false,online:true,ha_state:'HEALTHY',addresses:['192.0.2.2','198.18.88.2'],vips:['192.0.2.5'],vrrp_instances:{lan:'BACKUP'},
+					ports:[{interface:'lan',device:'br-lan',mac:'02:00:00:00:00:ba',ips:['192.0.2.2'],is_wan:false}]}
 			],
 			wireguard:[{interface:'wg-lab',runtime_available:false,peers:[{
 				description:'Lab tunnel',allowed_ips:['198.51.100.0/24']
@@ -250,10 +252,13 @@ try {
 	await page.locator('.modal').getByText('Save',{exact:true}).click();
 	await page.waitForFunction(()=>document.querySelectorAll('.ntopo-dev-name')[0].textContent==='Printer');
 	assert.equal(await rows.getByText('Printer',{exact:true}).count(),2);
-	// Physical host grouping: create compact collapsed host card containing 2 devices (host + VM).
+	// Physical host grouping: create compact collapsed host card containing a router port (192.0.2.1) + 2 LAN devices.
 	await page.getByRole('button', { name: 'Physical hosts' }).click();
 	await page.locator('.modal').getByText('Add physical host', { exact: true }).click();
 	await page.locator('#nt-grp-name').fill('Proxmox-01');
+	// Router port 192.0.2.1 (02:00:00:00:00:aa) must appear in the Physical hosts picker!
+	assert.equal(await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:aa"]').count(), 1);
+	await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:aa"]').check();
 	await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:06"]').check();
 	await page.locator('.modal .nt-link-list input[value="02:00:00:00:00:07"]').check();
 	await page.locator('#nt-grp-primary').selectOption('02:00:00:00:00:06');
@@ -267,6 +272,13 @@ try {
 	assert.equal(await hostCard.locator('.ntopo-host-child').count(), 2);
 	await hostCard.locator('summary').click();
 	assert.equal(await hostCard.evaluate(el => el.open), false);
+	// In "By physical host" mode, expanding Proxmox-01 shows ALL 3 members including the router port 192.0.2.1!
+	await page.locator('select[aria-label="Group by"]').selectOption('host');
+	const hostCardInHostView = page.locator('.ntopo-host-card[data-group-id="g_proxmox_01"]');
+	await hostCardInHostView.locator('summary').click();
+	assert.equal(await hostCardInHostView.locator('.ntopo-host-child').count(), 3);
+	assert.ok((await hostCardInHostView.textContent()).includes('192.0.2.1'));
+	await page.locator('select[aria-label="Group by"]').selectOption('segment');
 	// Switch per-port wiring (multiple items sharing Port 2, including a physical host), NO auto-full-ports rule, and Show only connected devices toggle:
 	const swRow = page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"]');
 	await swRow.getByText('Edit', { exact: true }).click();

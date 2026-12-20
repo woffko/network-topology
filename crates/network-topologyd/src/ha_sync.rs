@@ -20,7 +20,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::{HostFingerprint, CACHE_TTL_SEC};
-use crate::model::{TopologyContent, MAX_DEVICES};
+use crate::model::{NodePortView, TopologyContent, MAX_DEVICES};
 use crate::types::{sanitize_label, MacAddr};
 use crate::uci::{parse_uci_allowlisted, read_bounded_file, write_file_safe};
 
@@ -59,6 +59,8 @@ pub struct HaNodeSnapshot {
     pub config_last_sync: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vrrp_instances: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<NodePortView>,
 }
 
 /// Replicated WAN uplink runtime summary for one HA cluster member.
@@ -241,6 +243,16 @@ fn hash_node_snapshot(h: &mut Fnv1a64, node: &HaNodeSnapshot) {
         h.update_str(v);
     }
     h.update(&[0xfc]);
+    for p in &node.ports {
+        h.update_str(&p.interface);
+        h.update_str(&p.device);
+        h.update(&p.mac.octets());
+        h.update(&[u8::from(p.is_wan)]);
+        for ip in &p.ips {
+            h.update_str(ip);
+        }
+        h.update(&[0xfa]);
+    }
 }
 
 fn hash_uplink_snapshots(h: &mut Fnv1a64, uplinks: &[HaUplinkSnapshot]) {
@@ -300,6 +312,8 @@ pub fn build_ha_node_and_uplinks(
             }
         }
 
+        let ports = sanitize_node_ports(&n.ports);
+
         HaNodeSnapshot {
             hostname: sanitize_label(&n.hostname, 64),
             addresses,
@@ -311,6 +325,7 @@ pub fn build_ha_node_and_uplinks(
                 .filter(|s| !s.is_empty()),
             config_last_sync: n.config_last_sync,
             vrrp_instances,
+            ports,
         }
     });
 
@@ -737,6 +752,8 @@ fn sanitize_node_snapshot(raw: HaNodeSnapshot) -> HaNodeSnapshot {
         }
     }
 
+    let ports = sanitize_node_ports(&raw.ports);
+
     HaNodeSnapshot {
         hostname: sanitize_label(&raw.hostname, 64),
         addresses,
@@ -747,7 +764,44 @@ fn sanitize_node_snapshot(raw: HaNodeSnapshot) -> HaNodeSnapshot {
             .filter(|s| !s.is_empty()),
         config_last_sync: raw.config_last_sync,
         vrrp_instances,
+        ports,
     }
+}
+
+fn sanitize_node_ports(raw: &[NodePortView]) -> Vec<NodePortView> {
+    let mut out = Vec::new();
+    for p in raw.iter().take(32) {
+        if !p.mac.is_usable_unicast() {
+            continue;
+        }
+        let interface = sanitize_label(&p.interface, 48);
+        let device = sanitize_label(&p.device, 32);
+        if device.is_empty() {
+            continue;
+        }
+        let mut ips: Vec<String> = p
+            .ips
+            .iter()
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .filter(|&ip| !is_link_local_ip(ip) && !ip.is_loopback() && !ip.is_unspecified())
+            .map(|ip| ip.to_string())
+            .collect();
+        ips.sort_by(|a, b| a.contains(':').cmp(&b.contains(':')).then_with(|| a.cmp(b)));
+        ips.dedup();
+        ips.truncate(8);
+        out.push(NodePortView {
+            interface: if interface.is_empty() {
+                device.clone()
+            } else {
+                interface
+            },
+            device,
+            mac: p.mac,
+            ips,
+            is_wan: p.is_wan,
+        });
+    }
+    out
 }
 
 fn sanitize_uplink_snapshots(raw: Vec<HaUplinkSnapshot>) -> Vec<HaUplinkSnapshot> {
@@ -1272,6 +1326,13 @@ mod tests {
                 ha_state: Some("HEALTHY".into()),
                 config_last_sync: Some(1_699_999_900),
                 vrrp_instances: BTreeMap::from([("lan".into(), "BACKUP".into())]),
+                ports: vec![NodePortView {
+                    interface: "lan".into(),
+                    device: "br-lan".into(),
+                    mac: MacAddr::parse("02:00:00:00:00:bb").unwrap(),
+                    ips: vec!["192.0.2.2".into()],
+                    is_wan: false,
+                }],
             },
             uplinks: vec![HaUplinkSnapshot {
                 interface: "wanb".into(),

@@ -58,6 +58,7 @@ function nodeInfo(n, age) {
 			const kindTag = k => {
 				switch (k) {
 				case 'router': return _('Router');
+				case 'router_port': return _('Router port');
 				case 'ap': return _('Access point');
 				case 'group': return _('Physical host');
 				case 'switch': return _('Switch');
@@ -111,9 +112,14 @@ function nodeInfo(n, age) {
 		const vrrp = d.vrrp_instances && Object.keys(d.vrrp_instances).length
 			? Object.entries(d.vrrp_instances).map(([k, v]) => k + ': ' + v)
 			: null;
+		const ports = (d.ports || []).length
+			? d.ports.map(p => (p.interface || p.device) + (p.device && p.device !== p.interface ? ' (' + p.device + ')' : '') +
+				(p.ips && p.ips.length ? ': ' + p.ips[0] : '') + ' · ' + p.mac)
+			: null;
 		const rows = [
 			[_('Role'), d.role === 'unknown' ? _('Unknown') : (d.role || '').toUpperCase()], [_('Status'), up(d.online)],
 			[_('Addresses'), d.addresses], ['VIP', d.vips],
+			[_('Ports'), ports],
 			[_('HA state'), d.ha_state],
 			['VRRP', vrrp],
 			[_('Config sync'), d.config_last_sync ? age(d.config_last_sync) : null]

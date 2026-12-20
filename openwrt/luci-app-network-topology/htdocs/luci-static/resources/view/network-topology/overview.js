@@ -572,7 +572,7 @@ return view.extend({
 				const portDevSeen = new Set();
 				const extraCards = [];
 				for (const entry of entries) {
-					if (entry.kind === 'router') {
+					if (entry.kind === 'router' || entry.kind === 'router_port') {
 						if (!query || (entry.label + ' ' + entry.sub).toLowerCase().includes(query))
 							extraCards.push(this.buildPortNodeCard(entry, pk));
 					} else if (entry.kind === 'ap') {
@@ -585,13 +585,20 @@ return view.extend({
 							extraCards.push(this.buildPortNodeCard(entry, pk));
 						}
 					} else if (entry.kind === 'group') {
+						let addedDev = false;
 						for (const mac of entry.macs || []) {
 							const dev = recordMap.get(mac);
 							if (dev && !portDevSeen.has(dev.mac)) {
 								portDevSeen.add(dev.mac);
 								portDevs.push(dev);
 								shownMacs.add(dev.mac);
+								addedDev = true;
 							}
+						}
+						if (!addedDev && entry.groupId && m.groupsById && m.groupsById.has(entry.groupId)) {
+							const grp = m.groupsById.get(entry.groupId);
+							if (!query || grp.name.toLowerCase().includes(query) || (entry.sub || '').toLowerCase().includes(query))
+								extraCards.push(this.buildHostCard(grp, [], 'swport:' + selectedSwitch.id + ':' + pk, undefined, query, pk > 0 ? [pk] : []));
 						}
 					} else if (entry.mac) {
 						const dev = recordMap.get(entry.mac);
@@ -633,8 +640,10 @@ return view.extend({
 			}
 		} else {
 			const groups = groupsFor(view, m, records);
+			const shownHostGroups = new Set();
 			for (const g of groups) {
 				if (view === 'segment' && n && n.type === 'segment' && n.id !== g.segment) continue;
+				if (view === 'host' && g.id.startsWith('host:')) shownHostGroups.add(g.id.slice(5));
 				const gKey = view + ':' + g.id;
 				const grid = E('div', { 'class': 'ntopo-dev-grid' });
 				const head = E('summary', { 'class': 'ntopo-seg-head' }, [
@@ -647,6 +656,33 @@ return view.extend({
 				renderDeviceGrid(grid, g.devices, g.segment || view, g.segment, null);
 				nodes.push(card);
 			}
+			// In "By physical host" mode, also display groups composed purely of router ports / WAN nodes.
+			if (view === 'host' && m.groupsById && !this.filters.size && (!n || !n.members)) {
+				for (const grp of m.groupsById.values()) {
+					if (shownHostGroups.has(grp.id)) continue;
+					const rpSummary = (grp.members || []).map(mac => {
+						const rp = m.routerPortByMac && m.routerPortByMac.get(String(mac).toLowerCase());
+						const ad = m.allDevices && m.allDevices.get(String(mac).toLowerCase());
+						return rp ? [rp.hostname, rp.interface, rp.device, ...rp.ips, rp.mac].join(' ')
+							: ad ? [ad.alias, ad.hostname, ad.mac, ...(ad.addresses || []).map(a => a.ip)].join(' ') : mac;
+					}).join(' ').toLowerCase();
+					if (query && !grp.name.toLowerCase().includes(query) && !rpSummary.includes(query))
+						continue;
+					const gKey = 'host:host:' + grp.id;
+					const grid = E('div', { 'class': 'ntopo-dev-grid' });
+					const swPorts = selectedSwitch && selectedSwitch.groupPort && selectedSwitch.groupPort.has(grp.id)
+						? Array.from(selectedSwitch.groupPort.get(grp.id)).sort((a, b) => a - b) : [];
+					grid.appendChild(this.buildHostCard(grp, [], 'host', undefined, query, swPorts));
+					const head = E('summary', { 'class': 'ntopo-seg-head' }, [
+						textEl('span', { 'class': 'ntopo-seg-title' }, grp.name),
+						textEl('span', { 'class': 'ntopo-seg-count' }, _('%d devices').format((grp.members || []).length))
+					]);
+					const card = E('details', { 'class': 'ntopo-seg' }, [head, grid]);
+					card.open = !this.collapsedGroups.has(gKey);
+					card.addEventListener('toggle', () => card.open ? this.collapsedGroups.delete(gKey) : this.collapsedGroups.add(gKey));
+					nodes.unshift(card);
+				}
+			}
 		}
 		this.rows = keep;
 		this.results.className = view === 'flat' && !(selectedSwitch && selectedSwitch.onlyLinked) ? 'nt-flat' : 'ntopo-groups';
@@ -657,7 +693,9 @@ return view.extend({
 	},
 
 	buildPortNodeCard: function (entry, portNum) {
-		const roleTag = entry.kind === 'router' ? _('Router') : _('Access point');
+		const roleTag = entry.kind === 'router' ? _('Router')
+			: entry.kind === 'router_port' ? _('Router port')
+			: _('Access point');
 		const tags = [
 			textEl('span', { 'class': 'ntopo-tag' + (entry.online ? ' ok' : ' warn') }, entry.online ? _('Online') : _('Offline')),
 			textEl('span', { 'class': 'ntopo-tag' }, roleTag)
@@ -678,28 +716,83 @@ return view.extend({
 		return E('div', { 'class': 'ntopo-dev ntopo-port-node' }, children);
 	},
 
+	buildRouterPortRow: function (rp, opts) {
+		const o = opts || {};
+		const name = rp.hostname + ' · ' + (rp.interface || rp.device);
+		const primaryIp = rp.ips && rp.ips.length ? rp.ips[0] : '-';
+		const extraIps = rp.ips && rp.ips.length > 1 ? rp.ips.slice(1) : [];
+		const metaParts = [
+			rp.device && rp.device !== rp.interface ? rp.device : null,
+			rp.role ? roleLabel(rp.role) : null,
+			rp.mac
+		].filter(Boolean);
+		const tags = [
+			textEl('span', { 'class': 'ntopo-tag' + (rp.online ? ' ok' : ' warn') }, rp.online ? _('Online') : _('Offline')),
+			textEl('span', { 'class': 'ntopo-tag' }, rp.is_wan ? _('Router port · WAN') : _('Router port'))
+		];
+		if (o.isPrimary)
+			tags.push(textEl('span', { 'class': 'ntopo-tag ok' }, _('Host')));
+		if (extraIps.length)
+			tags.push(textEl('span', { 'class': 'ntopo-tag', title: extraIps.join(', ') },
+				extraIps.length <= 2 ? _('Also: %s').format(extraIps.join(', ')) : _('Also: %s (+%d)').format(extraIps[0], extraIps.length - 1)));
+		const children = [
+			E('div', { 'class': 'ntopo-dev-top' }, [
+				textEl('span', { 'class': 'ntopo-dev-name' }, name),
+				textEl('span', { 'class': 'ntopo-dev-ip' }, primaryIp)
+			]),
+			textEl('div', { 'class': 'ntopo-dev-meta' }, metaParts.join(' · ')),
+			E('div', { 'class': 'ntopo-tags' }, tags)
+		];
+		if (rp.routerNode && this.model.nodes.has(rp.routerNode.key)) {
+			children.push(E('div', { 'class': 'ntopo-dev-actions' }, [
+				button(_('Select on map'), () => this.selectNode(rp.routerNode.key, true), 'btn ntopo-dev-btn')
+			]));
+		}
+		return E('div', { 'class': 'ntopo-dev ntopo-host-child', 'data-mac': rp.mac }, children);
+	},
+
 	buildHostCard: function (grp, members, scopeKey, segment, query, switchPorts) {
 		const swPorts = Array.isArray(switchPorts) ? switchPorts : (switchPorts > 0 ? [switchPorts] : []);
 		const hostKey = scopeKey + ':host:' + grp.id;
-		const sorted = members.slice().sort((a, b) => {
-			const pa = grp.primary_mac && a.mac.toLowerCase() === grp.primary_mac.toLowerCase() ? 0 : 1;
-			const pb = grp.primary_mac && b.mac.toLowerCase() === grp.primary_mac.toLowerCase() ? 0 : 1;
+		const seenMacs = new Set(members.map(d => d.mac.toLowerCase()));
+		const extraItems = [];
+		const allDevs = this.model && this.model.allDevices;
+		const rpMap = this.model && this.model.routerPortByMac;
+		for (const rawMac of grp.members || []) {
+			const mac = String(rawMac).toLowerCase();
+			if (seenMacs.has(mac)) continue;
+			if (!segment && rpMap && rpMap.has(mac)) {
+				extraItems.push({ type: 'router_port', mac, rp: rpMap.get(mac) });
+				seenMacs.add(mac);
+			} else if (!segment && allDevs && allDevs.has(mac)) {
+				extraItems.push({ type: 'device', mac, dev: allDevs.get(mac) });
+				seenMacs.add(mac);
+			}
+		}
+		const combined = [
+			...members.map(dev => ({ type: 'device', mac: dev.mac.toLowerCase(), dev })),
+			...extraItems
+		].sort((a, b) => {
+			const pa = grp.primary_mac && a.mac === grp.primary_mac.toLowerCase() ? 0 : 1;
+			const pb = grp.primary_mac && b.mac === grp.primary_mac.toLowerCase() ? 0 : 1;
 			if (pa !== pb) return pa - pb;
-			const ia = (a.addresses || [])[0] ? ipSortKey(a.addresses[0].ip) : '9:' + a.mac;
-			const ib = (b.addresses || [])[0] ? ipSortKey(b.addresses[0].ip) : '9:' + b.mac;
-			return ia.localeCompare(ib) || a.mac.localeCompare(b.mac);
+			const ipOf = it => it.type === 'router_port'
+				? (it.rp.ips && it.rp.ips.length ? ipSortKey(it.rp.ips[0]) : '9:' + it.mac)
+				: (it.dev.addresses && it.dev.addresses.length ? ipSortKey(it.dev.addresses[0].ip) : '9:' + it.mac);
+			return ipOf(a).localeCompare(ipOf(b)) || a.mac.localeCompare(b.mac);
 		});
-		const primaryDev = sorted[0];
-		const primaryIp = primaryDev && primaryDev.addresses && primaryDev.addresses.length
-			? primaryDev.addresses[0].ip : '-';
-		const onlineCount = sorted.filter(d => details.presence(d) === 'online').length;
-		const newCount = sorted.filter(d => !d.known).length;
+		const first = combined[0];
+		const primaryIp = !first ? '-'
+			: first.type === 'router_port' ? (first.rp.ips && first.rp.ips.length ? first.rp.ips[0] : '-')
+			: (first.dev.addresses && first.dev.addresses.length ? first.dev.addresses[0].ip : '-');
+		const onlineCount = combined.filter(it => it.type === 'router_port' ? it.rp.online : details.presence(it.dev) === 'online').length;
+		const newCount = combined.filter(it => it.type === 'device' && !it.dev.known).length;
 		const totalCount = (grp.members || []).length;
 		const metaParts = [
 			grp.kind ? kindLabel(grp.kind) : _('Physical host'),
-			totalCount > sorted.length
-				? _('%d/%d devices').format(sorted.length, totalCount)
-				: _('%d devices').format(sorted.length),
+			totalCount > combined.length
+				? _('%d/%d devices').format(combined.length, totalCount)
+				: _('%d devices').format(combined.length),
 			onlineCount ? _('%d online').format(onlineCount) : null
 		].filter(Boolean);
 
@@ -737,13 +830,12 @@ return view.extend({
 		}
 
 		const summary = E('summary', { 'class': 'ntopo-host-head' }, headChildren);
-		const list = E('div', { 'class': 'ntopo-host-members' }, sorted.map(dev =>
-			this.buildDeviceRow(dev, segment, {
-				inHost: true,
-				isPrimary: !!(grp.primary_mac && dev.mac.toLowerCase() === grp.primary_mac.toLowerCase()),
-				switchPorts: swPorts
-			})
-		));
+		const list = E('div', { 'class': 'ntopo-host-members' }, combined.map(it => {
+			const isPrimary = !!(grp.primary_mac && it.mac === grp.primary_mac.toLowerCase());
+			if (it.type === 'router_port')
+				return this.buildRouterPortRow(it.rp, { isPrimary, switchPorts: swPorts });
+			return this.buildDeviceRow(it.dev, segment, { inHost: true, isPrimary, switchPorts: swPorts });
+		}));
 		const card = E('details', { 'class': 'ntopo-dev ntopo-host-card', 'data-group-id': grp.id }, [summary, list]);
 		card.open = this.expandedHosts.has(hostKey) || (query && query.length > 0);
 		card.addEventListener('toggle', () => {
@@ -1194,6 +1286,19 @@ return view.extend({
 		});
 		addGroup(_('Physical hosts'), hostEntries, true);
 
+		const rpMap = this.model.routerPortByMac || new Map();
+		const routerPortEntries = Array.from(rpMap.values())
+			.filter(rp => rp.mac !== d.mac.toLowerCase())
+			.map(rp => {
+				const devRec = this.model.allDevices && this.model.allDevices.get(rp.mac);
+				const alias = devRec && devRec.alias ? devRec.alias : null;
+				const ipStr = rp.ips && rp.ips.length ? rp.ips.slice(0, 2).join(', ') : '';
+				const ifacePart = rp.interface + (rp.device && rp.device !== rp.interface ? ' (' + rp.device + ')' : '');
+				const lbl = [rp.hostname, ifacePart, alias, ipStr, rp.is_wan ? 'WAN' : null, rp.mac].filter(Boolean).join(' · ');
+				return { value: 'dev:' + rp.mac, label: lbl, search: lbl.toLowerCase() };
+			});
+		addGroup(_('Router ports'), routerPortEntries, false);
+
 		const apEntries = (this.snapshot && this.snapshot.access_points || []).map(ap => {
 			const lbl = [ap.name, ap.model, ap.ip].filter(Boolean).join(' · ');
 			return { value: 'ap:' + ap.id, label: lbl, search: (lbl + ' ' + (ap.mac || '')).toLowerCase() };
@@ -1201,11 +1306,13 @@ return view.extend({
 		addGroup(_('Access points'), apEntries, false);
 
 		const infraRank = k => ['switch', 'router', 'ap', 'server', 'nas', 'ups', 'kvm', 'printer', 'camera'].includes(k) ? 0 : 1;
-		const devEntries = Array.from(this.model.devices.values())
-			.filter(other => other.mac !== d.mac)
+		const allDevSource = this.model.allDevices || this.model.devices;
+		const devEntries = Array.from(allDevSource.values())
+			.filter(other => other.mac !== d.mac && !rpMap.has(other.mac.toLowerCase()))
 			.sort((a, b) => {
-				const ra = infraRank(a.kind || a.inferred_kind), rb = infraRank(b.kind || b.inferred_kind);
-				if (ra !== rb) return ra - rb;
+				const wa = this.model.uplinkOnly && this.model.uplinkOnly.has(a.mac) ? 2 : infraRank(a.kind || a.inferred_kind);
+				const wb = this.model.uplinkOnly && this.model.uplinkOnly.has(b.mac) ? 2 : infraRank(b.kind || b.inferred_kind);
+				if (wa !== wb) return wa - wb;
 				const na = a.alias || a.hostname || a.mac, nb = b.alias || b.hostname || b.mac;
 				return na.localeCompare(nb) || a.mac.localeCompare(b.mac);
 			})
@@ -1213,8 +1320,9 @@ return view.extend({
 				const name = other.alias || other.hostname || other.mac;
 				const ip = (other.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
 				const k = other.kind || other.inferred_kind;
+				const isWan = this.model.uplinkOnly && this.model.uplinkOnly.has(other.mac);
 				const grp = other.group_id && this.model.groupsById ? this.model.groupsById.get(other.group_id) : null;
-				const lbl = [name, grp && '[' + grp.name + ']', k && kindLabel(k), ip, other.mac].filter(Boolean).join(' · ');
+				const lbl = [name, grp && '[' + grp.name + ']', isWan ? 'WAN' : null, k && kindLabel(k), ip, other.mac].filter(Boolean).join(' · ');
 				return { value: 'dev:' + other.mac, label: lbl, search: lbl.toLowerCase() };
 			});
 		addGroup(_('Devices'), devEntries);
@@ -1436,11 +1544,25 @@ return view.extend({
 		const selected = new Set((existing ? existing.members : []).map(m => String(m).toLowerCase()));
 		let primaryVal = existing && existing.primary_mac ? existing.primary_mac.toLowerCase() : '';
 
+		const allDevs = this.model.allDevices || this.model.devices;
+		const rpMap = this.model.routerPortByMac || new Map();
+
 		const labelForMac = mac => {
-			const d = this.model.devices.get(mac);
-			if (!d) return mac;
-			const ip = (d.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
-			return [d.alias || d.hostname || mac, ip, mac].filter(Boolean).join(' · ');
+			const m = String(mac).toLowerCase();
+			const rp = rpMap.get(m);
+			const d = allDevs.get(m);
+			if (rp) {
+				const ifacePart = rp.interface + (rp.device && rp.device !== rp.interface ? ' (' + rp.device + ')' : '');
+				const alias = d && d.alias ? d.alias : null;
+				const ips = rp.ips && rp.ips.length ? rp.ips.slice(0, 2).join(', ') : '';
+				return [rp.hostname, ifacePart, alias, ips, rp.is_wan ? 'WAN' : null, m].filter(Boolean).join(' · ');
+			}
+			if (d) {
+				const ip = (d.addresses || []).map(a => a.ip).find(x => !x.startsWith('fe80:')) || '';
+				const isWan = this.model.uplinkOnly && this.model.uplinkOnly.has(d.mac);
+				return [d.alias || d.hostname || m, isWan ? 'WAN' : null, ip, m].filter(Boolean).join(' · ');
+			}
+			return m;
 		};
 
 		const syncPrimary = () => {
@@ -1453,31 +1575,54 @@ return view.extend({
 		};
 		primarySelect.addEventListener('change', () => { primaryVal = primarySelect.value; });
 
-		const rows = [];
-		const allMacs = Array.from(new Set([...this.model.devices.keys(), ...selected])).sort((a, b) => {
-			const sa = selected.has(a) ? 0 : 1, sb = selected.has(b) ? 0 : 1;
-			if (sa !== sb) return sa - sb;
-			return labelForMac(a).localeCompare(labelForMac(b));
-		});
-		for (const mac of allMacs) {
-			const d = this.model.devices.get(mac);
-			const otherGrp = d && d.group_id && d.group_id !== groupId && this.model.groupsById
-				? this.model.groupsById.get(d.group_id) : null;
-			const lbl = labelForMac(mac) + (otherGrp ? ' · [' + otherGrp.name + ']' : '');
-			const cb = E('input', { type: 'checkbox', value: mac });
-			cb.checked = selected.has(mac);
-			cb.addEventListener('change', () => {
-				if (cb.checked) selected.add(mac);
-				else selected.delete(mac);
-				syncPrimary();
+		const groupBlocks = [];
+		const addedMacs = new Set();
+		const addMemberGroup = (title, macList) => {
+			const clean = macList.filter(m => !addedMacs.has(m));
+			if (!clean.length) return;
+			const blockEl = E('div', { 'class': 'nt-link-group' }, [textEl('div', { 'class': 'nt-link-group-title' }, title)]);
+			const rows = [];
+			clean.sort((a, b) => {
+				const sa = selected.has(a) ? 0 : 1, sb = selected.has(b) ? 0 : 1;
+				if (sa !== sb) return sa - sb;
+				return labelForMac(a).localeCompare(labelForMac(b));
 			});
-			const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, lbl)]);
-			rows.push({ el: opt, search: lbl.toLowerCase() });
-			memberList.appendChild(opt);
-		}
+			for (const mac of clean) {
+				addedMacs.add(mac);
+				const otherGrp = this.model.groupByMac ? this.model.groupByMac.get(mac) : null;
+				const otherNote = otherGrp && otherGrp.id !== groupId ? ' · [' + otherGrp.name + ']' : '';
+				const lbl = labelForMac(mac) + otherNote;
+				const cb = E('input', { type: 'checkbox', value: mac });
+				cb.checked = selected.has(mac);
+				cb.addEventListener('change', () => {
+					if (cb.checked) selected.add(mac);
+					else selected.delete(mac);
+					syncPrimary();
+				});
+				const opt = E('label', { 'class': 'nt-link-opt' }, [cb, textEl('span', {}, lbl)]);
+				rows.push({ el: opt, search: lbl.toLowerCase() });
+				blockEl.appendChild(opt);
+			}
+			groupBlocks.push({ blockEl, rows });
+			memberList.appendChild(blockEl);
+		};
+
+		addMemberGroup(_('Router ports'), Array.from(rpMap.keys()));
+		addMemberGroup(_('Devices'), Array.from(this.model.devices.keys()).map(m => m.toLowerCase()));
+		addMemberGroup(_('WAN devices'), Array.from(this.model.uplinkOnly || []).map(m => m.toLowerCase()));
+		addMemberGroup(_('Saved (offline)'), Array.from(selected));
+
 		memberSearch.addEventListener('input', () => {
 			const q = memberSearch.value.trim().toLowerCase();
-			for (const r of rows) r.el.hidden = !(!q || r.search.includes(q));
+			for (const g of groupBlocks) {
+				let any = false;
+				for (const r of g.rows) {
+					const show = !q || r.search.includes(q);
+					r.el.hidden = !show;
+					if (show) any = true;
+				}
+				g.blockEl.hidden = !any;
+			}
 		});
 		syncPrimary();
 
