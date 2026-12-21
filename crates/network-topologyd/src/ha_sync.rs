@@ -92,6 +92,19 @@ pub struct HaUplinkSnapshot {
     pub ha_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ha_state: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gateway_http_ok: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gateway_https_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_http_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_https_cn: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Synced non-WAN LAN address observed on a peer node.
@@ -274,6 +287,9 @@ fn hash_uplink_snapshots(h: &mut Fnv1a64, uplinks: &[HaUplinkSnapshot]) {
         h.update_opt_str(u.ha_mode.as_deref());
         h.update_opt_str(u.ha_role.as_deref());
         h.update_opt_str(u.ha_state.as_deref());
+        h.update(&[u8::from(u.gateway_http_ok), u8::from(u.gateway_https_ok)]);
+        h.update_opt_str(u.gateway_http_title.as_deref());
+        h.update_opt_str(u.gateway_https_cn.as_deref());
         h.update(&[0xfb]);
     }
 }
@@ -332,6 +348,10 @@ pub fn build_ha_node_and_uplinks(
         }
     });
 
+    (node, build_ha_uplink_snapshots(content))
+}
+
+fn build_ha_uplink_snapshots(content: &TopologyContent) -> Vec<HaUplinkSnapshot> {
     let mut uplinks = Vec::new();
     for u in content.uplinks.iter().take(MAX_SYNC_UPLINKS) {
         let mut cidrs: Vec<String> = content
@@ -383,10 +403,22 @@ pub fn build_ha_node_and_uplinks(
                 .as_deref()
                 .map(|s| sanitize_label(s, 24))
                 .filter(|s| !s.is_empty()),
+            gateway_http_ok: u.gateway_http_ok,
+            gateway_https_ok: u.gateway_https_ok,
+            gateway_http_title: u
+                .gateway_http_title
+                .as_deref()
+                .map(|s| sanitize_label(s, 80))
+                .filter(|s| !s.is_empty()),
+            gateway_https_cn: u
+                .gateway_https_cn
+                .as_deref()
+                .map(|s| sanitize_label(s, 80))
+                .filter(|s| !s.is_empty()),
         });
     }
     uplinks.sort_by(|a, b| a.interface.cmp(&b.interface));
-    (node, uplinks)
+    uplinks
 }
 
 /// Build the compact peer-node payload exported by `BACKUP` into `/etc/config/network-topology_peer`.
@@ -824,6 +856,13 @@ fn sanitize_uplink_snapshots(raw: Vec<HaUplinkSnapshot>) -> Vec<HaUplinkSnapshot
         cidrs.dedup();
         cidrs.truncate(MAX_SYNC_UPLINK_CIDRS);
 
+        let gateway_v4 = u
+            .gateway_v4
+            .filter(|g| g.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4()));
+        let gw_is_local = gateway_v4.as_deref().is_some_and(|g| {
+            g.parse::<std::net::Ipv4Addr>()
+                .is_ok_and(crate::fingerprint::is_local_wan_gateway_ipv4)
+        });
         out.push(HaUplinkSnapshot {
             interface: iface,
             device: u
@@ -833,9 +872,7 @@ fn sanitize_uplink_snapshots(raw: Vec<HaUplinkSnapshot>) -> Vec<HaUplinkSnapshot
             proto: sanitize_label(&u.proto, 24),
             up: u.up,
             metric: u.metric,
-            gateway_v4: u
-                .gateway_v4
-                .filter(|g| g.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4())),
+            gateway_v4,
             gateway_v6: u
                 .gateway_v6
                 .filter(|g| g.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6())),
@@ -860,6 +897,18 @@ fn sanitize_uplink_snapshots(raw: Vec<HaUplinkSnapshot>) -> Vec<HaUplinkSnapshot
             ha_state: u
                 .ha_state
                 .map(|s| sanitize_label(&s, 24))
+                .filter(|s| !s.is_empty()),
+            gateway_http_ok: gw_is_local && u.gateway_http_ok,
+            gateway_https_ok: gw_is_local && u.gateway_https_ok,
+            gateway_http_title: gw_is_local
+                .then_some(u.gateway_http_title)
+                .flatten()
+                .map(|s| sanitize_label(&s, 80))
+                .filter(|s| !s.is_empty()),
+            gateway_https_cn: gw_is_local
+                .then_some(u.gateway_https_cn)
+                .flatten()
+                .map(|s| sanitize_label(&s, 80))
                 .filter(|s| !s.is_empty()),
         });
     }
@@ -1362,6 +1411,7 @@ mod tests {
                 ha_mode: Some("vrrp".into()),
                 ha_role: Some("BACKUP".into()),
                 ha_state: Some("up".into()),
+                ..HaUplinkSnapshot::default()
             }],
         };
         let uci = render_ha_peer_uci(&p).expect("render peer");

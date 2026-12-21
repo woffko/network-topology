@@ -87,7 +87,7 @@ try {
 			segments.push({id:'wan'+i, cidr:'2001:db8:ff'+i+'::/64', interface:'uplink', device:'wan-lab', is_wan:true});
 		window.snap = { generated_at:1780300800, schema_version:1, version:3, unchanged:false, devices, segments, access_points:aps,
 			uplinks:[
-				{interface:'uplink',mwan3_status:'online',up:true,peer_up:true,peer_mwan3_status:'online',peer_device:'eth0'},
+				{interface:'uplink',mwan3_status:'online',up:true,gateway_v4:'192.168.100.1',gateway_http_ok:true,gateway_https_ok:true,gateway_http_title:'ISP Modem',peer_up:true,peer_mwan3_status:'online',peer_device:'eth0'},
 				{interface:'wan-master',device:'eth4',up:false,mwan3_status:'disabled',ha_mode:'master',ha_role:'BACKUP',peer_up:true,peer_mwan3_status:'online',peer_metric:10,peer_device:'pppoe-wan',peer_gateway_v4:'203.0.113.1',peer_cidrs:['203.0.113.2/32']}
 			],
 			nodes:[
@@ -319,7 +319,10 @@ try {
 	await page.waitForSelector('[data-type=switch]');
 	assert.equal(await page.locator('.nt-link[data-from=\'["switch","02:00:00:00:00:05"]\'][data-to=\'["segment","s0"]\']').count(), 1);
 	assert.equal(await page.locator('.nt-link[data-from=\'["router","local"]\'][data-to=\'["segment","s0"]\']').count(), 0);
-	// Verify Web UI links render directly on SVG AP card (Studio 2 -> https://192.0.2.2/) and on device tiles below (dev 05 -> https & http 192.0.2.6).
+	// Verify Web UI links render directly on SVG AP card (Studio 2 -> https://192.0.2.2/), local RFC 1918 WAN gateway uplink card (192.168.100.1), and on device tiles below (dev 05 -> https & http 192.0.2.6); public WAN gateway 203.0.113.1 must never get links.
+	assert.equal(await page.locator('[data-type=uplink] a.nt-web-link[href="https://192.168.100.1/"]').count(), 1);
+	assert.equal(await page.locator('[data-type=uplink] a.nt-web-link[href="http://192.168.100.1/"]').count(), 1);
+	assert.equal(await page.locator('[data-type=uplink] a.nt-web-link[href*="203.0.113.1"]').count(), 0);
 	assert.equal(await page.locator('[data-type=access_point] a.nt-web-link[href="https://192.0.2.2/"]').count(), 1);
 	assert.equal(await page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"] a.ntopo-web-btn[href="https://192.0.2.6/"][rel="noopener noreferrer"][target="_blank"]').count(), 1);
 	assert.equal(await page.locator('.ntopo-dev[data-mac="02:00:00:00:00:05"] a.ntopo-web-btn[href="http://192.0.2.6/"][rel="noopener noreferrer"][target="_blank"]').count(), 1);

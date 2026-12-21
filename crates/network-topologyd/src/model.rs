@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,19 @@ pub struct UplinkView {
     pub peer_gateway_v6: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gateway_http_ok: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gateway_https_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_http_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_https_cn: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// One Ethernet port / L3 interface owned by a router node.
@@ -1294,6 +1307,46 @@ fn merge_device_fingerprints(
     merged
 }
 
+fn resolve_gateway_web_ui(
+    inputs: &BuildInputs<'_>,
+    iface: &NetifdInterface,
+    peer_u: Option<&HaUplinkSnapshot>,
+) -> (bool, bool, Option<String>, Option<String>) {
+    let local_gw_fp = inputs.fingerprints.and_then(|eng| {
+        iface
+            .gateway_v4
+            .filter(|&g| crate::fingerprint::is_local_wan_gateway_ipv4(g))
+            .and_then(|g| eng.get_by_ip(g, inputs.now_epoch))
+    });
+    if let Some(fp) = local_gw_fp {
+        return (
+            fp.http_ok || fp.http_title.is_some() || fp.http_server.is_some(),
+            fp.https_ok || fp.https_cn.is_some(),
+            fp.http_title.clone(),
+            fp.https_cn.clone(),
+        );
+    }
+    let peer_gw_matches =
+        peer_u.is_some_and(|p| match (iface.gateway_v4, p.gateway_v4.as_deref()) {
+            (Some(local), Some(remote)) => local.is_private() && local.to_string() == remote,
+            (None, Some(remote)) => remote
+                .parse::<Ipv4Addr>()
+                .is_ok_and(crate::fingerprint::is_local_wan_gateway_ipv4),
+            _ => false,
+        });
+    if peer_gw_matches {
+        if let Some(p) = peer_u {
+            return (
+                p.gateway_http_ok,
+                p.gateway_https_ok,
+                p.gateway_http_title.clone(),
+                p.gateway_https_cn.clone(),
+            );
+        }
+    }
+    (false, false, None, None)
+}
+
 fn build_uplinks(inputs: &BuildInputs<'_>, peer_uplinks: &[HaUplinkSnapshot]) -> Vec<UplinkView> {
     let mut out = Vec::new();
     for iface in inputs.netifd {
@@ -1334,6 +1387,8 @@ fn build_uplinks(inputs: &BuildInputs<'_>, peer_uplinks: &[HaUplinkSnapshot]) ->
             (None, None, None, None)
         };
         let peer_u = peer_uplinks.iter().find(|u| u.interface == iface.name);
+        let (gw_web_http, gw_web_tls, gw_web_title, gw_web_cn) =
+            resolve_gateway_web_ui(inputs, iface, peer_u);
         out.push(UplinkView {
             interface: iface.name.clone(),
             device: iface.effective_device().map(str::to_owned),
@@ -1359,6 +1414,10 @@ fn build_uplinks(inputs: &BuildInputs<'_>, peer_uplinks: &[HaUplinkSnapshot]) ->
             peer_gateway_v4: peer_u.and_then(|p| p.gateway_v4.clone()),
             peer_gateway_v6: peer_u.and_then(|p| p.gateway_v6.clone()),
             peer_cidrs: peer_u.map(|p| p.cidrs.clone()).unwrap_or_default(),
+            gateway_http_ok: gw_web_http,
+            gateway_https_ok: gw_web_tls,
+            gateway_http_title: gw_web_title,
+            gateway_https_cn: gw_web_cn,
         });
     }
     out
@@ -2477,6 +2536,7 @@ mod tests {
             ha_mode: Some("master".into()),
             ha_role: Some("MASTER".into()),
             ha_state: Some("up".into()),
+            ..HaUplinkSnapshot::default()
         }];
 
         let local_set = BTreeSet::from(["192.0.2.1".to_owned(), "198.18.88.1".to_owned()]);

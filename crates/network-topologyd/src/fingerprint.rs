@@ -89,6 +89,14 @@ struct ActiveProbe {
     dns_txid: u16,
 }
 
+/// Return `true` only for RFC 1918 private IPv4 addresses (`10/8`, `172.16/12`, `192.168/16`)
+/// representing a local upstream router/modem gateway — never public IPs, CGNAT (`100.64/10`),
+/// loopback, link-local, or TEST-NETs.
+#[must_use]
+pub const fn is_local_wan_gateway_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+}
+
 /// Non-blocking single-threaded fingerprinting coordinator integrated with `epoll`.
 pub struct FingerprintEngine {
     /// One current owner per IPv4. Never reuse results for a different station.
@@ -128,6 +136,16 @@ impl FingerprintEngine {
             .filter(|(fp, _, owner, _)| {
                 *owner == mac && now_epoch.saturating_sub(fp.updated_at) < CACHE_TTL_SEC
             })
+            .map(|(fp, ..)| fp)
+            .filter(|fp| !fp.is_empty())
+    }
+
+    /// Look up cached fingerprint for `ip` regardless of neighbor MAC (used for local WAN gateways).
+    #[must_use]
+    pub fn get_by_ip(&self, ip: Ipv4Addr, now_epoch: u64) -> Option<&HostFingerprint> {
+        self.cache
+            .get(&ip)
+            .filter(|(fp, ..)| now_epoch.saturating_sub(fp.updated_at) < CACHE_TTL_SEC)
             .map(|(fp, ..)| fp)
             .filter(|fp| !fp.is_empty())
     }
@@ -183,6 +201,49 @@ impl FingerprintEngine {
             ProbeKind::Http,
             ProbeKind::Https,
         ] {
+            self.queue.push_back(QueuedProbe {
+                ip,
+                src_ip,
+                ifindex,
+                kind,
+            });
+        }
+    }
+
+    /// Queue standard web UI checks (HTTP port 80 and HTTPS port 443 only — no PTR or SSH)
+    /// for a verified RFC 1918 local WAN gateway, honoring the same 24 h cache and concurrency caps.
+    pub fn schedule_web_only(
+        &mut self,
+        ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        ifindex: u32,
+        mac: MacAddr,
+        now_mono_sec: u64,
+        now_epoch: u64,
+    ) {
+        if !is_local_wan_gateway_ipv4(ip) {
+            return;
+        }
+        if let Some((_, last_mono, ..)) = self.cache.get(&ip) {
+            if now_mono_sec.saturating_sub(*last_mono) < CACHE_TTL_SEC {
+                return;
+            }
+        }
+        if self.queue.len() + 2 > MAX_QUEUE_LEN {
+            return;
+        }
+        if self.cache.len() >= MAX_CACHE_ENTRIES && !self.cache.contains_key(&ip) {
+            if let Some((&oldest_ip, _)) = self.cache.iter().min_by_key(|(_, (_, t, ..))| *t) {
+                self.cache.remove(&oldest_ip);
+            }
+        }
+        let fp = HostFingerprint {
+            updated_at: now_epoch,
+            ..HostFingerprint::default()
+        };
+        self.cache.insert(ip, (fp, now_mono_sec, mac, ifindex));
+
+        for kind in [ProbeKind::Http, ProbeKind::Https] {
             self.queue.push_back(QueuedProbe {
                 ip,
                 src_ip,
@@ -1181,5 +1242,40 @@ mod tests {
             1_700_086_400,
         );
         assert_eq!(eng.queue.len(), 8);
+
+        // Local RFC 1918 WAN gateway web-only scheduling must enqueue only HTTP + HTTPS,
+        // and strictly reject public, CGNAT, loopback, link-local, and TEST-NET gateways.
+        assert!(is_local_wan_gateway_ipv4(Ipv4Addr::new(10, 20, 30, 1)));
+        assert!(is_local_wan_gateway_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(is_local_wan_gateway_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!is_local_wan_gateway_ipv4(Ipv4Addr::new(203, 0, 113, 1)));
+        assert!(!is_local_wan_gateway_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_local_wan_gateway_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_local_wan_gateway_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_local_wan_gateway_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+
+        let mut wan_eng = FingerprintEngine::default();
+        wan_eng.schedule_web_only(
+            Ipv4Addr::new(203, 0, 113, 1),
+            Ipv4Addr::new(203, 0, 113, 2),
+            3,
+            MacAddr::ZERO,
+            1000,
+            1_700_000_000,
+        );
+        assert!(wan_eng.queue.is_empty());
+        wan_eng.schedule_web_only(
+            Ipv4Addr::new(192, 168, 100, 1),
+            Ipv4Addr::new(192, 168, 100, 2),
+            3,
+            MacAddr::ZERO,
+            1000,
+            1_700_000_000,
+        );
+        assert_eq!(wan_eng.queue.len(), 2);
+        assert!(wan_eng
+            .queue
+            .iter()
+            .all(|q| matches!(q.kind, ProbeKind::Http | ProbeKind::Https)));
     }
 }

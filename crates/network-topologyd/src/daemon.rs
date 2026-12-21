@@ -1127,50 +1127,118 @@ impl Daemon {
                 }
             }
         }
-        if eligible_subnets.is_empty() {
-            return;
-        }
-
         let now_mono = monotonic_secs();
         let now_epoch = unix_epoch_secs();
-        let mut candidates = BTreeMap::new();
-        for n in self.netlink_state.neighbors.values() {
-            if let (IpAddr::V4(ip), Some(mac)) = (n.ip, n.mac) {
-                if n.state.is_active() && mac.is_usable_unicast() {
+        if !eligible_subnets.is_empty() {
+            let mut candidates = BTreeMap::new();
+            for n in self.netlink_state.neighbors.values() {
+                if let (IpAddr::V4(ip), Some(mac)) = (n.ip, n.mac) {
+                    if n.state.is_active() && mac.is_usable_unicast() {
+                        candidates
+                            .entry(ip)
+                            .and_modify(|owner| *owner = None)
+                            .or_insert(Some((n.ifindex, mac)));
+                    }
+                }
+            }
+            for (&ip, obs) in &self.arp_seen {
+                if let IpAddr::V4(ip) = ip {
+                    let owner = Some((obs.ifindex, obs.mac));
                     candidates
                         .entry(ip)
-                        .and_modify(|owner| *owner = None)
-                        .or_insert(Some((n.ifindex, mac)));
+                        .and_modify(|o| {
+                            if *o != owner {
+                                *o = None;
+                            }
+                        })
+                        .or_insert(owner);
+                }
+            }
+            for (ip, owner) in candidates {
+                let Some((idx, mac)) = owner else { continue };
+                let mut matching = eligible_subnets
+                    .iter()
+                    .filter(|(cidr, _, dev)| *dev == idx && cidr.contains(ip));
+                if let Some(&(_, src, _)) = matching.next() {
+                    if matching.next().is_none() && self.target_allowed(idx, src, ip) {
+                        self.fingerprints
+                            .schedule_host(ip, src, idx, mac, now_mono, now_epoch);
+                    }
                 }
             }
         }
-        for (&ip, obs) in &self.arp_seen {
-            if let IpAddr::V4(ip) = ip {
-                let owner = Some((obs.ifindex, obs.mac));
-                candidates
-                    .entry(ip)
-                    .and_modify(|o| {
-                        if *o != owner {
-                            *o = None;
-                        }
-                    })
-                    .or_insert(owner);
-            }
-        }
-        for (ip, owner) in candidates {
-            let Some((idx, mac)) = owner else { continue };
-            let mut matching = eligible_subnets
-                .iter()
-                .filter(|(cidr, _, dev)| *dev == idx && cidr.contains(ip));
-            if let Some(&(_, src, _)) = matching.next() {
-                if matching.next().is_none() && self.target_allowed(idx, src, ip) {
-                    self.fingerprints
-                        .schedule_host(ip, src, idx, mac, now_mono, now_epoch);
-                }
-            }
-        }
+        self.schedule_local_wan_gateway_web_probes(now_mono, now_epoch);
         if self.fingerprints.has_work() {
             self.step_fingerprinting();
+        }
+    }
+
+    /// Schedule standard HTTP (80) / HTTPS (443) web UI checks strictly for active WAN
+    /// interfaces whose `gateway_v4` is a private RFC 1918 address (e.g. upstream ISP router
+    /// or LTE/ONT modem). Public gateways, CGNAT, VIPs, excluded targets, and HA `BACKUP`
+    /// nodes are never probed.
+    fn schedule_local_wan_gateway_web_probes(&mut self, now_mono: u64, now_epoch: u64) {
+        if !self.cfg.fingerprint || !self.active_allowed() || !self.has_firewall_zones {
+            return;
+        }
+        let local_ips: Vec<IpAddr> = self.netlink_state.addrs.values().map(|a| a.ip).collect();
+        for iface in &self.netifd_ifaces {
+            if !iface.up || !crate::netifd::is_interface_wan(&iface.name, &self.zone_map) {
+                continue;
+            }
+            let Some(gw_ip) = iface.gateway_v4 else {
+                continue;
+            };
+            if !crate::fingerprint::is_local_wan_gateway_ipv4(gw_ip) {
+                continue;
+            }
+            let Some(dev_name) = iface.effective_device() else {
+                continue;
+            };
+            let zone_name = self.zone_map.get(&iface.name).map(|z| z.zone_name.as_str());
+            if self.cfg.is_excluded(&iface.name, dev_name, zone_name, None)
+                || self.cfg.excludes_address(IpAddr::V4(gw_ip))
+                || self
+                    .ha_state
+                    .is_infrastructure_ip(IpAddr::V4(gw_ip), &local_ips)
+            {
+                continue;
+            }
+            let Some(link) = self.netlink_state.link_by_name(dev_name) else {
+                continue;
+            };
+            if !link.is_oper_up() || link.ifindex == 0 {
+                continue;
+            }
+            let Some(src_ip) = iface.ipv4_addrs.iter().find_map(|v4| {
+                let ip_addr = IpAddr::V4(v4.address);
+                if !v4.cidr.contains(gw_ip) || self.ha_state.vips.contains(&ip_addr) {
+                    return None;
+                }
+                let primary_ok = self
+                    .netlink_state
+                    .addrs
+                    .values()
+                    .any(|a| a.ifindex == link.ifindex && a.ip == ip_addr && !a.is_secondary());
+                primary_ok.then_some(v4.address)
+            }) else {
+                continue;
+            };
+            let gw_mac = self
+                .netlink_state
+                .neighbors
+                .get(&(link.ifindex, IpAddr::V4(gw_ip)))
+                .and_then(|n| n.mac)
+                .filter(|m| m.is_usable_unicast())
+                .unwrap_or(MacAddr::ZERO);
+            self.fingerprints.schedule_web_only(
+                gw_ip,
+                src_ip,
+                link.ifindex,
+                gw_mac,
+                now_mono,
+                now_epoch,
+            );
         }
     }
 

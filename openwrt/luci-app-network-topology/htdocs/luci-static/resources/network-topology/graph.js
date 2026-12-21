@@ -17,6 +17,12 @@ function isValidIpv4(ip) {
 	return ip.split('.').every(p => Number(p) <= 255);
 }
 
+function isPrivateIpv4(ip) {
+	if (!isValidIpv4(ip)) return false;
+	const p = ip.split('.').map(Number);
+	return p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168);
+}
+
 function webLinksFor(ip, fp) {
 	if (!isValidIpv4(ip) || !fp) return [];
 	const hasHttps = !!(fp.https_ok || fp.https_cn);
@@ -347,6 +353,15 @@ function build(snap) {
 		node.addresses = Array.from(wanAddresses.get(u.interface) || []);
 		node.activeLocal = active;
 		node.activeOnMaster = false;
+		const gwV4 = u.gateway_v4 || (remoteMasterActive ? u.peer_gateway_v4 : null);
+		node.webLinks = isPrivateIpv4(gwV4)
+			? webLinksFor(gwV4, {
+				http_ok: !!u.gateway_http_ok,
+				https_ok: !!u.gateway_https_ok,
+				http_title: u.gateway_http_title,
+				https_cn: u.gateway_https_cn
+			})
+			: [];
 		uplinkNodes.push(node);
 
 		for (const r of routerNodes) {
