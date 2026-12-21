@@ -2,6 +2,15 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r12] - 2026-12-21
+
+### Private RFC 1918 WAN Gateway Web UI Detection & Links
+- **Local WAN gateway HTTP/HTTPS detection (`fingerprint.rs`, `daemon.rs`, `model.rs`, `ha_sync.rs`)**:
+  - When opt-in `fingerprint '1'` is enabled on `MASTER`/standalone, checks active non-excluded WAN interfaces whose `gateway_v4` is a private RFC 1918 IPv4 address (`10/8`, `172.16/12`, `192.168/16` — e.g. upstream ISP router or LTE/ONT modem) strictly on HTTP port 80 and HTTPS port 443 (no PTR, no SSH, no WAN ARP/ICMP sweeps, and never on public IPs, CGNAT `100.64/10`, VIPs, or HA `BACKUP`).
+  - Exported `gateway_http_ok`, `gateway_https_ok`, `gateway_http_title`, and `gateway_https_cn` on `uplinks[]` and replicated them via HA `owsync` (`HaUplinkSnapshot`) so `BACKUP` displays the links symmetrically without sending probes.
+- **WAN uplink Web UI links in LuCI (`graph.js`, `details.js`)**:
+  - Rendered clickable `HTTPS ↗` / `HTTP ↗` links directly on WAN uplink diagram cards (desktop SVG and mobile cards) and inside `#nt-details` for private RFC 1918 WAN gateways.
+
 ## [0.1.0-r11] - 2026-12-20
 
 ### Reliable Switch Online State, HTTP/HTTPS Web UI Links, and Opaque SVG Cards

@@ -417,11 +417,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r11.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r12.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r11.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r12.apk",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(

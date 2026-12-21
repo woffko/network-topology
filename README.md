@@ -62,10 +62,11 @@ spawning external commands or a shell:
 - **Opt-in host identification & Web UI detection** (`fingerprint '0'` by default):
   local PTR (`127.0.0.1:53`), SSH banner (port 22), HTTP port 80 (`http_ok`,
   `<title>`, `Server`), and HTTPS port 443 (`https_ok`, TLS certificate Subject
-  CN) for alive LAN hosts only, at most once per 24 h, max 2 concurrent
-  connections, 1 s timeout, 4 KiB read cap — surfacing clickable `HTTPS ↗` /
-  `HTTP ↗` links directly on diagram cards (routers, switches, APs) and on
-  device tiles below.
+  CN) for alive LAN hosts (plus HTTP/HTTPS-only check on private RFC 1918 WAN
+  gateways such as an upstream modem/ISP router — never public IPs or CGNAT),
+  at most once per 24 h, max 2 concurrent connections, 1 s timeout, 4 KiB read
+  cap — surfacing clickable `HTTPS ↗` / `HTTP ↗` links directly on diagram cards
+  (WAN uplinks, routers, switches, APs) and on device tiles below.
 - **Interactive LuCI web UI** (`Status -> Network topology`): client-side SVG
   top-down topology map with mouse & keyboard (`Enter`/`Space`/`Esc`) node
   selection, permanent semantic path colors (solid blue = active HA route,
@@ -94,8 +95,8 @@ copy them to `/tmp` on the router:
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation (example for x86_64)
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r11-x86_64.apk \
-  /tmp/luci-app-network-topology-0.1.0-r11.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r12-x86_64.apk \
+  /tmp/luci-app-network-topology-0.1.0-r12.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup
