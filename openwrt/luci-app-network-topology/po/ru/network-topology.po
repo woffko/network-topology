@@ -927,3 +927,6 @@ msgstr "Веб-интерфейс"
 
 msgid "Open web interface"
 msgstr "Открыть веб-интерфейс"
+
+msgid "expected in static DHCP: %s"
+msgstr "ожидается в static DHCP: %s"

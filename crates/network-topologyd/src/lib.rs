@@ -53,6 +53,12 @@ pub fn self_test() -> bool {
     if parsed_kea.len() != 1 {
         return false;
     }
+    let kea_res = uci::parse_kea_reservations_uci(
+        "config kea\n\toption enabled '1'\nconfig subnet\n\toption cidr '192.0.2.0/24'\nconfig host\n\toption name 'lab-host'\n\toption mac '02:00:00:00:00:10'\n\toption ip '192.0.2.10'\n",
+    );
+    if !kea_res.enabled || kea_res.static_hosts.len() != 1 {
+        return false;
+    }
     let cfg = uci::DaemonConfig::parse_uci("config global 'main'\n\toption rate '999'\n");
     if cfg.rate_per_iface != 50 || uci::validate_alias("bad\nctrl").is_some() {
         return false;

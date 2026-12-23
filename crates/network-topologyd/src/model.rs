@@ -889,7 +889,7 @@ fn fold_leases(
     for sh in &inputs.leases.static_hosts {
         for &mac in &sh.macs {
             if let Some(entry) = accums.get_mut(&mac) {
-                entry.sources.insert("uci_static".to_owned());
+                entry.sources.insert(sh.source.source_tag().to_owned());
                 set_hostname_with_prio(entry, &sh.name, 3);
                 if let Some(ip) = sh.ip {
                     if let Some(addr) = entry.addresses.get_mut(&ip) {
@@ -1858,6 +1858,7 @@ fn append_static_mismatch_findings(
             sh.name.clone()
         };
 
+        let prefix = sh.source.detail_prefix();
         if let Some(&actual_mac) = active_ip_to_mac.get(&expected_ip) {
             if !sh.macs.is_empty() && !sh.macs.contains(&actual_mac) {
                 let expected_mac = sh.macs[0];
@@ -1872,7 +1873,7 @@ fn append_static_mismatch_findings(
                     segment_id: seg_id.clone(),
                     locally_administered: actual_mac.is_locally_administered(),
                     detail: format!(
-                        "Static host '{label}' expects {expected_mac} on {expected_ip}, but {actual_mac} answered"
+                        "{prefix} '{label}' expects {expected_mac} on {expected_ip}, but {actual_mac} answered"
                     ),
                 });
             }
@@ -1898,7 +1899,7 @@ fn append_static_mismatch_findings(
                         segment_id: match_segment_id(actual_ip, None, lookups),
                         locally_administered: mac.is_locally_administered(),
                         detail: format!(
-                            "Static host '{label}' ({mac}) is configured for {expected_ip}, but answered on {actual_ip}"
+                            "{prefix} '{label}' ({mac}) is configured for {expected_ip}, but answered on {actual_ip}"
                         ),
                     });
                 }
@@ -1978,7 +1979,7 @@ mod tests {
     use crate::netifd::NetifdIpv4;
     use crate::netlink::{LinkInfo, NeighEntry};
     use crate::types::Ipv4Cidr;
-    use crate::uci::StaticHost;
+    use crate::uci::{StaticHost, StaticHostSource};
     use std::net::Ipv4Addr;
 
     #[test]
@@ -2087,18 +2088,21 @@ mod tests {
                     macs: vec![nas_mac],
                     ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
                     dns: true,
+                    source: StaticHostSource::Kea,
                 },
                 StaticHost {
                     name: "wrong-mac-host".to_owned(),
                     macs: vec![MacAddr::new([0x02, 0, 0, 0, 0, 0x21])],
                     ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21))),
                     dns: true,
+                    source: StaticHostSource::UciDhcp,
                 },
                 StaticHost {
                     name: "moved-host".to_owned(),
                     macs: vec![moved_mac],
                     ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))),
                     dns: true,
+                    source: StaticHostSource::Kea,
                 },
             ],
             ..LeaseTable::default()
@@ -2179,6 +2183,7 @@ mod tests {
             .expect("nas present");
         assert_eq!(nas.addresses.len(), 2);
         assert_eq!(nas.hostname, "nas-lab");
+        assert!(nas.sources.contains(&"kea_static".to_owned()));
 
         // Findings check: static_mismatch_mac, static_mismatch_ip, silent_icmp, unnamed, new_device.
         let kinds: BTreeSet<&str> = cache
@@ -2189,6 +2194,9 @@ mod tests {
             .collect();
         assert!(kinds.contains("static_mismatch_mac"));
         assert!(kinds.contains("static_mismatch_ip"));
+        assert!(cache.content().findings.iter().any(|f| {
+            f.kind == "static_mismatch_ip" && f.detail.starts_with("Kea reservation ")
+        }));
         assert!(kinds.contains("silent_icmp"));
         assert!(kinds.contains("unnamed"));
         assert!(kinds.contains("new_device"));

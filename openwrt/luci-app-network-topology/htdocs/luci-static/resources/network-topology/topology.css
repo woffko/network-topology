@@ -658,6 +658,11 @@ body.dark .ntopo-root {
 	font-size: 0.88rem;
 }
 
+.ntopo-finding-expected {
+	color: var(--nt-muted);
+	font-size: 0.84rem;
+}
+
 .ntopo-modal-grid {
 	display: grid;
 	gap: 10px;

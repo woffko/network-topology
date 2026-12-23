@@ -884,7 +884,13 @@ return view.extend({
 					? button(label, ev => this.openDeviceModal(mac, ev.currentTarget), 'nt-link-button')
 					: textEl('span', {}, label);
 				const expected = [f.expected_ip, f.expected_mac].filter(Boolean).join(' · ');
-				list.appendChild(E('li', {}, [link, textEl('span', {}, expected ? ' → ' + expected : '')]));
+				const items = [link];
+				if (expected) {
+					items.push(textEl('span', { 'class': 'ntopo-finding-expected' },
+						' — ' + _('expected in static DHCP: %s').format(expected)));
+				}
+				const liAttrs = f.detail ? { 'title': f.detail } : {};
+				list.appendChild(E('li', liAttrs, items));
 			}
 			const box = E('details', { 'class': 'ntopo-finding-card' }, [
 				textEl('summary', {}, (labels.get(kind) || kind) + ' · ' + entries.length), list

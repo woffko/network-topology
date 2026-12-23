@@ -5,6 +5,9 @@ START=90
 STOP=10
 USE_PROCD=1
 
+EXTRA_COMMANDS="stage_ro"
+EXTRA_HELP="	stage_ro	Refresh read-only configuration projections"
+
 PROG=/usr/sbin/network-topologyd
 CAPS=/etc/capabilities/network-topology.json
 STATE_DIR=/tmp/network-topology
@@ -14,6 +17,9 @@ CFG_FILE=/etc/config/network-topology
 CFG_LEGACY=/etc/network-topology/network-topology
 HA_STATE_FILE=/etc/config/network-topology_state
 HA_PEER_FILE=/etc/config/network-topology_peer
+KEA_CONF_DIR="${KEA_CONF_DIR:-/etc/kea}"
+KEA_UCI_FILE="${KEA_UCI_FILE:-/etc/config/kea}"
+JSHN_SH="${JSHN_SH:-/usr/share/libubox/jshn.sh}"
 
 # Re-encode only fields consumed by ntopo. UCI has already removed comments,
 # decoded quoting and separated lists. Never copy a raw configuration line.
@@ -23,6 +29,7 @@ project_section() {
 	case "$source_name/$kind" in
 		firewall/zone) keys="name network masq" ;;
 		dhcp/dnsmasq) keys="leasefile" ;;
+		dhcp/dhcp) keys="interface ignore dhcpv4 dhcpv6" ;;
 		dhcp/host) keys="name mac ip dns" ;;
 		ha-cluster/ha-cluster|ha-cluster/global) keys="enabled role peer_address" ;;
 		ha-cluster/peer) keys="address" ;;
@@ -36,6 +43,11 @@ project_section() {
 		config_get value "$section" "$key"
 		if [ "$kind/$key" = zone/name ] && [ -z "$value" ]; then
 			value="$section"
+		elif [ "$kind/$key" = dhcp/interface ] && [ -z "$value" ]; then
+			case "$section" in
+				cfg*) ;;
+				*) value="$section" ;;
+			esac
 		fi
 		[ -n "$value" ] || continue
 		# Never allow a quoted field to introduce another UCI directive.
@@ -72,12 +84,185 @@ stage_ro_file() {
 	return 1
 }
 
+check_kea_dhcp4_service() {
+	local cfg="$1" disabled name
+	config_get_bool disabled "$cfg" disabled 0
+	[ "$disabled" = "0" ] || return 0
+	config_get name "$cfg" name "$cfg"
+	[ "$name" = "dhcp4" ] && kea_dhcp4_found=1
+}
+
+kea_dhcp4_enabled() (
+	local kea_dhcp4_found=0
+	[ -f "$KEA_UCI_FILE" ] && [ ! -L "$KEA_UCI_FILE" ] || exit 1
+	NO_EXPORT=1
+	LOAD_STATE=
+	config_load kea || exit 1
+	config_foreach check_kea_dhcp4_service service
+	[ "$kea_dhcp4_found" = "1" ]
+)
+
+strip_json_comments() {
+	awk '
+	{
+		line = $0; out = ""; n = length(line); i = 1
+		while (i <= n) {
+			c = substr(line, i, 1)
+			if (in_block) {
+				if (substr(line, i, 2) == "*/") { in_block = 0; i += 2 } else { i++ }
+			} else if (in_str) {
+				out = out c
+				if (esc) { esc = 0 }
+				else if (c == "\\") { esc = 1 }
+				else if (c == "\"") { in_str = 0 }
+				i++
+			} else if (c == "\"") {
+				in_str = 1; out = out c; i++
+			} else if (substr(line, i, 2) == "/*") {
+				in_block = 1; i += 2
+			} else if (substr(line, i, 2) == "//" || c == "#") {
+				break
+			} else {
+				out = out c; i++
+			}
+		}
+		print out
+	}' "$1"
+}
+
+emit_kea_safe_option() {
+	local key="$1" val="$2"
+	[ -n "$val" ] || return 0
+	case "$val" in
+		*"'"*|*'
+'*) return 0 ;;
+	esac
+	printf "\toption %s '%s'\n" "$key" "$val"
+}
+
+emit_kea_reservations() {
+	local res_type keys key rtype mac ip host
+	json_get_type res_type reservations 2>/dev/null || return 0
+	[ "$res_type" = "array" ] || return 0
+	json_select reservations || return 0
+	json_get_keys keys
+	for key in $keys; do
+		json_get_type rtype "$key" 2>/dev/null || continue
+		[ "$rtype" = "object" ] || continue
+		json_select "$key" || continue
+		mac=""
+		ip=""
+		host=""
+		json_get_var mac "hw-address"
+		json_get_var ip "ip-address"
+		json_get_var host "hostname"
+		json_select ..
+		[ -n "$mac" ] || [ -n "$ip" ] || continue
+		printf "config host\n" || return 1
+		emit_kea_safe_option name "$host" || return 1
+		emit_kea_safe_option mac "$mac" || return 1
+		emit_kea_safe_option ip "$ip" || return 1
+	done
+	json_select ..
+}
+
+emit_kea_subnet4_array() {
+	local arr_type keys key stype cidr
+	json_get_type arr_type subnet4 2>/dev/null || return 0
+	[ "$arr_type" = "array" ] || return 0
+	json_select subnet4 || return 0
+	json_get_keys keys
+	for key in $keys; do
+		json_get_type stype "$key" 2>/dev/null || continue
+		[ "$stype" = "object" ] || continue
+		json_select "$key" || continue
+		cidr=""
+		json_get_var cidr "subnet"
+		if [ -n "$cidr" ]; then
+			printf "config subnet\n" || return 1
+			emit_kea_safe_option cidr "$cidr" || return 1
+		fi
+		emit_kea_reservations || return 1
+		json_select ..
+	done
+	json_select ..
+}
+
+emit_kea_shared_networks() {
+	local sn_type keys key stype
+	json_get_type sn_type "shared-networks" 2>/dev/null || return 0
+	[ "$sn_type" = "array" ] || return 0
+	json_select "shared-networks" || return 0
+	json_get_keys keys
+	for key in $keys; do
+		json_get_type stype "$key" 2>/dev/null || continue
+		[ "$stype" = "object" ] || continue
+		json_select "$key" || continue
+		emit_kea_subnet4_array || return 1
+		json_select ..
+	done
+	json_select ..
+}
+
+# Re-encode only non-secret Kea DHCPv4 subnet CIDRs and static reservations
+# into UCI-shaped text. Never copies passwords, TLS settings, or hook params.
+write_kea_dhcp4_projection() (
+	local conf="$1" stripped="" dhcp4_type
+	[ -f "$conf" ] && [ ! -L "$conf" ] || exit 1
+	type json_load_file >/dev/null 2>&1 || {
+		[ -r "$JSHN_SH" ] || exit 1
+		. "$JSHN_SH"
+	}
+	json_init
+	json_load_file "$conf" 2>/dev/null
+	dhcp4_type=""
+	json_get_type dhcp4_type Dhcp4 2>/dev/null || true
+	if [ "$dhcp4_type" != "object" ]; then
+		stripped="$RO_DIR/.kea-strip.tmp.$$"
+		(umask 077; strip_json_comments "$conf" > "$stripped") || { rm -f "$stripped"; exit 1; }
+		json_init
+		json_load_file "$stripped" 2>/dev/null
+		rm -f "$stripped"
+		dhcp4_type=""
+		json_get_type dhcp4_type Dhcp4 2>/dev/null || exit 1
+	fi
+	[ "$dhcp4_type" = "object" ] || exit 1
+	json_select Dhcp4 || exit 1
+	printf "config kea\n\toption enabled '1'\n" || exit 1
+	emit_kea_reservations || exit 1
+	emit_kea_subnet4_array || exit 1
+	emit_kea_shared_networks || exit 1
+	json_select ..
+)
+
+stage_kea_reservations() {
+	local conf="$KEA_CONF_DIR/kea-dhcp4.conf"
+	local tmp="$RO_DIR/.kea-reservations.tmp.$$"
+	if ! kea_dhcp4_enabled || [ ! -f "$conf" ] || [ -L "$conf" ]; then
+		rm -f "$RO_DIR/kea-reservations"
+		return 0
+	fi
+	if (umask 077; write_kea_dhcp4_projection "$conf" > "$tmp") &&
+		chown root:ntopo "$tmp" && chmod 0640 "$tmp" &&
+		mv -f "$tmp" "$RO_DIR/kea-reservations"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	# Kea is optional: a transient parse error must not block network-topologyd.
+	return 0
+}
+
 stage_ro_uci() {
 	mkdir -p "$RO_DIR" && chown root:ntopo "$RO_DIR" && chmod 0750 "$RO_DIR" || return 1
 	stage_ro_file firewall firewall &&
 		stage_ro_file dhcp dhcp &&
 		stage_ro_file ha-cluster ha-cluster &&
-		stage_ro_file network network-wg
+		stage_ro_file network network-wg &&
+		stage_kea_reservations
+}
+
+stage_ro() {
+	stage_ro_uci
 }
 
 prepare_storage() {
@@ -159,6 +344,7 @@ start_service() {
 		--ha-peer-file "$HA_PEER_FILE" \
 		--firewall "$RO_DIR/firewall" \
 		--dhcp "$RO_DIR/dhcp" \
+		--kea-reservations "$RO_DIR/kea-reservations" \
 		--ha-config "$RO_DIR/ha-cluster" \
 		--wg-config "$RO_DIR/network-wg" \
 		--oui-file /usr/share/arp-scan/ieee-oui.txt
@@ -187,5 +373,6 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "network-topology" "network-topology_state" "network-topology_peer" "firewall" "dhcp" "ha-cluster" "network"
+	procd_add_reload_trigger "network-topology" "network-topology_state" "network-topology_peer" "firewall" "dhcp" "ha-cluster" "network" "kea"
+	procd_add_raw_trigger "kea.service" 1000 /etc/init.d/network-topology stage_ro
 }

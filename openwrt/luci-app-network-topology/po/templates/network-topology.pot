@@ -922,3 +922,6 @@ msgstr ""
 
 msgid "Open web interface"
 msgstr ""
+
+msgid "expected in static DHCP: %s"
+msgstr ""

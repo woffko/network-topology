@@ -46,10 +46,11 @@ use crate::ubus::{
 };
 use crate::uci::{
     generate_group_id, is_valid_device_kind, link_target_base, parse_dhcp_uci,
-    parse_firewall_zones, parse_ha_cluster_uci, parse_wireguard_uci, read_bounded_file,
-    validate_alias, validate_group_id, validate_link_target, DaemonConfig, DeviceGroup,
-    DeviceOverride, HaClusterUci, WireguardPeerUci, MAX_DEVICE_GROUPS, MAX_DEVICE_LINKS,
-    MAX_GROUP_MEMBERS, MAX_SWITCH_PORTS,
+    parse_firewall_zones, parse_ha_cluster_uci, parse_kea_reservations_uci, parse_wireguard_uci,
+    read_bounded_file, resolve_active_static_hosts, validate_alias, validate_group_id,
+    validate_link_target, DaemonConfig, DeviceGroup, DeviceOverride, DhcpUci, HaClusterUci,
+    KeaReservationsUci, WireguardPeerUci, MAX_DEVICE_GROUPS, MAX_DEVICE_LINKS, MAX_GROUP_MEMBERS,
+    MAX_SWITCH_PORTS,
 };
 use crate::wireguard::{
     merge_wireguard_state, query_wireguard_devices, RawWgDevice, WireguardInterfaceView,
@@ -202,6 +203,7 @@ pub struct DaemonPaths {
     pub wg_config: PathBuf,
     pub oui_file: PathBuf,
     pub kea_leases: PathBuf,
+    pub kea_reservations: PathBuf,
     pub state_file: PathBuf,
     pub ubus_socket: Option<PathBuf>,
     pub rpcd_session: PathBuf,
@@ -220,6 +222,7 @@ impl Default for DaemonPaths {
             wg_config: PathBuf::from("/etc/config/network"),
             oui_file: PathBuf::from(DEFAULT_OUI_PATH),
             kea_leases: PathBuf::from("/var/lib/kea/kea-leases4.csv"),
+            kea_reservations: PathBuf::from("/tmp/network-topology-ro/kea-reservations"),
             state_file: PathBuf::from("/tmp/network-topology/state.json"),
             ubus_socket: None,
             rpcd_session: PathBuf::from("/var/run/network-topology/rpcd-session"),
@@ -246,6 +249,8 @@ pub struct Daemon {
     zone_map: BTreeMap<String, ZoneAssignment>,
     has_firewall_zones: bool,
     dnsmasq_leasefile: PathBuf,
+    dhcp_uci: DhcpUci,
+    kea_reservations: KeaReservationsUci,
     leases: LeaseTable,
     ha_uci: Option<HaClusterUci>,
     ha_ubus_last: Option<HaStatusPayload>,
@@ -443,6 +448,8 @@ impl Daemon {
             zone_map: BTreeMap::new(),
             has_firewall_zones: false,
             dnsmasq_leasefile: PathBuf::from("/tmp/dhcp.leases"),
+            dhcp_uci: DhcpUci::default(),
+            kea_reservations: KeaReservationsUci::default(),
             leases: LeaseTable::default(),
             ha_uci: None,
             ha_ubus_last: None,
@@ -813,6 +820,7 @@ impl Daemon {
         let mut reload_oui = false;
         let mut reload_dnsmasq = false;
         let mut reload_kea = false;
+        let mut reload_kea_res = false;
 
         let cfg_name = file_name_str(&self.paths.config);
         let ha_state_name = file_name_str(&self.paths.ha_state_file);
@@ -825,6 +833,7 @@ impl Daemon {
         let dnsmasq_name = file_name_str(&self.dnsmasq_leasefile);
         let kea_name = file_name_str(&self.paths.kea_leases);
         let kea_older_name = kea_name.map(|s| format!("{s}.2"));
+        let kea_res_name = file_name_str(&self.paths.kea_reservations);
 
         for ev in events {
             let Some(ref name) = ev.name else {
@@ -860,6 +869,9 @@ impl Daemon {
             if Some(name.as_str()) == kea_name || kea_older_name.as_deref() == Some(name.as_str()) {
                 reload_kea = true;
             }
+            if Some(name.as_str()) == kea_res_name {
+                reload_kea_res = true;
+            }
         }
 
         if reload_cfg || reload_fw || reload_ha {
@@ -886,6 +898,12 @@ impl Daemon {
         if reload_dhcp {
             self.load_dhcp_uci();
             reload_dnsmasq = true;
+        }
+        if reload_kea_res {
+            self.load_kea_reservations();
+        }
+        if reload_dhcp || reload_kea_res {
+            self.recompute_static_hosts();
         }
         if reload_ha {
             self.load_ha_uci();
@@ -917,6 +935,7 @@ impl Daemon {
             || reload_oui
             || reload_dnsmasq
             || reload_kea
+            || reload_kea_res
         {
             if reload_cfg {
                 self.poll_ubus_sources();
@@ -1846,6 +1865,9 @@ impl Daemon {
     }
 
     fn rpc_refresh(&mut self) -> Map<String, Value> {
+        if self.refresh_dhcp_and_leases() {
+            self.rebuild_model();
+        }
         let (accepted, reason) = self.start_active_cycle(true);
         let cooldown = self.refresh_cooldown_remaining(monotonic_secs());
         let mut map = Map::new();
@@ -2186,6 +2208,7 @@ impl Daemon {
             .retain(|ip, _| self.arp_seen.contains_key(ip));
         changed |= before != self.arp_seen.len();
         if self.poll_netifd() {
+            self.recompute_static_hosts();
             changed = true;
         }
         if self.poll_odhcpd() {
@@ -2584,6 +2607,8 @@ impl Daemon {
         let _ = self.load_ha_peer_file();
         self.load_firewall_zones();
         self.load_dhcp_uci();
+        self.load_kea_reservations();
+        self.recompute_static_hosts();
         self.load_ha_uci();
         self.load_wg_uci();
         let now_epoch = unix_epoch_secs();
@@ -2861,10 +2886,10 @@ impl Daemon {
         match read_bounded_file(&self.paths.dhcp) {
             Ok(text) => {
                 let parsed = parse_dhcp_uci(&text);
-                self.leases.static_hosts = parsed.static_hosts;
-                if let Some(lf) = parsed.leasefile {
-                    self.dnsmasq_leasefile = lf;
+                if let Some(ref lf) = parsed.leasefile {
+                    self.dnsmasq_leasefile.clone_from(lf);
                 }
+                self.dhcp_uci = parsed;
             }
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
@@ -2873,9 +2898,60 @@ impl Daemon {
                         self.paths.dhcp.display()
                     ));
                 }
-                self.leases.static_hosts.clear();
+                self.dhcp_uci = DhcpUci::default();
             }
         }
+    }
+
+    fn load_kea_reservations(&mut self) {
+        match read_bounded_file(&self.paths.kea_reservations) {
+            Ok(text) => {
+                self.kea_reservations = parse_kea_reservations_uci(&text);
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.logger.warn(&format!(
+                        "failed to read Kea reservations {}: {e}",
+                        self.paths.kea_reservations.display()
+                    ));
+                }
+                self.kea_reservations = KeaReservationsUci::default();
+            }
+        }
+    }
+
+    fn recompute_static_hosts(&mut self) -> bool {
+        let iface_cidrs: Vec<(String, Ipv4Cidr)> = self
+            .netifd_ifaces
+            .iter()
+            .flat_map(|iface| {
+                iface
+                    .ipv4_addrs
+                    .iter()
+                    .map(move |v4| (iface.name.clone(), v4.cidr))
+            })
+            .collect();
+        let next =
+            resolve_active_static_hosts(&self.dhcp_uci, &self.kea_reservations, &iface_cidrs);
+        if self.leases.static_hosts == next {
+            false
+        } else {
+            self.leases.static_hosts = next;
+            true
+        }
+    }
+
+    fn refresh_dhcp_and_leases(&mut self) -> bool {
+        self.load_dhcp_uci();
+        self.load_kea_reservations();
+        let static_changed = self.recompute_static_hosts();
+        let now_epoch = unix_epoch_secs();
+        let dnsmasq = load_dnsmasq_file(&self.dnsmasq_leasefile, now_epoch);
+        let kea = load_kea_files(&self.paths.kea_leases, now_epoch);
+        let leases_changed = self.leases.dnsmasq != dnsmasq || self.leases.kea != kea;
+        self.leases.dnsmasq = dnsmasq;
+        self.leases.kea = kea;
+        static_changed || leases_changed
     }
 
     fn load_ha_uci(&mut self) {
@@ -2927,6 +3003,7 @@ impl Daemon {
             &self.paths.oui_file,
             &self.dnsmasq_leasefile,
             &self.paths.kea_leases,
+            &self.paths.kea_reservations,
         ] {
             if let Some(parent) = p.parent() {
                 dirs.insert(parent.to_path_buf());

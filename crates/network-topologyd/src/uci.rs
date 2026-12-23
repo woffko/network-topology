@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{sanitize_label, IpCidr, MacAddr};
+use crate::types::{sanitize_label, IpCidr, Ipv4Cidr, MacAddr};
 
 /// Hard read cap for any UCI config file (1 MiB).
 const MAX_UCI_FILE_BYTES: u64 = 1024 * 1024;
@@ -1036,20 +1036,91 @@ pub fn parse_firewall_zones(text: &str) -> Vec<FirewallZone> {
     zones
 }
 
-/// Static host entry parsed from `/etc/config/dhcp` (`config host`).
+/// Origin of a static DHCP reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StaticHostSource {
+    #[default]
+    UciDhcp,
+    Kea,
+}
+
+impl StaticHostSource {
+    #[must_use]
+    pub const fn source_tag(self) -> &'static str {
+        match self {
+            Self::UciDhcp => "uci_static",
+            Self::Kea => "kea_static",
+        }
+    }
+
+    #[must_use]
+    pub const fn detail_prefix(self) -> &'static str {
+        match self {
+            Self::UciDhcp => "Static host",
+            Self::Kea => "Kea reservation",
+        }
+    }
+}
+
+/// Static host entry parsed from `/etc/config/dhcp` (`config host`) or
+/// projected Kea `DHCPv4` reservations (`/tmp/network-topology-ro/kea-reservations`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticHost {
     pub name: String,
     pub macs: Vec<MacAddr>,
     pub ip: Option<IpAddr>,
     pub dns: bool,
+    pub source: StaticHostSource,
 }
 
-/// Parsed subset of `/etc/config/dhcp` (dnsmasq leasefile path + static host entries).
+/// Non-secret per-interface DHCP server pool flags from `/etc/config/dhcp` (`config dhcp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DhcpPoolUci {
+    pub interface: String,
+    pub ignore: bool,
+    pub dhcpv4_disabled: bool,
+    pub dhcpv6_disabled: bool,
+}
+
+/// Parsed subset of `/etc/config/dhcp` (dnsmasq leasefile path, pool flags, and static hosts).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DhcpUci {
     pub leasefile: Option<PathBuf>,
+    pub pools: Vec<DhcpPoolUci>,
     pub static_hosts: Vec<StaticHost>,
+}
+
+impl DhcpUci {
+    /// Return `true` if dnsmasq `DHCPv4` appears enabled on at least one pool
+    /// (or if no `config dhcp` pool sections were present at all).
+    #[must_use]
+    pub fn has_enabled_dhcpv4_pool(&self) -> bool {
+        self.pools.is_empty() || self.pools.iter().any(|p| !p.ignore && !p.dhcpv4_disabled)
+    }
+
+    /// Return `true` if the named `OpenWrt` interface explicitly disables dnsmasq `DHCPv4`.
+    #[must_use]
+    pub fn is_interface_dhcpv4_disabled(&self, iface: &str) -> bool {
+        self.pools
+            .iter()
+            .any(|p| p.interface == iface && (p.ignore || p.dhcpv4_disabled))
+    }
+}
+
+/// Parsed subset of projected Kea `DHCPv4` subnets and static reservations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeaReservationsUci {
+    pub enabled: bool,
+    pub subnets_v4: Vec<Ipv4Cidr>,
+    pub static_hosts: Vec<StaticHost>,
+}
+
+impl KeaReservationsUci {
+    /// Return `true` if `ip` falls inside any Kea-managed IPv4 subnet.
+    #[must_use]
+    pub fn owns_ipv4(&self, ip: Ipv4Addr) -> bool {
+        self.subnets_v4.iter().any(|cidr| cidr.contains(ip))
+    }
 }
 
 /// Parse `/etc/config/dhcp` read-only (allowlisted keys only).
@@ -1057,8 +1128,18 @@ pub struct DhcpUci {
 pub fn parse_dhcp_uci(text: &str) -> DhcpUci {
     let sections = parse_uci_allowlisted(
         text,
-        &["dnsmasq", "host"],
-        &["leasefile", "name", "mac", "ip", "dns"],
+        &["dnsmasq", "dhcp", "host"],
+        &[
+            "leasefile",
+            "interface",
+            "ignore",
+            "dhcpv4",
+            "dhcpv6",
+            "name",
+            "mac",
+            "ip",
+            "dns",
+        ],
     );
     let mut out = DhcpUci::default();
     for sec in sections {
@@ -1067,6 +1148,34 @@ pub fn parse_dhcp_uci(text: &str) -> DhcpUci {
                 if !lf.is_empty() && !lf.chars().any(char::is_control) {
                     out.leasefile = Some(PathBuf::from(lf));
                 }
+            }
+        } else if sec.stype == "dhcp" {
+            let interface = sec
+                .options
+                .get("interface")
+                .cloned()
+                .or_else(|| sec.name.clone())
+                .map(|s| sanitize_label(&s, 63))
+                .unwrap_or_default();
+            let ignore = sec
+                .options
+                .get("ignore")
+                .is_some_and(|v| parse_uci_bool(v, false));
+            let dhcpv4_disabled = sec
+                .options
+                .get("dhcpv4")
+                .is_some_and(|v| v.eq_ignore_ascii_case("disabled"));
+            let dhcpv6_disabled = sec
+                .options
+                .get("dhcpv6")
+                .is_some_and(|v| v.eq_ignore_ascii_case("disabled"));
+            if !interface.is_empty() || ignore || dhcpv4_disabled || dhcpv6_disabled {
+                out.pools.push(DhcpPoolUci {
+                    interface,
+                    ignore,
+                    dhcpv4_disabled,
+                    dhcpv6_disabled,
+                });
             }
         } else if sec.stype == "host" {
             let macs: Vec<MacAddr> = sec
@@ -1091,7 +1200,102 @@ pub fn parse_dhcp_uci(text: &str) -> DhcpUci {
                     macs,
                     ip,
                     dns,
+                    source: StaticHostSource::UciDhcp,
                 });
+            }
+        }
+    }
+    out
+}
+
+/// Parse projected Kea `DHCPv4` reservations (`/tmp/network-topology-ro/kea-reservations`).
+#[must_use]
+pub fn parse_kea_reservations_uci(text: &str) -> KeaReservationsUci {
+    let sections = parse_uci_allowlisted(
+        text,
+        &["kea", "subnet", "host"],
+        &["enabled", "cidr", "name", "mac", "ip"],
+    );
+    let mut out = KeaReservationsUci::default();
+    for sec in sections {
+        match sec.stype.as_str() {
+            "kea" => {
+                if let Some(v) = sec.options.get("enabled") {
+                    out.enabled = parse_uci_bool(v, false);
+                }
+            }
+            "subnet" => {
+                if let Some(cidr) = sec.options.get("cidr").and_then(|s| Ipv4Cidr::parse(s)) {
+                    if !out.subnets_v4.contains(&cidr) {
+                        out.subnets_v4.push(cidr);
+                    }
+                }
+            }
+            "host" => {
+                let macs: Vec<MacAddr> = sec
+                    .multi_values("mac", true)
+                    .into_iter()
+                    .filter_map(|m| MacAddr::parse(&m))
+                    .filter(|m| m.is_usable_unicast())
+                    .collect();
+                let ip = sec.options.get("ip").and_then(|s| s.parse::<IpAddr>().ok());
+                let name = sec
+                    .options
+                    .get("name")
+                    .map(|s| sanitize_label(s, 63))
+                    .unwrap_or_default();
+                if !macs.is_empty() || ip.is_some() {
+                    out.static_hosts.push(StaticHost {
+                        name,
+                        macs,
+                        ip,
+                        dns: true,
+                        source: StaticHostSource::Kea,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Merge UCI `/etc/config/dhcp` static hosts with active Kea `DHCPv4` reservations.
+///
+/// When Kea `DHCPv4` is enabled, stale dnsmasq IPv4 `config host` entries are
+/// suppressed for subnets owned by Kea, for interfaces with `dhcpv4='disabled'`
+/// or `ignore='1'`, and globally when dnsmasq has no enabled `DHCPv4` pools.
+#[must_use]
+pub fn resolve_active_static_hosts(
+    dhcp: &DhcpUci,
+    kea: &KeaReservationsUci,
+    iface_v4_cidrs: &[(String, Ipv4Cidr)],
+) -> Vec<StaticHost> {
+    if !kea.enabled {
+        return dhcp.static_hosts.clone();
+    }
+
+    let mut out = kea.static_hosts.clone();
+    let dnsmasq_v4_active = dhcp.has_enabled_dhcpv4_pool();
+
+    for sh in &dhcp.static_hosts {
+        match sh.ip {
+            Some(IpAddr::V6(_)) => out.push(sh.clone()),
+            Some(IpAddr::V4(v4)) => {
+                if kea.owns_ipv4(v4) || !dnsmasq_v4_active {
+                    continue;
+                }
+                let iface_disabled = iface_v4_cidrs.iter().any(|(iface, cidr)| {
+                    cidr.contains(v4) && dhcp.is_interface_dhcpv4_disabled(iface)
+                });
+                if !iface_disabled {
+                    out.push(sh.clone());
+                }
+            }
+            None => {
+                if dnsmasq_v4_active {
+                    out.push(sh.clone());
+                }
             }
         }
     }
@@ -1369,6 +1573,96 @@ config host
         );
         assert_eq!(parsed.static_hosts.len(), 2);
         assert_eq!(parsed.static_hosts[1].macs.len(), 2);
+        assert_eq!(parsed.static_hosts[0].source, StaticHostSource::UciDhcp);
+    }
+
+    #[test]
+    fn kea_reservations_override_disabled_dnsmasq_but_preserve_hybrid_pools() {
+        let dhcp_all_disabled = parse_dhcp_uci(
+            r"
+config dhcp 'lan'
+	option interface 'lan'
+	option dhcpv4 'disabled'
+
+config dhcp 'wan'
+	option interface 'wan'
+	option ignore '1'
+
+config host
+	option name 'stale-pc'
+	option mac '02:00:00:00:00:99'
+	option ip '192.0.2.3'
+",
+        );
+        assert!(!dhcp_all_disabled.has_enabled_dhcpv4_pool());
+        assert!(dhcp_all_disabled.is_interface_dhcpv4_disabled("lan"));
+
+        let kea = parse_kea_reservations_uci(
+            r"
+config kea
+	option enabled '1'
+
+config subnet
+	option cidr '192.0.2.0/24'
+
+config host
+	option name 'fresh-pc'
+	option mac '02:00:00:00:00:10'
+	option ip '192.0.2.3'
+",
+        );
+        assert!(kea.enabled);
+        assert!(kea.owns_ipv4(Ipv4Addr::new(192, 0, 2, 3)));
+        assert_eq!(kea.static_hosts.len(), 1);
+        assert_eq!(kea.static_hosts[0].source, StaticHostSource::Kea);
+
+        let resolved = resolve_active_static_hosts(&dhcp_all_disabled, &kea, &[]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "fresh-pc");
+
+        // Hybrid router: Kea serves lan (192.0.2.0/24), dnsmasq still serves guest (198.51.100.0/24).
+        let dhcp_hybrid = parse_dhcp_uci(
+            r"
+config dhcp 'lan'
+	option interface 'lan'
+	option dhcpv4 'disabled'
+
+config dhcp 'guest'
+	option interface 'guest'
+
+config host
+	option name 'stale-lan'
+	option mac '02:00:00:00:00:99'
+	option ip '192.0.2.3'
+
+config host
+	option name 'guest-printer'
+	option mac '02:00:00:00:00:44'
+	option ip '198.51.100.44'
+",
+        );
+        assert!(dhcp_hybrid.has_enabled_dhcpv4_pool());
+        let ifaces = vec![
+            (
+                "lan".to_owned(),
+                Ipv4Cidr::parse("192.0.2.0/24").expect("lan"),
+            ),
+            (
+                "guest".to_owned(),
+                Ipv4Cidr::parse("198.51.100.0/24").expect("guest"),
+            ),
+        ];
+        let hybrid_resolved = resolve_active_static_hosts(&dhcp_hybrid, &kea, &ifaces);
+        assert_eq!(hybrid_resolved.len(), 2);
+        assert!(hybrid_resolved.iter().any(|h| h.name == "fresh-pc"));
+        assert!(hybrid_resolved.iter().any(|h| h.name == "guest-printer"));
+        assert!(!hybrid_resolved.iter().any(|h| h.name == "stale-lan"));
+
+        // When Kea is disabled, all UCI dhcp static hosts apply as usual.
+        let disabled_kea = KeaReservationsUci::default();
+        let fallback = resolve_active_static_hosts(&dhcp_all_disabled, &disabled_kea, &[]);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "stale-pc");
     }
 
     #[test]

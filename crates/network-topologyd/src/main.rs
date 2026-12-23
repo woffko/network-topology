@@ -80,6 +80,11 @@ fn main() {
                     paths.kea_leases = PathBuf::from(v);
                 }
             }
+            "--kea-reservations" => {
+                if let Some(v) = args.next() {
+                    paths.kea_reservations = PathBuf::from(v);
+                }
+            }
             "--state-file" => {
                 if let Some(v) = args.next() {
                     paths.state_file = PathBuf::from(v);
@@ -144,6 +149,7 @@ fn print_help() {
          \x20 --wg-config <PATH>        Secret-stripped WireGuard UCI path (default /etc/config/network)\n\
          \x20 --oui-file <PATH>         IEEE OUI database path (default /usr/share/arp-scan/ieee-oui.txt)\n\
          \x20 --kea-leases <PATH>       Kea CSV path (default /var/lib/kea/kea-leases4.csv)\n\
+         \x20 --kea-reservations <PATH> Projected Kea reservations path (default /tmp/network-topology-ro/kea-reservations)\n\
          \x20 --state-file <PATH>       Warm-start snapshot path (default /tmp/network-topology/state.json)\n\
          \x20 --ubus-socket <PATH>      Override ubusd Unix socket path\n\
          \x20 --rpcd-session <PATH>     Optional rpcd session ID file\n\

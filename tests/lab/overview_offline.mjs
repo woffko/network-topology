@@ -421,6 +421,22 @@ try {
 	await page.locator('.cbi-map').getByText('Optional passive sources',{exact:true}).click();
 	assert.equal(await page.locator('.cbi-map [data-name="source_oui"]').isVisible(),true);
 	assert.equal(await page.locator('img').count(),0);
+	// Static DHCP / Kea mismatch findings render explicit expected text and full detail tooltip.
+	await page.evaluate(async () => {
+		snap.findings.push({
+			kind: 'static_mismatch_mac',
+			mac: '02:00:00:00:00:05',
+			expected_mac: '02:00:00:00:00:ee',
+			ip: '192.0.2.6',
+			hostname: 'Lab 5',
+			detail: "Kea reservation 'Lab 5' expects 02:00:00:00:00:ee on 192.0.2.6, but 02:00:00:00:00:05 answered"
+		});
+		snap.version++;
+		await tick();
+	});
+	const mismatchItem = page.locator('.ntopo-finding-list li[title*="Kea reservation"]');
+	assert.equal(await mismatchItem.count(), 1);
+	assert.ok((await mismatchItem.textContent()).includes('expected in static DHCP: 02:00:00:00:00:ee'));
 	// Render the translated view with read-only permissions. Exercise both colour schemes.
 	await page.evaluate(async ru => {
 		app.rootEl.remove();

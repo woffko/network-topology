@@ -40,9 +40,21 @@ config_load() {
 			option preshared_key 'must-not-copy'
 			;;
 		dhcp)
+			config dhcp lan
+			option interface lan
+			option dhcpv4 disabled
+			option secret_opt 'must-not-copy'
+			config dhcp guest
+			option ignore 0
 			config host fixture
 			option name $'host\nconfig another'
 			option ip 192.0.2.8
+			;;
+		kea)
+			config service dhcp4
+			option disabled "${KEA_TEST_DISABLED:-0}"
+			config service ctrl_agent
+			option disabled 1
 			;;
 	esac
 }
@@ -50,7 +62,8 @@ config_load() {
 projected=$(for src in firewall ha-cluster network dhcp; do write_projection "$src" || exit 1; done)
 for expected in "name 'lan'" "network 'lab lab6'" "enabled '1'" "address '192.0.2.5'" \
 	"address6 '2001:db8::5'" "virtual_ip '192.0.2.6/24'" "address '198.51.100.2'" \
-	"allowed_ips '192.0.2.1/32 2001:db8::1/128'" "ip '192.0.2.8'"; do
+	"allowed_ips '192.0.2.1/32 2001:db8::1/128'" "interface 'lan'" "dhcpv4 'disabled'" \
+	"interface 'guest'" "ip '192.0.2.8'"; do
 	[[ $projected == *"$expected"* ]]
 done
 [[ $projected != *must-not-copy* && $projected != *another* && $projected != *quoted* ]]
@@ -102,3 +115,76 @@ ln -s /etc/passwd "$HA_PEER_FILE"
 if prepare_storage; then exit 1; fi
 
 echo 'PASS UCI field projection, symlink migration, backup recovery and HA state storage checks'
+
+# 5. Kea DHCPv4 reservations projection (if jshn is available).
+if command -v jshn >/dev/null 2>&1 && [[ -r ${JSHN_SH:-/usr/share/libubox/jshn.sh} ]]; then
+	RO_DIR="$root/ro"
+	KEA_CONF_DIR="$root/kea"
+	KEA_UCI_FILE="$root/kea-uci"
+	mkdir -p "$RO_DIR" "$KEA_CONF_DIR"
+	: > "$KEA_UCI_FILE"
+	cat > "$KEA_CONF_DIR/kea-dhcp4.conf" <<'EOF'
+{
+  // Line comment with http://example.invalid inside comment
+  # Shell comment
+  /* Block
+     comment */
+  "Dhcp4": {
+    "control-socket": { "socket-name": "must-not-copy-sock" },
+    "hooks-libraries": [ { "parameters": { "secret": "must-not-copy-secret" } } ],
+    "reservations": [
+      { "hw-address": "02:00:00:00:00:01", "ip-address": "192.0.2.10", "hostname": "global-box" },
+      { "hw-address": "02:00:00:00:00:09", "ip-address": "192.0.2.19", "hostname": "bad'name" }
+    ],
+    "subnet4": [
+      {
+        "subnet": "192.0.2.0/24",
+        "reservations": [
+          { "hw-address": "02:00:00:00:00:02", "ip-address": "192.0.2.20", "hostname": "lan-box" }
+        ]
+      }
+    ],
+    "shared-networks": [
+      {
+        "name": "sn1",
+        "subnet4": [
+          {
+            "subnet": "198.51.100.0/24",
+            "reservations": [
+              { "hw-address": "02:00:00:00:00:03", "ip-address": "198.51.100.30", "hostname": "sn-box" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+	KEA_TEST_DISABLED=0
+	stage_kea_reservations
+	[[ -f $RO_DIR/kea-reservations ]]
+	kea_proj=$(cat "$RO_DIR/kea-reservations")
+	for expected in "option enabled '1'" "option cidr '192.0.2.0/24'" "option cidr '198.51.100.0/24'" \
+		"option name 'global-box'" "option mac '02:00:00:00:00:01'" "option ip '192.0.2.10'" \
+		"option name 'lan-box'" "option mac '02:00:00:00:00:02'" "option ip '192.0.2.20'" \
+		"option name 'sn-box'" "option mac '02:00:00:00:00:03'" "option ip '198.51.100.30'" \
+		"option mac '02:00:00:00:00:09'"; do
+		[[ $kea_proj == *"$expected"* ]]
+	done
+	[[ $kea_proj != *must-not-copy* && $kea_proj != *bad* ]]
+
+	# Disabling Kea removes the staged projection cleanly.
+	KEA_TEST_DISABLED=1
+	stage_kea_reservations
+	[[ ! -e $RO_DIR/kea-reservations ]]
+
+	# Symlinked kea-dhcp4.conf is rejected cleanly.
+	KEA_TEST_DISABLED=0
+	ln -sf /etc/passwd "$KEA_CONF_DIR/kea-dhcp4.conf"
+	stage_kea_reservations
+	[[ ! -e $RO_DIR/kea-reservations ]]
+
+	echo 'PASS Kea DHCPv4 reservations projection checks'
+else
+	echo 'SKIP Kea DHCPv4 reservations projection (jshn not in PATH)'
+fi
