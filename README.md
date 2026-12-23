@@ -95,8 +95,8 @@ copy them to `/tmp` on the router:
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation (example for x86_64)
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r12-x86_64.apk \
-  /tmp/luci-app-network-topology-0.1.0-r12.apk \
+apk add --allow-untrusted /tmp/network-topology-0.1.0-r13-x86_64.apk \
+  /tmp/luci-app-network-topology-0.1.0-r13.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup

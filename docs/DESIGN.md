@@ -119,7 +119,7 @@ All collections use deterministic ordering (`BTreeMap` / sorted `Vec`):
   - `bridge_port` (resolved via bridge FDB `AF_BRIDGE` when available)
   - `first_seen`, `last_seen` (UNIX epoch seconds)
   - `sources` (sorted list: `netlink`, `arp`, `dnsmasq`, `odhcpd`, `kea`,
-    `uci_static`)
+    `kea_static`, `uci_static`)
   - `addresses`: sorted list of IP entries associated with this MAC:
     - `ip`, `family`, `segment_id`, `device` (Linux iface), `neigh_state`
       (`reachable`, `stale`, `delay`, `probe`, `permanent`, `none`),
@@ -127,10 +127,12 @@ All collections use deterministic ordering (`BTreeMap` / sorted `Vec`):
       (`Option<bool>`)
 - **`findings`**: Actionable discrepancies derived deterministically from the
   merged model:
-  - `static_mismatch_mac`: A UCI `config host` binds IP `X` to MAC `A`, but an
-    active neighbor/ARP reply on `X` reports MAC `B != A`.
-  - `static_mismatch_ip`: A UCI `config host` binds MAC `A` to IP `X`, and MAC
-    `A` is active on a different IP `Y != X` (and not on `X`).
+  - `static_mismatch_mac`: A static DHCP reservation (UCI `config host` or
+    projected Kea DHCPv4 reservation) binds IP `X` to MAC `A`, but an active
+    neighbor/ARP reply on `X` reports MAC `B != A`.
+  - `static_mismatch_ip`: A static DHCP reservation (UCI `config host` or
+    projected Kea DHCPv4 reservation) binds MAC `A` to IP `X`, and MAC `A` is
+    active on a different IP `Y != X` (and not on `X`).
   - `silent_icmp`: Device answered ARP / is `REACHABLE` in neighbor table, and
     an ICMP check was performed without reply (`ping_ok == Some(false)`).
   - `unnamed`: Active device has neither `alias` nor `hostname`.

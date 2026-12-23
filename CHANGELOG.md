@@ -2,6 +2,18 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r13] - 2026-12-23
+
+### Kea DHCPv4 Static Reservations, Active DHCP Backend Selection, and Clearer Findings UI
+- **Secret-free Kea DHCPv4 reservations projection (`network-topology.init`, `tests/lab/projection.sh`)**:
+  - Added read-only projection of `/etc/kea/kea-dhcp4.conf` (`Dhcp4.reservations[]`, `subnet4[]`, `shared-networks[].subnet4[]`, with comment-stripping fallback for hand-edited configs) into `/tmp/network-topology-ro/kea-reservations` (`0640 root:ntopo`) when Kea DHCPv4 is enabled, strictly allowlisting subnet CIDRs and `hw-address`/`ip-address`/`hostname` while never exposing `/etc/kea` or secrets.
+  - Added `dhcp/dhcp` pool flag projection (`interface`, `ignore`, `dhcpv4`, `dhcpv6`), an `extra_command` `stage_ro` init action, and a `procd_add_raw_trigger "kea.service"` hook (plus UCI `kea` reload trigger) so edits applied in `luci-app-kea` or synced by `kea-pair` refresh `/tmp/network-topology-ro/kea-reservations` in ~1 s and wake `network-topologyd` via `inotify` without restarting the daemon.
+- **Active DHCPv4 backend prioritization in daemon (`uci.rs`, `main.rs`, `daemon.rs`, `model.rs`)**:
+  - Added `--kea-reservations <PATH>`, `parse_kea_reservations_uci`, and `resolve_active_static_hosts`: when Kea DHCPv4 is enabled, static reservations and mismatch checks use Kea for Kea-managed subnets and suppress stale `/etc/config/dhcp` `config host` entries on disabled dnsmasq pools (`dhcpv4='disabled'` / `ignore='1'`), while preserving hybrid routers where dnsmasq still serves another subnet.
+  - Tagged Kea-backed static matches with `kea_static` in `devices[].sources` and `"Kea reservation ..."` in finding `detail`, and re-read staged DHCP/Kea projections on manual `refresh` even during active-scan cooldown.
+- **Clearer `Unexpected MAC` / `Unexpected IP` presentation in LuCI (`overview.js`, `topology.css`, `po/ru`)**:
+  - Replaced the ambiguous `→` arrow in `Findings` with explicit `— expected in static DHCP: …` (RU: `— ожидается в static DHCP: …`) and attached the full `detail` string as a hover tooltip.
+
 ## [0.1.0-r12] - 2026-12-21
 
 ### Private RFC 1918 WAN Gateway Web UI Detection & Links

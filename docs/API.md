@@ -357,10 +357,12 @@ The compact unchanged response is available for both initial request forms.
 
 #### Finding `kind` Values
 
-- `static_mismatch_mac`: A UCI `config host` binds `ip` to `expected_mac`, but
-  `mac` answered on `ip`.
-- `static_mismatch_ip`: A UCI `config host` binds `mac` to `expected_ip`, but
-  `mac` answered on `ip` instead.
+- `static_mismatch_mac`: A static DHCP reservation (UCI `config host` or
+  projected Kea DHCPv4 reservation) binds `ip` to `expected_mac`, but `mac`
+  answered on `ip`.
+- `static_mismatch_ip`: A static DHCP reservation (UCI `config host` or
+  projected Kea DHCPv4 reservation) binds `mac` to `expected_ip`, but `mac`
+  answered on `ip` instead.
 - `silent_icmp`: Device answered ARP (`arp_seen == true`) while an ICMP check
   got no response (`ping_ok == false`).
 - `unnamed`: Active device has empty `alias` and empty `hostname`.
