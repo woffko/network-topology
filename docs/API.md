@@ -210,7 +210,7 @@ The compact unchanged response is available for both initial request forms.
       "bridge_port": "eth1",
       "first_seen": 1797640000,
       "last_seen": 1797650025,
-      "sources": ["arp", "kea", "netlink", "uci_static"],
+      "sources": ["arp", "kea", "kea_static", "netlink"],
       "addresses": [
         {
           "ip": "192.0.2.10",

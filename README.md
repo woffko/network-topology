@@ -4,7 +4,7 @@ Lightweight, privacy-preserving network topology discovery daemon (`network-topo
 and interactive LuCI web interface (`luci-app-network-topology`) for **OpenWrt 25.12.x**,
 with first-class **High Availability (`ha-cluster` / `owsync`)** and **`apcontroller`** integration.
 
-![Network topology Overview (light theme)](docs/screenshots/overview-light.png)
+![Network topology diagram with HA, switches, active traffic flow, and Web UI links](docs/screenshots/diagram-switches-flow.png)
 
 ## What It Does
 
@@ -14,10 +14,12 @@ spawning external commands or a shell:
 
 - **Core passive & gentle active discovery**: Linux `NETLINK_ROUTE` (links,
   bridges, VLANs, bonds, addresses, ARP/NDP neighbors, bridge FDB), `netifd`
-  (`network.interface`), firewall zones, DHCP leases (`dnsmasq`, `odhcpd`, Kea
-  memfile CSV, UCI static hosts), plus a rate-limited IPv4 ARP prober
-  (`AF_PACKET`, default 10 pps/interface, hard cap 50 pps) and optional IPv6
-  link-local probe (`ff02::1`).
+  (`network.interface`), firewall zones, DHCP leases & static reservations
+  (`dnsmasq`, `odhcpd`, Kea memfile CSV, secret-free projected Kea DHCPv4
+  reservations from `/etc/kea/kea-dhcp4.conf`, and UCI `/etc/config/dhcp` static
+  hosts with automatic prioritization of Kea when dnsmasq DHCPv4 is disabled),
+  plus a rate-limited IPv4 ARP prober (`AF_PACKET`, default 10 pps/interface,
+  hard cap 50 pps) and optional IPv6 link-local probe (`ff02::1`).
 - **High Availability (`ha-cluster` + `owsync`)**:
   - Automatically detects `MASTER` / `BACKUP` roles, live cluster health
     (`HEALTHY`), VRRP instances, VIPs, peer reachability, and per-uplink HA
@@ -81,8 +83,11 @@ spawning external commands or a shell:
   ports, WAN nodes, VMs, containers, and multi-NIC interfaces under one
   physical machine — synced across HA via `owsync`), detail inspector, collapsible IP-sorted device
   groups (by segment, physical host, AP, type, or flat list), search & filters, device editor (`set_alias`), batch confirmation (`ack`),
-  discrepancy findings, Settings view, light & dark LuCI themes, responsive
-  mobile layout (`>= 360 px`), and full Russian localization.
+  discrepancy findings (explicit `Unexpected MAC` / `Unexpected IP` messages
+  with `Kea reservation` / `Static host` detail tooltips), Settings view, light
+  & dark LuCI themes, **responsive mobile SVG diagram (`>= 360 px`)** with
+  compact `3×2` KPIs, `−` / `Fit` / `+` zoom controls, two-finger pinch-to-zoom
+  & internal pan, a `Diagram` / `Cards` switcher, and full Russian localization.
 
 ## Installation from `.apk`
 
@@ -166,6 +171,25 @@ allowlist — never reading or storing SSH usernames, ports, or keyfile paths:
   differ within the same hardware OUI block), and filters the device list below
   to clients associated with that AP.
 
+## Kea DHCPv4 Integration (`kea-dhcp4` & `luci-app-kea`)
+
+When **ISC Kea DHCPv4** (`kea.dhcp4.disabled='0'`) is enabled on OpenWrt:
+
+- `/etc/init.d/network-topology` projects only non-secret subnet CIDRs and
+  static `reservations` (`hw-address`, `ip-address`, `hostname`) from
+  `/etc/kea/kea-dhcp4.conf` into `/tmp/network-topology-ro/kea-reservations`
+  (`0640 root:ntopo`). The daemon never mounts `/etc/kea` or reads API
+  passwords or hook credentials.
+- A `procd` trigger on `kea.service` (emitted by `luci-app-kea` and `kea-pair`
+  after saving/reloading Kea) runs `/etc/init.d/network-topology stage_ro`,
+  refreshing the projection in ~1 s and waking `network-topologyd` via
+  `inotify` **without restarting the daemon**.
+- For Kea-managed subnets and routers where dnsmasq DHCPv4 is disabled
+  (`dhcpv4='disabled'` or `ignore='1'`), static lease badges (`kea_static`) and
+  `Unexpected MAC` / `Unexpected IP` checks automatically use Kea reservations
+  instead of stale `/etc/config/dhcp` `config host` entries (while still
+  supporting hybrid setups where dnsmasq serves another subnet).
+
 ## Configuration
 
 Settings live in `/etc/config/network-topology` (editable directly via UCI or in
@@ -226,9 +250,51 @@ LuCI under **Status -> Network topology -> Settings**):
 
 ## Screenshots
 
-- Light theme (`1280 px`): [overview-light.png](docs/screenshots/overview-light.png)
-- Dark theme (`1280 px`): [overview-dark.png](docs/screenshots/overview-dark.png)
-- Mobile layout (`400 px`): [overview-mobile-400px.png](docs/screenshots/overview-mobile-400px.png)
+### Full LuCI Overview (Desktop, `1280 px` — Light & Dark Themes)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/overview-light.png">
+        <img src="docs/screenshots/overview-light.png" alt="LuCI Overview — Light theme (1280px)" width="100%" />
+      </a>
+      <br /><sub>Light theme (OpenWrt 25.12.6 LuCI)</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/overview-dark.png">
+        <img src="docs/screenshots/overview-dark.png" alt="LuCI Overview — Dark theme (1280px)" width="100%" />
+      </a>
+      <br /><sub>Dark theme (OpenWrt 25.12.6 LuCI)</sub>
+    </td>
+  </tr>
+</table>
+
+### Responsive Mobile View (`390 px` — Scaled SVG Diagram, Zoom/Pan, and Cards Mode)
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/mobile-diagram.png">
+        <img src="docs/screenshots/mobile-diagram.png" alt="Mobile view — Scaled SVG diagram (Fit)" width="100%" />
+      </a>
+      <br /><sub>Scaled SVG diagram (<code>Fit</code>)</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/mobile-zoom.png">
+        <img src="docs/screenshots/mobile-zoom.png" alt="Mobile view — Zoomed SVG diagram (100%)" width="100%" />
+      </a>
+      <br /><sub>Zoom &amp; pan (<code>100%</code> / pinch-zoom)</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/mobile-cards.png">
+        <img src="docs/screenshots/mobile-cards.png" alt="Mobile view — Cards mode" width="100%" />
+      </a>
+      <br /><sub>Compact <code>Cards</code> mode</sub>
+    </td>
+  </tr>
+</table>
+
+- Full-page OpenWrt 25.12.6 mobile capture (`400 px`): [overview-mobile-400px.png](docs/screenshots/overview-mobile-400px.png)
 
 ## Documentation
 
