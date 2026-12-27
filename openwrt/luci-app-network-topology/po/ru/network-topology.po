@@ -930,3 +930,30 @@ msgstr "Открыть веб-интерфейс"
 
 msgid "expected in static DHCP: %s"
 msgstr "ожидается в static DHCP: %s"
+
+msgid "Zoom out"
+msgstr "Уменьшить"
+
+msgid "Fit"
+msgstr "Вписать"
+
+msgid "Reset zoom"
+msgstr "Сбросить масштаб"
+
+msgid "Zoom in"
+msgstr "Увеличить"
+
+msgid "Diagram zoom"
+msgstr "Масштаб диаграммы"
+
+msgid "Diagram"
+msgstr "Диаграмма"
+
+msgid "Cards"
+msgstr "Карточки"
+
+msgid "View mode"
+msgstr "Режим отображения"
+
+msgid "Select any node for details and device filtering."
+msgstr "Выберите любой узел для просмотра деталей и фильтрации устройств."

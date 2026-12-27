@@ -925,3 +925,30 @@ msgstr ""
 
 msgid "expected in static DHCP: %s"
 msgstr ""
+
+msgid "Zoom out"
+msgstr ""
+
+msgid "Fit"
+msgstr ""
+
+msgid "Reset zoom"
+msgstr ""
+
+msgid "Zoom in"
+msgstr ""
+
+msgid "Diagram zoom"
+msgstr ""
+
+msgid "Diagram"
+msgstr ""
+
+msgid "Cards"
+msgstr ""
+
+msgid "View mode"
+msgstr ""
+
+msgid "Select any node for details and device filtering."
+msgstr ""

@@ -136,6 +136,71 @@ body.dark .ntopo-root {
 .nt-graph {
 	overflow-x: auto;
 	overflow-y: visible;
+	-webkit-overflow-scrolling: touch;
+	touch-action: pan-x pan-y;
+}
+
+.nt-graph.nt-zoomed {
+	overflow: auto;
+	max-height: 75vh;
+	border: 1px dashed var(--nt-line);
+	border-radius: 8px;
+	padding: 4px;
+}
+
+.nt-diagram-controls {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-left: auto;
+}
+
+.nt-zoom-bar,
+.nt-mode-toggle {
+	display: inline-flex;
+	align-items: stretch;
+	border: 1px solid var(--nt-line);
+	border-radius: 6px;
+	overflow: hidden;
+	background: var(--nt-bg);
+}
+
+.ntopo-root .nt-zoom-bar .btn,
+.ntopo-root .nt-mode-toggle .btn {
+	border: 0;
+	border-radius: 0;
+	border-right: 1px solid var(--nt-line);
+	background: var(--nt-panel);
+	color: var(--nt-ink);
+	padding: 5px 10px;
+	font-size: 0.84rem;
+	line-height: 1.25;
+	min-height: 32px;
+	min-width: 32px;
+	white-space: nowrap;
+}
+
+.ntopo-root .nt-zoom-bar .btn:last-child,
+.ntopo-root .nt-mode-toggle .btn:last-child {
+	border-right: 0;
+}
+
+.ntopo-root .nt-zoom-bar .btn:disabled {
+	opacity: 0.42;
+	cursor: default;
+}
+
+.ntopo-root .nt-zoom-bar .nt-zoom-label {
+	min-width: 48px;
+	font-weight: 600;
+}
+
+.ntopo-root .nt-mode-toggle .btn[aria-pressed="true"],
+.ntopo-root .nt-zoom-bar .nt-zoom-label[aria-pressed="true"] {
+	background: color-mix(in srgb, var(--nt-accent) 16%, var(--nt-panel));
+	color: var(--nt-accent);
+	font-weight: 600;
 }
 
 .ntopo-root .ntopo-tools :is(.btn, select, input), .ntopo-actions .btn {
@@ -177,6 +242,22 @@ body.dark .ntopo-root {
 .ntopo-svg .nt-lane {
 	font: bold 12.5px sans-serif;
 	fill: var(--nt-mute);
+}
+
+.ntopo-svg-compact .nt-title {
+	font: bold 14.5px sans-serif;
+}
+
+.ntopo-svg-compact .nt-sub {
+	font: 12.5px sans-serif;
+}
+
+.ntopo-svg-compact .nt-lane {
+	font: bold 13px sans-serif;
+}
+
+.ntopo-svg-compact .nt-web-link text {
+	font: bold 11px sans-serif;
 }
 
 @keyframes nt-flow-down {
@@ -333,7 +414,9 @@ body.dark .ntopo-root {
 	align-items: center;
 	text-decoration: none;
 	font-weight: 600;
-	border-color: color-mix(in srgb, var(--nt-accent) 48%, var(--nt-line));
+	border: 1px solid color-mix(in srgb, var(--nt-accent) 48%, var(--nt-line));
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--nt-accent) 10%, var(--nt-panel));
 	color: var(--nt-accent);
 }
 
@@ -382,7 +465,24 @@ body.dark .ntopo-root {
 .nt-arrow-ok { fill: var(--nt-ok); }
 
 .nt-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px; }
-.nt-branches h4 { grid-column: 1 / -1; margin: 12px 0 0; }
+.nt-branches h4 { grid-column: 1 / -1; margin: 10px 0 0; font-size: 0.92rem; color: var(--nt-mute); }
+.nt-branches .nt-branches-inet { grid-column: 1 / -1; }
+.nt-branches-ha-pill {
+	grid-column: 1 / -1;
+	justify-self: start;
+	font-size: 0.78rem;
+	font-weight: 700;
+	padding: 2px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--nt-line);
+	background: var(--nt-bg);
+	color: var(--nt-mute);
+}
+.nt-branches-ha-pill.ok {
+	border-color: var(--nt-ok);
+	background: var(--nt-ok-card);
+	color: var(--nt-ok);
+}
 .nt-branches .nt-node {
 	display: grid;
 	align-content: start;
@@ -420,7 +520,7 @@ body.dark .ntopo-root {
 	margin: 8px 0;
 	overflow-wrap: anywhere;
 }
-.nt-facts dt { font-weight: 600; }
+.nt-facts dt { font-weight: 600; color: var(--nt-mute); }
 .nt-facts dd { margin: 0; }
 .nt-warning:not(:empty) { padding: 8px; margin-bottom: 12px; color: var(--nt-warn); }
 .nt-flat { margin-bottom: 16px; }
@@ -659,7 +759,7 @@ body.dark .ntopo-root {
 }
 
 .ntopo-finding-expected {
-	color: var(--nt-muted);
+	color: var(--nt-mute);
 	font-size: 0.84rem;
 }
 
@@ -968,11 +1068,47 @@ body.dark .ntopo-root {
 }
 
 @media (max-width: 750px) {
-	.ntopo-root button, .ntopo-root select, .ntopo-root input { min-height: 44px; }
-	.ntopo-card { padding: 10px; }
-	.nt-facts { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+	.ntopo-header { gap: 8px; margin-bottom: 10px; }
+	.ntopo-header h2 { font-size: 1.32rem; margin: 0 0 2px; }
+	.ntopo-header-meta { font-size: 0.82rem; margin-top: 2px; }
+	.ntopo-kpis {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 6px;
+		margin-bottom: 10px;
+	}
+	.ntopo-kpi { padding: 7px 8px; }
+	.ntopo-kpi-val { font-size: 1.2rem; }
+	.ntopo-kpi-lbl { font-size: 0.74rem; line-height: 1.2; }
+	.ntopo-card { padding: 10px; margin-bottom: 12px; }
+	.ntopo-root select,
+	.ntopo-root input:not([type="checkbox"]),
+	.ntopo-actions .btn { min-height: 38px; }
+	.ntopo-tools { gap: 6px; margin-bottom: 8px; }
+	.ntopo-tools > .btn { min-height: 36px; padding: 6px 10px; font-size: 0.86rem; }
 	.ntopo-tools select, .ntopo-search { width: 100%; max-width: none; }
-	.ntopo-tools { gap: 6px; }
-	.ntopo-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-	.ntopo-root .ntopo-dev-actions { gap: 8px; }
+	.nt-diagram-tools select { order: -1; }
+	.nt-diagram-tools > .btn { flex: 1 1 auto; }
+	.nt-diagram-controls { width: 100%; margin-left: 0; justify-content: space-between; flex-wrap: nowrap; gap: 4px; }
+	.ntopo-root .nt-zoom-bar .btn,
+	.ntopo-root .nt-mode-toggle .btn { min-height: 34px; padding: 4px 8px; font-size: 0.8rem; min-width: 28px; }
+	.ntopo-root .nt-zoom-bar .nt-zoom-label { min-width: 44px; }
+	.nt-graph.nt-zoomed { max-height: 68vh; }
+	.nt-branches .nt-node { padding: 10px; gap: 3px; font-size: 0.88rem; }
+	.nt-branches .nt-web-btn { min-height: 28px; padding: 3px 10px; font-size: 0.8rem; }
+	.nt-panel { margin-top: 8px; padding-top: 10px; font-size: 0.88rem; }
+	.nt-facts { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 5px 10px; }
+	.ntopo-chips { gap: 5px; }
+	.ntopo-chip { min-height: 32px; padding: 4px 10px; font-size: 0.82rem; }
+	.ntopo-seg { padding: 10px; }
+	.ntopo-dev { padding: 9px 10px; }
+	.ntopo-root .ntopo-dev-actions { gap: 6px; }
+	.ntopo-dev-btn, .ntopo-web-btn { min-height: 34px; padding: 4px 10px; font-size: 0.82rem; }
+	.ntopo-finding-card { padding: 10px; }
+}
+
+@media (max-width: 480px) {
+	.nt-port-row { grid-template-columns: 1fr; gap: 4px; }
+	.nt-link-row { flex-direction: column; align-items: stretch; gap: 4px; }
+	.nt-port-multi { justify-content: flex-start; padding-left: 22px; }
+	.nt-link-list { max-height: 36vh; }
 }

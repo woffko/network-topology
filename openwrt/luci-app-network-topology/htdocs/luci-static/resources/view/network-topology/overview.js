@@ -337,6 +337,23 @@ return view.extend({
 		if (!this.writable) this.ackButton.hidden = true;
 		this.groupsButton = button(_('Physical hosts'), () => this.openGroupsModal());
 		this.expandedHosts = new Set();
+		this.diagramMode = 'diagram';
+		this.diagramZoom = 'fit';
+		this.fitScale = 1;
+		this.zoomOutBtn = button('−', () => this.stepZoom(-1), 'btn nt-zoom-btn');
+		this.zoomOutBtn.setAttribute('aria-label', _('Zoom out'));
+		this.zoomResetBtn = button(_('Fit'), () => this.toggleFitZoom(), 'btn nt-zoom-btn nt-zoom-label');
+		this.zoomResetBtn.setAttribute('aria-label', _('Reset zoom'));
+		this.zoomInBtn = button('+', () => this.stepZoom(1), 'btn nt-zoom-btn');
+		this.zoomInBtn.setAttribute('aria-label', _('Zoom in'));
+		this.zoomBar = E('div', { 'class': 'nt-zoom-bar', role: 'group', 'aria-label': _('Diagram zoom') }, [
+			this.zoomOutBtn, this.zoomResetBtn, this.zoomInBtn
+		]);
+		this.modeDiagramBtn = button(_('Diagram'), () => this.setDiagramMode('diagram'), 'btn nt-mode-btn');
+		this.modeCardsBtn = button(_('Cards'), () => this.setDiagramMode('cards'), 'btn nt-mode-btn');
+		this.modeToggle = E('div', { 'class': 'nt-mode-toggle', role: 'group', 'aria-label': _('View mode') }, [
+			this.modeDiagramBtn, this.modeCardsBtn
+		]);
 		const reset = button(_('All nodes'), () => this.selectNode(null, true));
 		this.rootEl = E('div', { 'class': 'ntopo-root', keydown: ev => {
 			if (ev.key === 'Escape' && !ev.target.matches('input, select, textarea') && !this.dialog)
@@ -346,8 +363,11 @@ return view.extend({
 				E('div', {}, [textEl('h2', {}, _('Network topology')), this.meta]), actions
 			]), this.warning, this.kpis,
 			E('section', { 'class': 'ntopo-card' }, [
-				E('div', { 'class': 'ntopo-tools' }, [reset, this.scope,
-					button(_('Show devices'), () => this.results.focus())]),
+				E('div', { 'class': 'ntopo-tools nt-diagram-tools' }, [
+					reset, this.scope,
+					button(_('Show devices'), () => this.results.focus()),
+					E('div', { 'class': 'nt-diagram-controls' }, [this.zoomBar, this.modeToggle])
+				]),
 				this.diagram, this.panel
 			]),
 			E('section', { 'class': 'ntopo-card' }, [
@@ -374,6 +394,34 @@ return view.extend({
 			}
 		});
 		this.resize.observe(this.diagram);
+		let pinch = null;
+		const touchDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+		this.diagram.addEventListener('touchstart', ev => {
+			if (this.diagramMode !== 'diagram' || ev.touches.length !== 2) return;
+			const rect = this.diagram.getBoundingClientRect();
+			const midX = (ev.touches[0].clientX + ev.touches[1].clientX) / 2 - rect.left;
+			const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2 - rect.top;
+			const startScale = this.diagramZoom === 'fit' ? this.fitScale : Number(this.diagramZoom);
+			pinch = {
+				dist: Math.max(10, touchDist(ev.touches[0], ev.touches[1])),
+				startScale,
+				contentX: (this.diagram.scrollLeft + midX) / startScale,
+				contentY: (this.diagram.scrollTop + midY) / startScale
+			};
+		}, { passive: true });
+		this.diagram.addEventListener('touchmove', ev => {
+			if (!pinch || ev.touches.length !== 2) return;
+			ev.preventDefault();
+			const ratio = touchDist(ev.touches[0], ev.touches[1]) / pinch.dist;
+			const next = Math.max(this.fitScale, Math.min(2.5, pinch.startScale * ratio));
+			const rect = this.diagram.getBoundingClientRect();
+			const midX = (ev.touches[0].clientX + ev.touches[1].clientX) / 2 - rect.left;
+			const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2 - rect.top;
+			this.setDiagramZoom(next <= this.fitScale * 1.03 ? 'fit' : next, pinch.contentX, pinch.contentY, midX, midY);
+		}, { passive: false });
+		this.diagram.addEventListener('touchend', ev => {
+			if (ev.touches.length < 2) pinch = null;
+		}, { passive: true });
 		this.pollFn = () => {
 			if (this.rootEl.isConnected) {
 				this.mounted = true;
@@ -452,8 +500,79 @@ return view.extend({
 	},
 
 	draw: function () {
-		if (this.model && this.width)
-			graph.render(this.diagram, this.model, this.selectedNode, k => this.selectNode(k), this.width);
+		if (!this.model || !this.width) return;
+		const info = graph.render(this.diagram, this.model, this.selectedNode, k => this.selectNode(k), this.width, {
+			viewMode: this.diagramMode,
+			zoom: this.diagramZoom
+		});
+		this.fitScale = info ? info.fitScale : 1;
+		this.syncDiagramControls(info);
+	},
+
+	syncDiagramControls: function (info) {
+		const isDiagram = this.diagramMode === 'diagram';
+		const isNarrow = (this.width || 0) > 0 && this.width < 750;
+		const fitScale = info ? info.fitScale : (this.fitScale || 1);
+		const scale = info ? info.scale : (this.diagramZoom === 'fit' ? fitScale : Number(this.diagramZoom));
+		const zoomed = !!(info ? info.zoomed : (this.diagramZoom !== 'fit' && scale > fitScale * 1.02));
+		this.zoomBar.hidden = !isDiagram;
+		this.modeToggle.hidden = !isNarrow && isDiagram;
+		this.modeDiagramBtn.setAttribute('aria-pressed', String(isDiagram));
+		this.modeCardsBtn.setAttribute('aria-pressed', String(!isDiagram));
+		this.zoomOutBtn.disabled = !zoomed;
+		this.zoomInBtn.disabled = scale >= 2.48;
+		this.zoomResetBtn.textContent = zoomed ? Math.round(scale * 100) + '%' : _('Fit');
+		this.zoomResetBtn.setAttribute('aria-pressed', String(zoomed));
+	},
+
+	setDiagramMode: function (mode) {
+		if (this.diagramMode === mode) return;
+		this.diagramMode = mode;
+		this.draw();
+		this.showSelection();
+	},
+
+	setDiagramZoom: function (nextZoom, anchorX, anchorY, viewX, viewY) {
+		const prevScale = this.diagramZoom === 'fit' ? this.fitScale : Number(this.diagramZoom);
+		const cx = anchorX != null ? anchorX : (this.diagram.scrollLeft + this.diagram.clientWidth / 2) / Math.max(0.1, prevScale);
+		const cy = anchorY != null ? anchorY : (this.diagram.scrollTop + this.diagram.clientHeight / 2) / Math.max(0.1, prevScale);
+		const vx = viewX != null ? viewX : this.diagram.clientWidth / 2;
+		const vy = viewY != null ? viewY : this.diagram.clientHeight / 2;
+		this.diagramZoom = nextZoom;
+		const info = graph.applyZoom(this.diagram, this.diagramZoom, this.width);
+		this.fitScale = info.fitScale;
+		if (!info.zoomed) {
+			this.diagramZoom = 'fit';
+			this.diagram.scrollLeft = 0;
+		} else {
+			this.diagram.scrollLeft = Math.max(0, Math.round(cx * info.scale - vx));
+			this.diagram.scrollTop = Math.max(0, Math.round(cy * info.scale - vy));
+		}
+		this.syncDiagramControls(info);
+	},
+
+	stepZoom: function (dir) {
+		const fit = this.fitScale || 1;
+		const cur = this.diagramZoom === 'fit' ? fit : Number(this.diagramZoom);
+		const stops = [fit, 0.85, 1.0, 1.35, 1.75, 2.2].filter((v, i) => i === 0 || v > fit * 1.08);
+		let next = fit;
+		if (dir > 0) {
+			next = stops.find(s => s > cur * 1.04) || stops[stops.length - 1];
+		} else {
+			const prevs = stops.filter(s => s < cur * 0.96);
+			next = prevs.length ? prevs[prevs.length - 1] : fit;
+		}
+		this.setDiagramZoom(next <= fit * 1.02 ? 'fit' : next);
+	},
+
+	toggleFitZoom: function () {
+		if (this.diagramZoom !== 'fit') {
+			this.setDiagramZoom('fit');
+		} else if (this.fitScale < 0.96) {
+			this.setDiagramZoom(1.0);
+		} else {
+			this.setDiagramZoom(1.35);
+		}
 	},
 
 	selectNode: function (key, absolute) {
@@ -479,7 +598,9 @@ return view.extend({
 			]), details.nodeInfo(n, formatAge));
 			if (buttonFocused) this.panel.querySelector('button').focus({ preventScroll: true });
 		} else {
-			this.panel.replaceChildren(textEl('span', {}, _('Solid blue arrows show the active HA traffic path; green lines show online uplinks; dashed lines show standby, offline, or inferred paths. Select any node for details and device filtering.')));
+			this.panel.replaceChildren(textEl('span', {}, this.diagramMode === 'cards'
+				? _('Select any node for details and device filtering.')
+				: _('Solid blue arrows show the active HA traffic path; green lines show online uplinks; dashed lines show standby, offline, or inferred paths. Select any node for details and device filtering.')));
 		}
 		this.updateList();
 	},

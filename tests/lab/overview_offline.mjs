@@ -381,8 +381,13 @@ try {
 	assert.deepEqual(await page.evaluate(()=>batches),[256,244]);
 	for (const width of [360,390,400,768,1280]) {
 		await page.setViewportSize({width,height:820});
-		await page.waitForFunction(w=>app.width === app.diagram.clientWidth && !!app.diagram.querySelector(w <= 768 ? '.nt-branches' : 'svg'),width);
-		assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+		await page.waitForFunction(() => app.width === app.diagram.clientWidth && !!app.diagram.querySelector('svg.ntopo-svg'));
+		assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+		const fitCheck = await page.evaluate(() => {
+			const svgEl = app.diagram.querySelector('svg.ntopo-svg');
+			return svgEl.getBoundingClientRect().width <= app.diagram.getBoundingClientRect().width + 1;
+		});
+		assert.equal(fitCheck, true, 'SVG must fit container width at ' + width);
 		assert.equal(await aps.count(),3);
 		await aps.nth(2).click();
 		assert.equal(await rows.count(),10);
@@ -395,6 +400,23 @@ try {
 		assert.equal(await aps.nth(2).getAttribute('aria-pressed'),'true');
 		await aps.nth(2).click();
 	}
+	// Mobile zoom (+ / Fit) and Diagram / Cards toggle keep zero horizontal page overflow.
+	await page.setViewportSize({ width: 390, height: 820 });
+	await page.waitForFunction(() => app.width === app.diagram.clientWidth && !!app.diagram.querySelector('svg.ntopo-svg.ntopo-svg-compact'));
+	await page.getByRole('button', { name: 'Zoom in' }).click();
+	assert.equal(await page.evaluate(() => app.diagram.classList.contains('nt-zoomed')), true);
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+	await page.getByRole('button', { name: 'Reset zoom' }).click();
+	assert.equal(await page.evaluate(() => app.diagram.classList.contains('nt-zoomed')), false);
+	await page.getByRole('button', { name: 'Cards', exact: true }).click();
+	await page.waitForSelector('.nt-branches');
+	assert.equal(await page.locator('.nt-branches .nt-branches-inet').count(), 1);
+	assert.equal(await page.locator('.nt-branches .nt-branches-ha-pill.ok').count(), 1);
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+	await page.getByRole('button', { name: 'Diagram', exact: true }).click();
+	await page.waitForSelector('svg.ntopo-svg.ntopo-svg-compact');
+	await page.setViewportSize({ width: 1280, height: 900 });
+	await page.waitForFunction(() => app.width === app.diagram.clientWidth && !!app.diagram.querySelector('svg.ntopo-svg:not(.ntopo-svg-compact)'));
 	assert.equal(await page.locator('img').count(),0);
 	await page.evaluate(async src => {
 		const uci = {
@@ -451,7 +473,7 @@ try {
 		await page.setViewportSize({width,height:890});
 		await page.emulateMedia({ colorScheme:width===360?'dark':'light' });
 		await page.evaluate(()=>{ document.body.style.background = innerWidth===360 ? '#161b26' : '#f4f6fa'; });
-		await page.waitForFunction(w=>app.width === app.diagram.clientWidth && !!app.diagram.querySelector(w===360 ? '.nt-branches' : 'svg'),width);
+		await page.waitForFunction(() => app.width === app.diagram.clientWidth && !!app.diagram.querySelector('svg.ntopo-svg'));
 		assert.equal(await page.locator('#ntopo-refresh-btn').count(),0);
 		assert.equal(await page.locator('.ntopo-dev .cbi-button-positive').count(),0);
 		assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
@@ -459,17 +481,23 @@ try {
 		assert.equal(await rows.count(),10);
 		assert.equal(await page.getByText('Точки доступа', {exact:true}).count(),1);
 		await page.evaluate(()=> {
-			if (innerWidth > 800) { app.diagram.scrollTop = 0; window.scrollTo(0,0); }
-			else {
-				const heading = app.diagram.querySelector('[data-type=access_point]').previousElementSibling;
-				heading.scrollIntoView({block:'start'});
-				app.diagram.scrollIntoView({block:'start'});
-				window.scrollBy(0,-12);
-			}
+			app.diagram.scrollTop = 0;
+			window.scrollTo(0, 0);
 			document.activeElement.blur();
 		});
-		if (process.env.NTOPO_SCREENSHOTS)
-			await page.screenshot({path:path.join(process.env.NTOPO_SCREENSHOTS,'overview-'+width+'.png')});
+		if (process.env.NTOPO_SCREENSHOTS) {
+			await page.screenshot({path:path.join(process.env.NTOPO_SCREENSHOTS,'overview-'+width+'.png'), fullPage: width === 360});
+			if (width === 360) {
+				await page.getByRole('button', { name: 'Карточки', exact: true }).click();
+				await page.waitForSelector('.nt-branches');
+				await page.screenshot({path:path.join(process.env.NTOPO_SCREENSHOTS,'overview-360-cards.png')});
+				await page.getByRole('button', { name: 'Диаграмма', exact: true }).click();
+				await page.waitForSelector('svg.ntopo-svg');
+				await page.getByRole('button', { name: 'Увеличить' }).click();
+				await page.screenshot({path:path.join(process.env.NTOPO_SCREENSHOTS,'overview-360-zoomed.png')});
+				await page.getByRole('button', { name: 'Сбросить масштаб' }).click();
+			}
+		}
 		await aps.nth(2).click();
 	}
 	assert.deepEqual(await page.evaluate(()=>writes),[]);

@@ -37,7 +37,7 @@ function safeField(field) {
 
 function renderSettings(sid) {
 	return this.renderOptions(null, sid).then(nodes => {
-		const box = E('div'), menu = E('div', { 'class': 'cbi-section' });
+		const box = E('div'), menu = E('div', { 'class': 'cbi-section', style: 'display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px' });
 		const panes = [E('div'), E('div')];
 		for (const node of Array.from(nodes.children))
 			panes[node.dataset.name.startsWith('source_') ? 1 : 0].appendChild(node);

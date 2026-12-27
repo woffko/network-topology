@@ -980,22 +980,82 @@ function chunk(items, maxPerRow) {
 	return rows;
 }
 
-function render(root, model, selected, select, width) {
+function applyZoom(root, zoom, width) {
+	const el = root && root.querySelector('.ntopo-svg');
+	if (!el) return { fitScale: 1, scale: 1, zoomed: false };
+	const svgW = Number(el.dataset.svgW) || 760;
+	const svgH = Number(el.dataset.svgH) || 200;
+	const boxW = Math.max(1, width || root.clientWidth || svgW);
+	const fitScale = Math.min(1, boxW / svgW);
+	if (!zoom || zoom === 'fit' || Number(zoom) <= fitScale * 1.02) {
+		el.style.width = '100%';
+		el.style.height = 'auto';
+		root.classList.remove('nt-zoomed');
+		return { fitScale, scale: fitScale, zoomed: false };
+	}
+	const scale = Math.max(fitScale, Math.min(2.5, Number(zoom)));
+	el.style.width = Math.round(svgW * scale) + 'px';
+	el.style.height = Math.round(svgH * scale) + 'px';
+	root.classList.add('nt-zoomed');
+	return { fitScale, scale, zoomed: true };
+}
+
+function render(root, model, selected, select, width, opts) {
+	const options = opts || {};
 	const labels = [_('WAN uplinks'), _('Router / HA'), _('Switches'), _('LAN & VPN'), _('AP and LLDP')];
+	const scrollLeft = root.scrollLeft;
 	const scrollTop = root.scrollTop;
 	const old = root.contains(document.activeElement) && document.activeElement.dataset.ntKey;
-	const mobile = width < 750;
-	const diagram = mobile ? E('div', { 'class': 'nt-branches' }) :
-		svg('svg', { 'class': 'ntopo-svg', role: 'group', 'aria-label': _('Network topology') });
+	const cardsMode = options.viewMode === 'cards';
+	const compact = width < 750;
+	const diagram = cardsMode ? E('div', { 'class': 'nt-branches' }) :
+		svg('svg', {
+			'class': compact ? 'ntopo-svg ntopo-svg-compact' : 'ntopo-svg',
+			role: 'group',
+			'aria-label': _('Network topology')
+		});
 	let restore;
 
-	if (mobile) {
+	if (cardsMode) {
+		if (model.uplinkNodes.length && model.internetKey) {
+			const inet = model.nodes.get(model.internetKey);
+			const inetEl = E('div', { role: 'button', tabindex: 0, 'class': 'nt-node nt-tone-hot nt-branches-inet' });
+			inetEl.setAttribute('data-nt-key', model.internetKey);
+			inetEl.setAttribute('data-type', 'internet');
+			inetEl.setAttribute('data-nt-flow', '1');
+			inetEl.setAttribute('aria-label', _('Internet') + ' — ' + _('Active traffic flow'));
+			inetEl.setAttribute('aria-controls', 'nt-details nt-results');
+			const activeCount = inet && inet.raw && inet.raw.active_uplinks ? inet.raw.active_uplinks.length : 0;
+			const inetTitle = E('strong');
+			inetTitle.textContent = _('Internet');
+			const inetSub = E('span');
+			inetSub.textContent = activeCount > 0
+				? _('Active traffic flow') + ' · ' + inet.raw.active_uplinks.join(', ')
+				: _('Offline');
+			inetEl.append(inetTitle, inetSub);
+			inetEl.addEventListener('click', () => select(model.internetKey));
+			inetEl.addEventListener('keydown', ev => {
+				if (ev.key === 'Enter' || ev.key === ' ') {
+					ev.preventDefault();
+					if (!ev.repeat) select(model.internetKey);
+				}
+			});
+			diagram.appendChild(inetEl);
+			if (old === model.internetKey) restore = inetEl;
+		}
 		model.columns.forEach((column, i) => {
 			const list = i === 1 && model.haSyncNodes.length ? [...column, ...model.haSyncNodes] : column;
 			if (!list.length) return;
 			const h = E('h4');
 			h.textContent = labels[i] + ' · ' + list.length;
 			diagram.appendChild(h);
+			if (i === 1 && model.routerNodes.length >= 2) {
+				const healthy = model.haHealth && model.haHealth.toUpperCase() === 'HEALTHY' &&
+					model.routerNodes[1].raw.online !== false;
+				const badge = E('div', { 'class': 'nt-branches-ha-pill' + (healthy ? ' ok' : '') });
+				badge.textContent = model.haHealth ? 'HA VRRP · ' + model.haHealth : _('HA VRRP / sync');
+				diagram.appendChild(badge);
+			}
 			for (const node of list) {
 				const text = [node.title, ...node.lines];
 				const el = E('div', { role: 'button', tabindex: 0, 'class': 'nt-node nt-tone-' + node.tone });
@@ -1038,16 +1098,18 @@ function render(root, model, selected, select, width) {
 				if (old === node.key) restore = el;
 			}
 		});
+		root.classList.remove('nt-zoomed');
 		root.replaceChildren(diagram);
+		root.scrollLeft = 0;
 		root.scrollTop = scrollTop;
 		root.selected = selected;
 		mark(root, selected);
 		if (restore) restore.focus({ preventScroll: true });
-		return;
+		return { fitScale: 1, scale: 1, zoomed: false };
 	}
 
-	// Desktop SVG: clean top-down vertical HA topology tree
-	// Internet -> WAN Uplinks -> HA Router Pair (MASTER <-> BACKUP) -> LAN & VPN -> AP & LLDP.
+	// Responsive SVG: clean top-down vertical HA topology tree (scales smoothly on desktop and mobile)
+	// Internet -> WAN Uplinks -> HA Router Pair (MASTER <-> BACKUP) -> Switches -> LAN & VPN -> AP & LLDP.
 	const defs = svg('defs', {});
 	for (const [id, cls] of [['nt-arrow-active', 'nt-arrow-active'], ['nt-arrow-ok', 'nt-arrow-ok']]) {
 		const m = svg('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
@@ -1063,23 +1125,25 @@ function render(root, model, selected, select, width) {
 	diagram.appendChild(flowLayer);
 	diagram.appendChild(boxes);
 
-	const svgW = Math.max(760, width);
-	const padX = 18;
+	const svgW = compact ? 640 : Math.max(760, width);
+	const padX = compact ? 12 : 18;
 	const innerW = svgW - padX * 2;
 	const ctx = document.createElement('canvas').getContext('2d');
-	const tierGapY = 54;
-	const rowGapY = 18;
-	const cardGapX = 16;
+	const tierGapY = compact ? 44 : 54;
+	const rowGapY = compact ? 14 : 18;
+	const cardGapX = compact ? 12 : 16;
 	const hasSyncSeg = model.routerNodes.length >= 2 && model.haSyncNodes.length > 0;
-	const routerGapX = hasSyncSeg
-		? (svgW >= 1000 ? 208 : 172)
-		: (svgW >= 1000 ? 168 : 132);
+	const routerGapX = compact
+		? (hasSyncSeg ? 166 : 128)
+		: (hasSyncSeg
+			? (svgW >= 1000 ? 208 : 172)
+			: (svgW >= 1000 ? 168 : 132));
 	let y = 14;
 
 	// Tier -1: Interactive Internet pill at top center (clicking animates active downstream HA traffic flow).
 	let inetPos = null;
 	if (model.uplinkNodes.length) {
-		const inetW = 132, inetH = 38;
+		const inetW = compact ? 140 : 132, inetH = compact ? 40 : 38;
 		const ix = Math.round((svgW - inetW) / 2);
 		const inetG = svg('g', {
 			tabindex: 0,
@@ -1092,8 +1156,8 @@ function render(root, model, selected, select, width) {
 		inetG.setAttribute('data-nt-flow', '1');
 		inetG.setAttribute('aria-label', _('Internet') + ' — ' + _('Active traffic flow'));
 		inetG.setAttribute('aria-controls', 'nt-details nt-results');
-		inetG.appendChild(svg('rect', { width: inetW, height: inetH, rx: 19 }));
-		inetG.appendChild(svg('text', { x: inetW / 2, y: 24, 'text-anchor': 'middle', 'class': 'nt-title' }, _('Internet')));
+		inetG.appendChild(svg('rect', { width: inetW, height: inetH, rx: inetH / 2 }));
+		inetG.appendChild(svg('text', { x: inetW / 2, y: Math.round(inetH / 2 + 5), 'text-anchor': 'middle', 'class': 'nt-title' }, _('Internet')));
 		inetG.addEventListener('click', () => select(model.internetKey));
 		inetG.addEventListener('keydown', ev => {
 			if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1104,25 +1168,29 @@ function render(root, model, selected, select, width) {
 		boxes.appendChild(inetG);
 		if (old === model.internetKey) restore = inetG;
 		inetPos = { xMid: ix + inetW / 2, yBot: y + inetH };
-		y += inetH + 42;
+		y += inetH + (compact ? 36 : 42);
 	}
 
-	const maxCols = svgW >= 1120 ? 4 : (svgW >= 880 ? 3 : 2);
+	const maxCols = compact ? 2 : (svgW >= 1120 ? 4 : (svgW >= 880 ? 3 : 2));
+	const titleFont = compact ? 'bold 14.5px sans-serif' : 'bold 13.5px sans-serif';
+	const subFont = compact ? '12.5px sans-serif' : '12px sans-serif';
+	const titleStep = compact ? 20 : 19;
+	const subStep = compact ? 17 : 16;
 
 	function measureCard(node, cardW) {
 		const pad = cardW < 168 ? 9 : 12;
 		const text = [node.title, ...node.lines];
 		const wrapped = [];
-		let dy = 21;
+		let dy = compact ? 22 : 21;
 		text.forEach((line, j) => {
-			ctx.font = j ? '12px sans-serif' : 'bold 13.5px sans-serif';
+			ctx.font = j ? subFont : titleFont;
 			for (const part of wrap(ctx, line, cardW - pad * 2)) {
 				wrapped.push({ part, y: dy, title: j === 0 });
-				dy += j ? 16 : 19;
+				dy += j ? subStep : titleStep;
 			}
 		});
 		if (node.webLinks && node.webLinks.length)
-			dy += 22;
+			dy += compact ? 24 : 22;
 		node._pad = pad;
 		node._wrapped = wrapped;
 		node._h = Math.max(52, dy);
@@ -1145,10 +1213,11 @@ function render(root, model, selected, select, width) {
 
 		if (node.webLinks && node.webLinks.length) {
 			let lx = tx;
-			const ly = cardH - 25;
+			const pillH = compact ? 20 : 18;
+			const ly = cardH - (pillH + 7);
 			for (const wl of node.webLinks) {
 				const lbl = wl.label + ' ↗';
-				ctx.font = 'bold 10.5px sans-serif';
+				ctx.font = compact ? 'bold 11px sans-serif' : 'bold 10.5px sans-serif';
 				const bw = Math.ceil(ctx.measureText(lbl).width) + 14;
 				if (lx + bw > cardW - tx + 2) break;
 				const a = svg('a', {
@@ -1158,8 +1227,8 @@ function render(root, model, selected, select, width) {
 					'class': 'nt-web-link',
 					'aria-label': _('Open web interface') + ' (' + wl.url + ')'
 				});
-				a.appendChild(svg('rect', { x: lx, y: ly, width: bw, height: 18, rx: 9 }));
-				a.appendChild(svg('text', { x: lx + bw / 2, y: ly + 12.5, 'text-anchor': 'middle' }, lbl));
+				a.appendChild(svg('rect', { x: lx, y: ly, width: bw, height: pillH, rx: pillH / 2 }));
+				a.appendChild(svg('text', { x: lx + bw / 2, y: ly + (compact ? 14 : 12.5), 'text-anchor': 'middle' }, lbl));
 				a.addEventListener('click', ev => ev.stopPropagation());
 				a.addEventListener('keydown', ev => ev.stopPropagation());
 				el.appendChild(a);
@@ -1198,8 +1267,10 @@ function render(root, model, selected, select, width) {
 		const isSwitchTier = tier === 2;
 		const isLanTier = tier === 3;
 		const gapX = isRouterTier ? routerGapX : (isLanTier && items.length > maxCols ? 10 : cardGapX);
-		const lanMinW = 132;
-		const lanMaxCols = Math.max(maxCols, Math.min(8, Math.floor((innerW + gapX) / (lanMinW + gapX))));
+		const lanMinW = compact ? 148 : 132;
+		const lanMaxCols = compact
+			? 3
+			: Math.max(maxCols, Math.min(8, Math.floor((innerW + gapX) / (lanMinW + gapX))));
 		let rows;
 		if (isRouterTier) {
 			rows = [items];
@@ -1215,14 +1286,16 @@ function render(root, model, selected, select, width) {
 				rows.push(...chunk(byDepth.get(dp), maxCols));
 		} else if (isLanTier) {
 			rows = chunk(items, lanMaxCols);
+		} else if (tier === 4 && compact && items.length === 3) {
+			rows = [items];
 		} else {
 			rows = chunk(items, maxCols);
 		}
 
 		rows.forEach((row, rIdx) => {
 			const count = row.length;
-			const maxCardW = isRouterTier ? 310 : (tier === 0 ? 270 : 280);
-			const minCardW = isLanTier ? lanMinW : 170;
+			const maxCardW = isRouterTier ? (compact ? 250 : 310) : (tier === 0 ? (compact ? 302 : 270) : (compact ? 302 : 280));
+			const minCardW = isLanTier ? lanMinW : (compact ? 150 : 170);
 			const cardW = Math.max(minCardW, Math.min(maxCardW, Math.floor((innerW - gapX * (count - 1)) / count)));
 			const rowW = count * cardW + gapX * (count - 1);
 			const startX = Math.round((svgW - rowW) / 2);
@@ -1278,7 +1351,7 @@ function render(root, model, selected, select, width) {
 
 		let my = left.pos.yMid;
 		if (hasSyncSeg) {
-			const syncW = Math.max(120, Math.min(184, x2 - x1 - 24));
+			const syncW = Math.max(compact ? 128 : 120, Math.min(compact ? 152 : 184, x2 - x1 - (compact ? 14 : 24)));
 			const syncHeights = model.haSyncNodes.map(sn => Math.max(42, measureCard(sn, syncW) - 4));
 			const stackH = syncHeights.reduce((a, b) => a + b, 0) + (syncHeights.length - 1) * 6;
 			const blockH = stackH + 10 + 24;
@@ -1351,12 +1424,16 @@ function render(root, model, selected, select, width) {
 
 	const svgH = Math.max(160, y - tierGapY + 18);
 	diagram.setAttribute('viewBox', '0 0 ' + svgW + ' ' + svgH);
-	diagram.setAttribute('height', svgH);
+	diagram.dataset.svgW = String(svgW);
+	diagram.dataset.svgH = String(svgH);
 	root.replaceChildren(diagram);
+	const zoomInfo = applyZoom(root, options.zoom, width);
+	root.scrollLeft = scrollLeft;
 	root.scrollTop = scrollTop;
 	root.selected = selected;
 	mark(root, selected);
 	if (restore) restore.focus({ preventScroll: true });
+	return zoomInfo;
 }
 
-return baseclass.extend({ build, render, mark });
+return baseclass.extend({ build, render, mark, applyZoom });
