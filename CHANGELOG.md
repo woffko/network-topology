@@ -2,6 +2,15 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.1.0-r14] (LuCI) - 2026-12-27
+
+### Responsive Mobile SVG Diagram, Zoom/Pan, and Mobile View Polish
+- **Scaled SVG topology diagram on mobile viewports (`graph.js`, `overview.js`, `topology.css`, `po/ru`)**:
+  - Replaced the mobile-only fallback that hid the topology SVG below `750 px` with a compact responsive SVG layout (`640 px` coordinate width, bumped typography, 2-column uplinks/switches, side-by-side HA routers with centered sync subnet and `HA VRRP` badge, 3-column LAN/AP rows) scaled cleanly to fit container width (`Fit` mode) with zero horizontal page overflow.
+  - Added compact diagram zoom controls (`−`, `Fit` / `%`, `+`) and two-finger touch pinch-to-zoom + smooth internal pan inside `.nt-graph` (`max-height: 68–75vh` when zoomed, keeping `scrollWidth <= innerWidth`), plus a narrow-screen `Diagram` / `Cards` view switcher (`Cards` mode now also includes the interactive `Internet` summary card and `HA VRRP` badge).
+- **Mobile layout & ergonomics audit fixes (`topology.css`, `settings.js`)**:
+  - Compacted mobile KPIs into a `3×2` grid (`<= 750 px`), organized the diagram toolbar into 3 clean rows, scoped touch heights so filter chips and device card action buttons (`Edit`, `This is mine`, `HTTPS ↗`, `HTTP ↗`) share uniform compact proportions, added explicit button border/fill styling to `.ntopo-web-btn`, stacked switch port rows and modal link rows cleanly below `480 px`, added responsive spacing to `Settings` section tabs, and fixed the `--nt-mute` variable reference on `.ntopo-finding-expected`.
+
 ## [0.1.0-r13] - 2026-12-23
 
 ### Kea DHCPv4 Static Reservations, Active DHCP Backend Selection, and Clearer Findings UI

@@ -183,6 +183,15 @@ Measured with `tests/lab/run_benchmark.py --with-goal2-sources --idle-seconds 30
 | `luci-app-network-topology-0.1.0-r13.apk` | `noarch` (`all`) | — | `38,698 B` | `cce01f9e17d6ce22bb4a962371a12e029fcbfe19c6678ca7399d7934e00d9fe1` | Real QEMU LuCI/Chromium lab: `ok` |
 | `luci-i18n-network-topology-ru-26.357.60594~4d2a7ce.apk` | `noarch` (`all`) | — | `8,515 B` | `fe640f4bdf25fd871f78c331cfa2bcbe1c830245e78f948be1ee6a35662afa51` | Installed + `msgfmt` 307/307 verified |
 
+## Release `0.1.0-r14` LuCI Packages (OpenWrt 25.12.6, Commit `88a72f4`)
+
+*(Daemon unchanged from `0.1.0-r13`.)*
+
+| Package | Target / Arch | Installed Stripped Binary (`sstrip -z`) | `.apk` Size | SHA-256 | Verification |
+|---|---|---:|---:|---|---|
+| `luci-app-network-topology-0.1.0-r14.apk` | `noarch` (`all`) | — | `41,378 B` | `a110d949bfdbd8be4ba73ebe697db6ec2d8f5fd446de18c508fc224df6bef126` | Real QEMU LuCI/Chromium lab (`1280px` & `400px`): `ok` |
+| `luci-i18n-network-topology-ru-26.361.55088~88a72f4.apk` | `noarch` (`all`) | — | `8,686 B` | `88b5584cacb7913293a92f2ab93899a8ed305122f0f26f50ac010d9dcd2b66b5` | Installed + `msgfmt` 316/316 verified |
+
 ## Reproducing the Benchmarks
 
 ```sh
