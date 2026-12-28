@@ -5,15 +5,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=network-topology
-PKG_VERSION:=0.1.0
-PKG_RELEASE:=13
+PKG_VERSION:=0.2.0
+PKG_RELEASE:=1
 
-NTOPO_REPO ?= /home/w0w/network-topology
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=file://$(NTOPO_REPO)
-PKG_SOURCE_VERSION:=4d2a7ce633dc89de7d1c68b611261575199d2a67
-PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION)-$(PKG_SOURCE_VERSION).tar.zst
-PKG_MIRROR_HASH:=7da1c579e6a4ee92beffb1c157d08ea07fee1d89eb1825ff480f083a93224fba
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+PKG_SOURCE_URL:=https://codeload.github.com/woffko/network-topology/tar.gz/v$(PKG_VERSION)?
+PKG_HASH:=skip
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
@@ -25,12 +22,7 @@ PKG_BUILD_PARALLEL:=1
 MAKE_PATH:=crates/network-topologyd
 
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
-
-# Static musl binary without dynamic libubus/libubox linkage; abort on panic
-# and omit unwind tables to stay well within the 2 MiB binary size budget.
-CARGO_RUSTFLAGS += -Ctarget-feature=+crt-static -Crelocation-model=static -Cforce-unwind-tables=no
-CARGO_PKG_VARS += CARGO_PROFILE_RELEASE_PANIC=abort
+include $(if $(wildcard ../../lang/rust/rust-package.mk),../../lang/rust/rust-package.mk,$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk)
 
 define Package/network-topology
   SECTION:=net
@@ -42,12 +34,12 @@ define Package/network-topology
 endef
 
 define Package/network-topology/description
-  Single-threaded static-musl Rust daemon (network-topologyd) that passively
-  collects local network topology from netlink, netifd, firewall zones,
-  DHCP leases (dnsmasq, odhcpd, Kea CSV, UCI static hosts), and optional
-  ha-cluster status, supplemented by a gentle, rate-limited active IPv4 ARP
-  prober and optional link-local IPv6 probe. Exposes topology state over
-  ubus (network-topology) without invoking external programs or a shell.
+  Single-threaded Rust daemon (network-topologyd) that passively collects local
+  network topology from netlink, netifd, firewall zones, DHCP leases and static
+  reservations (dnsmasq, odhcpd, Kea), and optional ha-cluster status,
+  supplemented by a gentle, rate-limited active IPv4 ARP prober and optional
+  link-local IPv6 probe. Exposes topology state over ubus (network-topology)
+  without invoking external programs or a shell.
 endef
 
 define Package/network-topology/conffiles
@@ -71,18 +63,8 @@ endef
 
 define Package/network-topology/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] && exit 0
-killall -HUP ubusd >/dev/null 2>&1 || true
-if [ -x /etc/init.d/network-topology ] && /etc/init.d/network-topology running >/dev/null 2>&1; then
-	/etc/init.d/network-topology restart >/dev/null 2>&1 || true
-fi
-exit 0
-endef
-
-define Package/network-topology/prerm
-#!/bin/sh
-if [ -z "$${IPKG_INSTROOT}" ] && [ -x /etc/init.d/network-topology ]; then
-	/etc/init.d/network-topology stop >/dev/null 2>&1 || true
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	killall -HUP ubusd >/dev/null 2>&1 || true
 fi
 exit 0
 endef
