@@ -10,7 +10,7 @@ PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/woffko/network-topology/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=skip
+PKG_HASH:=b444b5d9c442248b19e98f1313e0d1e3bd2c611d6d869752aa3a30ff4de747f1
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only

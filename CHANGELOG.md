@@ -2,6 +2,21 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### OpenWrt Packaging Standards Alignment
+- **Public GitHub release tarball source (`openwrt/network-topology/Makefile`)**:
+  - Replaced the local `NTOPO_REPO` / `file://` git override with the official OpenWrt release archive convention (`PKG_SOURCE_URL:=https://codeload.github.com/woffko/network-topology/tar.gz/v$(PKG_VERSION)?`, `PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz`, pinned `PKG_HASH`).
+  - Bumped upstream crate & package version to `0.2.0` (`PKG_RELEASE:=1`) following OpenWrt's `PKG_VERSION` / `PKG_RELEASE` policy.
+- **Standard OpenWrt dynamic musl Rust build (`openwrt/network-topology/Makefile`)**:
+  - Removed custom `+crt-static` and `CARGO_PROFILE_RELEASE_PANIC=abort` overrides so OpenWrt's `rust-values.mk` defaults (`-Ctarget-feature=-crt-static`, `opt-level=z`, `lto=true`, `codegen-units=1`) apply cleanly; verified inside `ujail` (`libgcc_s.so.1`, `libc.so`) across all three architectures (`x86_64` `1.52 MiB`, `aarch64_cortex-a53` `1.32 MiB`, `mipsel_24kc` `1.94 MiB`).
+- **Clean `postinst`, `test.sh`, and portable `include` (`openwrt/network-topology/`)**:
+  - Removed redundant `prerm` (handled automatically by OpenWrt's `default_prerm`) and trimmed `postinst` to only signal `killall -HUP ubusd` so `ubusd` reloads `/usr/share/acl.d/network-topology.json`.
+  - Added `openwrt/network-topology/test.sh` for OpenWrt CI runtime checks (`network-topologyd --version` + `--self-test`).
+  - Updated `rust-package.mk` / `luci.mk` includes to prefer relative `../../` paths (for official feeds) with automatic fallback to `$(TOPDIR)/feeds/...` (for standalone feeds).
+- **LuCI package metadata & auto-versioning (`openwrt/luci-app-network-topology/Makefile`)**:
+  - Switched to `LUCI_MAINTAINER`, added `LUCI_URL` and `LUCI_DESCRIPTION`, dropped redundant `LUCI_PKGARCH:=all`, and removed manual `PKG_VERSION` / `PKG_RELEASE` so `luci.mk` auto-versions `luci-app-network-topology` and `luci-i18n-network-topology-ru` consistently from git history.
+
 ## [0.1.0-r14] (LuCI) - 2026-12-27
 
 ### Responsive Mobile SVG Diagram, Zoom/Pan, and Mobile View Polish

@@ -8,7 +8,7 @@ with first-class **High Availability (`ha-cluster` / `owsync`)** and **`apcontro
 
 ## What It Does
 
-`network-topologyd` is a single-threaded, static-musl Rust daemon (`~1.0–1.4 MiB`,
+`network-topologyd` is a single-threaded Rust daemon (`~1.3–1.9 MiB`,
 `~3 MiB` RSS at 500+ devices) that maps local networks on OpenWrt routers without
 spawning external commands or a shell:
 
@@ -100,8 +100,8 @@ copy them to `/tmp` on the router:
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation (example for x86_64)
-apk add --allow-untrusted /tmp/network-topology-0.1.0-r13-x86_64.apk \
-  /tmp/luci-app-network-topology-0.1.0-r14.apk \
+apk add --allow-untrusted /tmp/network-topology-0.2.0-r1-x86_64.apk \
+  /tmp/luci-app-network-topology-*.apk \
   /tmp/luci-i18n-network-topology-ru-*.apk
 
 # Optional: install full IEEE OUI vendor database for manufacturer lookup

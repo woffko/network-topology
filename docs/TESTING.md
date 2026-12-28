@@ -131,12 +131,15 @@ python3 tests/lab/run_benchmark.py \
   --report-json logs/benchmark-goal2-fp-on.json
 ```
 
-## 5. Multi-Architecture Binary Self-Test (`qemu-user`)
+## 5. Multi-Architecture Binary Self-Test (`qemu-user`) & OpenWrt `test.sh`
 
-Every compiled static-musl binary includes an embedded `--self-test` suite
-verifying all core and Goal 2 parsers directly on the target instruction set:
+Every compiled Rust binary includes an embedded `--self-test` suite verifying
+all core and Goal 2 parsers directly on the target instruction set (passing the
+SDK musl sysroot for OpenWrt's standard dynamically linked musl binaries), and
+`openwrt/network-topology/test.sh` exercises both `--version` and `--self-test`
+for OpenWrt CI:
 
 ```sh
-/home/w0w/build/network-topology-sdk/tools/qemu-aarch64-static /path/to/aarch64/network-topologyd --self-test
-/home/w0w/build/network-topology-sdk/tools/qemu-mipsel-static  /path/to/mipsel/network-topologyd  --self-test
+/home/w0w/build/qemu-user-static/qemu-aarch64-static -L /path/to/aarch64/root-mediatek /path/to/aarch64/network-topologyd --self-test
+/home/w0w/build/qemu-user-static/qemu-mipsel-static  -L /path/to/mipsel/root-ramips   /path/to/mipsel/network-topologyd  --self-test
 ```

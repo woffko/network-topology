@@ -417,11 +417,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run LuCI, XSS, and Chromium screenshot tests")
     parser.add_argument(
         "--daemon-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r13.apk",
+        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.2.0-r1.apk",
     )
     parser.add_argument(
         "--luci-apk",
-        default="/home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r14.apk",
+        help="LuCI package APK (auto-detected beside --daemon-apk when unique)",
     )
     parser.add_argument("--i18n-apk", help="Russian language package from the same LuCI build")
     parser.add_argument(
@@ -433,6 +433,11 @@ def main() -> int:
         default="/home/w0w/network-topology/logs/luci-test-report.json",
     )
     args = parser.parse_args()
+    if not args.luci_apk:
+        luci_pkgs = glob.glob(os.path.join(os.path.dirname(args.daemon_apk), "luci-app-network-topology-*.apk"))
+        if len(luci_pkgs) != 1:
+            parser.error("Pass --luci-apk for the matching LuCI build")
+        args.luci_apk = luci_pkgs[0]
     if not args.i18n_apk:
         packages = glob.glob(os.path.join(os.path.dirname(args.luci_apk), "luci-i18n-network-topology-ru-*.apk"))
         if len(packages) != 1:
