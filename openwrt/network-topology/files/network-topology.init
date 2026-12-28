@@ -359,7 +359,7 @@ start_service() {
 	procd_add_jail_mount_rw "$STATE_DIR" "$CFG_DIR" "$CFG_FILE" "$HA_STATE_FILE" "$HA_PEER_FILE"
 	procd_set_param capabilities "$CAPS"
 	procd_set_param no_new_privs 1
-	procd_set_param file /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster /etc/config/network
+	procd_set_param file "$PROG" "$CAPS" /etc/config/firewall /etc/config/dhcp /etc/config/ha-cluster /etc/config/network
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 0
 	procd_set_param stderr 1
