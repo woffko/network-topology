@@ -62,7 +62,7 @@ Returns lightweight daemon health, version, HA role, and active scan status.
 | `segment_count` | `u32` | Number of discovered L2/L3 segments. |
 | `finding_count` | `u32` | Number of active findings. |
 | `ha_state_sync` | `bool` | Whether HA inventory sync is enabled in UCI (`ha_state_sync`). |
-| `ha_state_sync_active` | `bool` | `true` when `ha_state_sync` is enabled and `ha-cluster` is present. |
+| `ha_state_sync_active` | `bool` | `true` when `ha_state_sync` is enabled and [ha-cluster](https://github.com/woffko/openwrt-ha-feed) is present. The status call requires [luci-app-ha-cluster](https://github.com/woffko/openwrt-ha-feed/blob/master/luci-app-ha-cluster/README.md). |
 | `ha_state_sync_interval` | `u64` | Minimum interval in seconds (`300..86400`) between `MASTER` exports. |
 | `ha_state_last_export` | `u64 \| null` | UNIX epoch seconds of the last `MASTER` export to `/etc/config/network-topology_state`. |
 | `ha_state_peer_devices` | `u32` | Number of LAN devices loaded from `/etc/config/network-topology_state`. |
@@ -323,12 +323,13 @@ The compact unchanged response is available for both initial request forms.
 
 - `kind` contains the user's choice. Use `inferred_kind` only when `kind` is
   empty. The inference may remain visible as a suggestion. `kind_source` is
-  `manual`, `apcontroller`, `lldp`, `fingerprint`, `dhcp` or `oui`. Only automatic
+  `manual`, [`apcontroller`](https://github.com/woffko/apcontroller), `lldp`, `fingerprint`, `dhcp` or `oui`. Only automatic
   results have `kind_confidence` (`high`, `medium`, `low`). These are qualitative
   hints. Classifying a device never writes UCI.
 - `vendor_source` is `apcontroller`, `lldp`, `fingerprint`, `oui` or
   `oui_builtin`. OUI matching is disabled for locally administered addresses.
 - `channels_6g` is optional. AP client counts use distinct station MACs.
+  Online status for remote APs requires the apcontroller fork.
   A device has one current association. During roaming, reported AP counts
   may exceed the number of devices linked to that AP.
 - A peer's HA role is inferred (`backup` / `master`) only in a 2-node cluster
@@ -347,8 +348,9 @@ The compact unchanged response is available for both initial request forms.
   `peer_mwan3_status`, `peer_metric`, `peer_device`, `peer_gateway_v4`,
   `peer_gateway_v6`, `peer_cidrs`) so `BACKUP` can display active `MASTER`-only
   WAN uplinks accurately.
-- WireGuard `public_key_prefix` stays empty for compatibility. With
-  `runtime_available: false`, the peer list comes from configuration.
+- WireGuard `public_key_prefix` stays empty for compatibility. The example above shows
+  runtime fields for a privileged environment. The packaged daemon lacks
+  `CAP_NET_ADMIN`. With `runtime_available: false`, the peer list comes from configuration.
   Handshakes, byte counters and peer activity are unavailable.
 - The daemon batches topology changes for 250 ms with a 1 s maximum timer
   window. Transitions between resolved dynamic neighbor states update the
@@ -372,8 +374,10 @@ The compact unchanged response is available for both initial request forms.
 
 ### 1.3 `refresh`
 
-Triggers an immediate active probe cycle subject to safety gates (cooldown,
-`enabled`, HA role, and system load).
+Rereads DHCP and Kea lease data and staged reservations, then requests
+an active scan subject to cooldown, `enabled`, HA role and system load.
+After editing the Kea configuration by hand, run
+`/etc/init.d/network-topology stage_ro` first to update the staged files.
 
 - **Request:** `{}` (no arguments)
 - **Responses:**
@@ -410,8 +414,8 @@ Possible `reason` values:
 ### 1.4 `set_alias`
 
 Assigns or clears a user-defined display name, device kind, and optional manual
-switch topology links / port settings for a MAC address, persisting the change
-atomically to `/etc/config/network-topology`.
+switch topology links / port settings for a MAC address, saving the change
+to `/etc/config/network-topology`.
 Any omitted optional parameter preserves its previous value. An explicit empty
 string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding field.
 
@@ -474,7 +478,7 @@ string (`""`) or empty array (`[]`) / `0` / `false` clears the corresponding fie
 ### 1.5 `ack`
 
 Marks one or more MAC addresses as known (`known = true`), clearing
-`new_device` findings, and persists atomically to
+`new_device` findings, and saves the change to
 `/etc/config/network-topology`.
 
 - **Request:**
@@ -504,9 +508,10 @@ Marks one or more MAC addresses as known (`known = true`), clearing
 
 ### 1.6 `sync_state`
 
-Triggers an on-demand bidirectional HA state export/reload for `ha-cluster` /
-`owsync` replication (bypassing the minimum export interval while keeping strict
-single-writer-per-file ownership):
+Requests a local export and reload for
+[owsync](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#sync-groups-config-sync_group-name)
+replication outside the normal interval. Immediate application on receipt
+requires the fork. See [pair setup](../README.md#two-routers).
 - On `MASTER`: exports discovered LAN inventory, `MASTER` node metadata, and
   WAN uplink snapshots to `/etc/config/network-topology_state`, and reloads
   `/etc/config/network-topology_peer`.
@@ -655,9 +660,12 @@ config device 'd_020000000010'
 | `ha_state_sync` | bool (`0`/`1`) | `1` | Automatically export LAN inventory & node/uplink metadata from `MASTER` to `/etc/config/network-topology_state` and `BACKUP` node/uplink metadata to `/etc/config/network-topology_peer`, merging symmetrically on both nodes when `ha-cluster` is active (inactive on standalone routers). |
 | `ha_state_sync_interval` | integer (sec) | `1800` | Minimum interval between `MASTER` exports when meaningful inventory changes occur (`300..=86400` s; `0` flash writes when unchanged). |
 
+For the difference between atomic replacement and the locked rewrite used
+in the jail, see [storage permissions](DESIGN.md#os-privilege-model).
+
 ### Device Override Sections (`config device '<section>'`)
 
-Written atomically by `set_alias` and `ack` using section name
+Written by `set_alias` and `ack` using section name
 `d_<12-hex-mac-digits>`:
 
 | Option | Type | Description |
@@ -672,7 +680,7 @@ Written atomically by `set_alias` and `ack` using section name
 
 ### Physical Host Group Sections (`config group '<id>'`)
 
-Written atomically by `set_group`:
+Written by `set_group`:
 
 | Option | Type | Description |
 |---|---|---|
@@ -680,3 +688,10 @@ Written atomically by `set_group`:
 | `kind` | string | Optional device kind from the fixed allowlist. |
 | `primary_mac` | string | Optional canonical MAC of the primary physical host interface. |
 | `member_mac` | list of string | Member unicast MAC addresses belonging to this physical host (`1..=128`). |
+
+## Command line
+
+`network-topologyd --help` lists the options. Use `--version` to print the
+version or `--self-test` to run the built-in parser and wire protocol checks.
+For a manual run, `--foreground` sends logs to standard error instead of
+syslog and `--verbose` enables debug messages.
