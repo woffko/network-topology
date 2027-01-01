@@ -3,7 +3,7 @@
 ## 1. Goals and Constraints
 
 `network-topologyd` collects an accurate, low-overhead live topology model of
-an OpenWrt router (standalone or High-Availability pair) and serves it as JSON
+an OpenWrt router (standalone or paired with [ha-cluster](https://github.com/woffko/openwrt-ha-feed)) and serves it as JSON
 over OpenWrt's `ubus` socket.
 
 Design constraints:
@@ -11,7 +11,8 @@ Design constraints:
 - **Single binary, no async runtime.** One single-threaded `epoll` event loop
   built directly on `libc` primitives (`epoll`, `timerfd`, `signalfd`,
   `inotify`, `AF_NETLINK`, `AF_PACKET`, `AF_UNIX`). No `tokio` or thread pools.
-- **Static musl binary without C ubus linkage.** Implements the OpenWrt `ubus`
+- **Dynamic musl linking since v0.2.0.** The daemon links to `libc.so` and
+  `libgcc_s.so.1`. It implements the OpenWrt `ubus`
   and `blobmsg` binary wire protocol directly in Rust so `libubus`/`libubox`
   soname transitions cannot break the daemon.
 - **Zero external command execution.** The daemon never spawns a shell or runs
@@ -19,10 +20,11 @@ Design constraints:
 - **Event-driven first, gentle active probing second.** Netlink multicast
   notifications, `inotify` file watches, and `ubus` events keep state warm with
   near-zero idle CPU. Active probing is strictly rate-limited and bounded.
-- **Zero background flash writes.** Warm-start snapshots go only to `tmpfs`
-  (`/tmp/network-topology/state.json`), throttled to at most once every 60 s
-  and only on version change. Persistent flash (`/etc/config/network-topology`)
-  is written only in response to explicit user calls (`set_alias`, `ack`).
+- **Storage.** The daemon writes a changed snapshot to
+  `/tmp/network-topology/state.json` at most once per minute. This tmpfs
+  file survives a service restart but disappears at reboot. User edits
+  (`set_alias`, `ack` and `set_group`) persist in `/etc/config/network-topology`.
+  Paired routers also [export changed state](#two-routers) to flash.
 - **Determinism.** Ordered maps/sets (`BTreeMap`/`BTreeSet`) are used for state
   and serialization so identical inputs produce identical output.
 
@@ -57,7 +59,7 @@ The main loop registers non-blocking file descriptors with `epoll_create1`:
    reconnect or timer expiry. Reconnects with capped exponential backoff if
    `ubusd` restarts.
 4. **`inotify` descriptor** — watches parent directories of configured lease
-   files (`/tmp`, `/var/lib/kea`, `/etc/config`) for `IN_CLOSE_WRITE`,
+   files (`/tmp`, `/var/lib/kea`, `/tmp/network-topology-ro`, `/etc/config`) for `IN_CLOSE_WRITE`,
    `IN_MOVED_TO`, `IN_CREATE`, and `IN_DELETE`, filtering events to target
    filenames (`dhcp`, `firewall`, `network-topology`, `ha-cluster`,
    `kea-leases4.csv`, `kea-leases4.csv.2`, and the configured dnsmasq
@@ -85,8 +87,9 @@ All collections use deterministic ordering (`BTreeMap` / sorted `Vec`):
   `standby_backup` / `disabled`), and HA role (`standalone` / `master` /
   `backup` / `unknown`).
 - **`uplinks`**: WAN-zone interfaces from `netifd` (`name`, `device`,
-  `proto`, `up`, `metric`, `v4_gateway`, `v6_gateway`). Public WAN addresses
-  are redacted or marked non-probed; Stage 2 enriches uplinks with `mwan3`.
+  `proto`, `up`, `metric`, `v4_gateway`, `v6_gateway`). The optional
+  [mwan3](https://openwrt.org/docs/guide-user/network/wan/multiwan/mwan3)
+  source adds uplink status at most once per minute.
 - **`nodes`**: Router nodes in the deployment:
   - Local node: hostname (from `/proc/sys/kernel/hostname`), `role`,
     `primary_addresses` per interface, `vips` (addresses from `ha-cluster`
@@ -114,8 +117,7 @@ All collections use deterministic ordering (`BTreeMap` / sorted `Vec`):
   - `hostname` (best hostname across UCI static host, Kea, dnsmasq, odhcpd)
   - `kind` (user-assigned or inferred device class from fixed allowlist)
   - `known` (boolean; set via `ack` or persisted UCI `known='1'`)
-  - `vendor` (`null` in Stage 1; populated from OUI database in Stage 2; always
-    `null` for locally administered MACs)
+  - `vendor` (from the OUI database, `null` for locally administered MACs)
   - `bridge_port` (resolved via bridge FDB `AF_BRIDGE` when available)
   - `first_seen`, `last_seen` (UNIX epoch seconds)
   - `sources` (sorted list: `netlink`, `arp`, `dnsmasq`, `odhcpd`, `kea`,
@@ -143,14 +145,13 @@ All collections use deterministic ordering (`BTreeMap` / sorted `Vec`):
 
 ## 4. Gentle Active Probing and HA Safety
 
-Active probing is designed never to disrupt production LANs or trigger IDS
-false positives (such as NeuroGuard):
+The daemon limits scan traffic. An intrusion detection system can still
+report the probes.
 
-1. **Non-WAN zones only.** Any firewall zone with `option masq '1'` or named
-   `wan` / `wan6` / `wan*` is unconditionally excluded from active probing.
-   Interfaces without a firewall zone default to non-probed unless explicitly
-   mapped to a non-WAN zone. Additional interfaces, zones, or CIDRs can be
-   excluded via UCI `list exclude`.
+1. **LAN scans.** The daemon skips masquerading zones, zones and logical
+   interfaces whose names start with `wan`, and interfaces with no zone.
+   UCI `list exclude` can exclude more interfaces, zones or CIDRs.
+   The [optional gateway check](#host-identification) is separate.
 2. **Prefix size ceiling.** Only IPv4 subnets with prefix length `>= 22`
    (at most 1022 host addresses, `/22` through `/30`) are actively probed.
    Larger prefixes (`/21` and broader) are observed passively only.
@@ -178,9 +179,10 @@ false positives (such as NeuroGuard):
    - Default pacing: `10 pkt/s` per interface, `20 pkt/s` global total, plus
      small per-tick jitter.
    - Hard compile-time & runtime cap: `<= 50 pkt/s` regardless of UCI value.
-   - Fresh neighbor skip: any IPv4 address already `REACHABLE` or `STALE` in
-     the kernel neighbor table and seen more recently than `interval` is
-     skipped.
+   - Skip ARP for `REACHABLE` and `PERMANENT` neighbors updated within
+     `interval`. `STALE` entries remain eligible. The daemon queues an
+     ICMPv4 echo for these fresh neighbors and for ARP responders, at most
+     once per address per cycle. A missed reply can produce `silent_icmp`.
 6. **Aborts and backoffs.**
    - Link-down (`!IFF_UP || !IFF_RUNNING`) on an interface immediately aborts
      pending probes for that interface.
@@ -196,10 +198,85 @@ false positives (such as NeuroGuard):
    eligible non-WAN interface per cycle, using the interface's non-VIP
    link-local address (`fe80::...`).
 
+### Host identification
+
+`fingerprint '1'` enables PTR lookups, SSH banner reads, HTTP requests
+and TLS handshakes for live LAN IPv4 hosts. HTTP and HTTPS checks also
+cover directly connected RFC 1918 gateways on active WAN interfaces.
+This exception excludes public and CGNAT addresses. It respects configured
+exclusions and skips local, peer and virtual addresses. Turning off active
+discovery also stops identification.
+
+The engine caches results for 24 hours, allows two concurrent connections,
+times out after one second and reads at most 4 KiB per probe. It extracts
+the certificate subject's common name without validating the certificate.
+`http_ok` and `https_ok` control links on the corresponding uplink, router,
+switch, access point and device cards.
+
+### Two routers
+
+[Setup](../README.md#two-routers) uses
+[luci-app-ha-cluster](https://github.com/woffko/openwrt-ha-feed/blob/master/luci-app-ha-cluster/README.md)
+for `ubus call ha-cluster status`. Without that status an enabled cluster
+stays passive. The map places a dedicated peer sync subnet above the
+VRRP connector. The fork supplies the [uplink state](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#uplinks-interfaces-that-follow-the-role-advanced-multi-wan-management)
+for links that follow MASTER or a VRRP instance.
+
+[owsync](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#sync-groups-config-sync_group-name)
+copies three files under `/etc/config`. Immediate application of incoming files
+requires the fork. The original feed provides basic status and file
+transfer.
+
+| File | Contents and writer |
+|---|---|
+| `network-topology` | User settings, names, manual types, switch wiring, physical host groups and confirmations (`known='1'`). |
+| `network-topology_state` | MASTER writes LAN inventory, first sightings, vendor and type hints, cached fingerprints and web flags, plus its ports and WAN uplinks. |
+| `network-topology_peer` | BACKUP writes its own ports and WAN uplinks. |
+
+Each router merges the other's snapshot to display both nodes, their addresses,
+VRRP instances, virtual addresses and uplinks. Live neighbor state, ping results,
+WAN neighbors and credentials stay local. Normal automatic exports require
+a change and respect `ha_state_sync_interval` (30 minutes by default).
+Shutdown can bypass the interval. To request an export and reload on either
+node, including before the interval expires, run
+
+```sh
+ubus call network-topology sync_state '{}'
+```
+
+### Access points and DHCP
+
+Type hints use AP data, LLDP, cached banners and titles, DHCP hostnames
+and vendors associated with a single device type. Classification itself sends
+no packets.
+
+The daemon subscribes to local `hostapd` events. Every two minutes at most,
+it reads `ubus call apcontroller status`. The [apcontroller fork](https://github.com/woffko/apcontroller)
+provides the `status` field for online detection. The parser skips disabled
+records, ignores SSH usernames, credentials, ports and key paths, and counts
+unique clients across 2.4, 5 and 6 GHz. If the management IP matches, a factory
+label MAC and a bridge MAC from the same globally administered factory block
+can identify one device. The details show both addresses.
+
+For [Kea](https://www.isc.org/kea/) DHCPv4 the init script reads
+`/etc/kea/kea-dhcp4.conf` when enabled. It writes only subnet CIDRs and
+reservation fields (`hw-address`, `ip-address`, `hostname`) to
+`/tmp/network-topology-ro/kea-reservations` (`0640 root:ntopo`).
+The jail never mounts `/etc/kea`. The daemon also reads Kea memfile CSV leases.
+On Kea subnets and where dnsmasq DHCPv4 is disabled (`dhcpv4='disabled'`
+or `ignore='1'`), Kea reservations take precedence for `kea_static` and
+address mismatch checks. Other subnets can still use dnsmasq.
+
+[luci-app-kea](https://github.com/woffko/luci-app-kea) 0.11.0 or later
+and [kea-pair](https://github.com/woffko/luci-app-kea#one-configuration-for-two-routers)
+emit `kea.service`. After about a second, procd runs
+`/etc/init.d/network-topology stage_ro` and `inotify` alerts the daemon.
+Manual edits need the same command or a service restart.
+
 ## 5. Resource Budget
 
-These limits are hard requirements enforced by architecture and verified in
-`docs/RESOURCES.md`:
+These are design targets. See [measurements by build](RESOURCES.md) for
+the versions and workloads tested.
 
 | Metric | Default | Hard Limit |
 |---|---|---|
@@ -210,7 +287,7 @@ These limits are hard requirements enforced by architecture and verified in
 | Idle CPU usage | ~0% (event/timer wakeups only) | negligible over 1 h |
 | Resident memory (RSS) | — | `<= 10 MiB` at 500 devices (`x86_64`) |
 | Stripped binary size | — | `<= 2 MiB` |
-| Background flash writes | 0 | 0 (UCI writes only on user action) |
+| Background flash writes | None on a standalone router | Paired routers export changes as described above. |
 | `/tmp/network-topology/` usage | — | `<= 1 MiB` |
 | `get {since: current}` response | — | `< 5 ms`, minimal payload |
 
@@ -233,9 +310,11 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
   `shared_secret`/`psk` options, SSH private keys, `/etc/shadow`, or AP
   management keys. Our read-only UCI parser parses only explicitly allowlisted
   option names per config file and ignores all others.
-- **No outbound internet traffic:** No DNS queries to public resolvers, no HTTP
-  calls, no telemetry. Only local LAN ARP / optional link-local `ff02::1`
-  frames on eligible non-WAN interfaces.
+- **Network traffic.** No telemetry, external LuCI assets or cloud calls.
+  LAN discovery can send ARP, ICMPv4 and link-local ICMPv6. Optional
+  [host identification](#host-identification) adds TCP requests, including
+  HTTP and HTTPS on private WAN gateways. The resolver at `127.0.0.1:53`
+  may forward PTR queries outside the LAN.
 
 ### Trust Boundaries & Untrusted Inputs
 
@@ -245,12 +324,12 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
 | DHCP hostnames (dnsmasq, Kea CSV, odhcpd) | Untrusted (LAN clients) | Stripped of control characters (`< 0x20`, `0x7f`), capped at 63 bytes, treated strictly as opaque UTF-8 text (never interpreted by shell or HTML). |
 | Optional `ubus` sources (`hostapd.*`, `apcontroller`, `mwan3`, `lldpd`) | Semi-trusted (local daemons returning LAN-derived strings) | Allowlisted fields only (`apcontroller` `keyfile`, `username`, `authmode`, `usekeyfile` are explicitly ignored), bounded array/map iteration, control chars stripped and lengths capped. |
 | Passive LLDP (`AF_PACKET` `0x88cc`) | Untrusted (L2 neighbors) | Pure receive-only socket, bounds-checked IEEE 802.1AB TLV parser, TTL expiry, max 256 neighbors, sanitized UTF-8 strings. |
-| `WireGuard` (`NETLINK_GENERIC` + staged UCI `network-wg`) | Local kernel + secret-stripped UCI | `stage_ro_wg()` extracts ONLY `description`, `public_key`, and `allowed_ips` from `/etc/config/network`; `private_key`, `preshared_key`, and `endpoint` are never stored or exposed, and raw netlink buffers are zeroed immediately after parsing. `CAP_NET_ADMIN` is NOT granted to `ntopo`; `WG_CMD_GET_DEVICE` gracefully degrades to `NETLINK_ROUTE` + UCI metadata on `EPERM`. |
+| `WireGuard` (`NETLINK_GENERIC` + staged UCI `network-wg`) | Local kernel + secret-stripped UCI | `project_section()` extracts only `description`, `public_key`, and `allowed_ips` from `/etc/config/network`; `private_key`, `preshared_key`, and `endpoint` are never stored or exposed, and raw netlink buffers are zeroed immediately after parsing. `CAP_NET_ADMIN` is NOT granted to `ntopo`; `WG_CMD_GET_DEVICE` falls back to `NETLINK_ROUTE` + UCI metadata on `EPERM`. |
 | OUI database (`/usr/share/arp-scan/ieee-oui.txt`) | Local read-only package file | Bounded 4 MiB streaming lookup caching only queried non-random OUIs (max 2048 entries); locally administered MACs are never mapped to a vendor. |
 | Opt-in fingerprinting (`fingerprint '1'`, OFF by default) | Untrusted (LAN TCP/DNS replies) | Local UDP PTR strictly to `127.0.0.1:53` (compression pointer loop guarded); TCP 22/80/443 bound to primary non-VIP source IP, max 2 concurrent, 1 s timeout, 4 KiB read cap, 24 h cache; port 22 passive read only, port 80 minimal `GET / HTTP/1.0`, port 443 minimal TLS 1.2 `ClientHello` -> leaf cert Subject CN without cert validation. |
 | `ubus` client arguments (`set_alias`, `ack`, `get`) | Semi-trusted (ACL-gated callers) | `mac` strictly parsed as 6 hex octets; `name` max 40 Unicode scalar chars, no control chars, no UCI quote/newline injection; `kind` validated against fixed allowlist; `ack` list capped at 256 MACs; `since` bounded `u64`; inbound invoke args capped at 16 KiB. |
 | `/tmp/network-topology/state.json` | Local tmpfs (owned by `ntopo:ntopo`, dir `0750`) | Loaded with 1 MiB cap; malformed JSON safely ignored (cold start); `O_NOFOLLOW` used on writes to prevent symlink attacks. |
-| `/etc/config/network-topology` | Local UCI config (symlink to `/etc/network-topology/network-topology`) | Atomic write via `O_NOFOLLOW` temp file + `fsync` + `rename` inside `ntopo`-owned `/etc/network-topology/` with sanitized UCI single-quoted escaping. |
+| `/etc/config/network-topology` | Regular UCI file | Sanitized values and a recovery copy for locked writes inside the jail. |
 
 ### OS Privilege Model
 
@@ -263,25 +342,19 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
 - **Filesystem permissions:**
   - `/tmp/network-topology` is created by `/etc/init.d/network-topology` owned
     by `ntopo:ntopo` (`0750`) for the throttled warm-start `state.json`.
-  - `/etc/config/` remains `0755 root:root` and stock OpenWrt UCI configs
-    (`/etc/config/firewall`, `/etc/config/dhcp`, `/etc/config/ha-cluster`)
-    remain `0600 root:root`; `ntopo` never gets write access to `/etc/config/`
-    and never mounts `/etc/config/` inside its jail.
-  - At service start/reload, the init script atomically stages read-only copies
-    of `firewall`, `dhcp`, and a secret-filtered copy of `ha-cluster` (with any
-    `secret`/`password`/`key`/`psk` lines stripped) into
-    `/tmp/network-topology-ro/` (`0750 root:ntopo`, files `0640 root:ntopo`)
-    using temp-file + `chown`/`chmod` + `mv` so inotify never observes partial
-    or unreadable files.
-  - For atomic `set_alias` and `ack` persistence without granting `ntopo` write
-    access to `/etc/config/`, `/etc/network-topology/` is owned by `ntopo:ntopo`
-    (`0750`) and `/etc/config/network-topology` is maintained as a symlink to
-    `/etc/network-topology/network-topology`. The daemon writes via
-    `O_NOFOLLOW` temp file + `fsync` + `rename` inside `/etc/network-topology/`.
-    If an administrator edits settings via `uci commit network-topology` (which
-    replaces the symlink with a regular file as `root`), `service_triggers`
-    invokes `reload_service`, whose `prepare_storage()` moves the updated file
-    into `/etc/network-topology/network-topology` and restores the symlink.
+  - The root-owned `/etc/config` directory is not mounted as a whole. The init
+    script mounts just three regular files there for writing by `ntopo`
+    (`0640 ntopo:ntopo`). They are the files listed under [Two routers](#two-routers).
+    `prepare_storage` migrates the pre-r4 symlink to a regular file.
+  - `stage_ro` re-encodes only allowed UCI fields for firewall zones, DHCP,
+    HA and WireGuard. It also stages Kea reservations. Each finished file
+    replaces its predecessor in `/tmp/network-topology-ro` (`0750 root:ntopo`)
+    after the script sets ownership and mode (`0640 root:ntopo`).
+  - Where atomic replacement is possible the writer uses a temporary file,
+    `fsync` and `rename`. For a bind-mounted file it first saves an atomic
+    backup under `/etc/network-topology` (`0750 ntopo:ntopo`), then locks
+    and rewrites the file in place. At startup the init script can restore
+    an empty file from `config.bak`, `state.bak` or `peer.bak`.
 
 - **ubusd ACL (`/usr/share/acl.d/network-topology.json`):**
   Grants user `ntopo` ONLY:
@@ -300,15 +373,10 @@ Hard in-memory caps protect against memory exhaustion on hostile networks:
   - In OpenWrt 25.12.6, `procd` only applies `/etc/capabilities/*.json` when a
     jail is active; verified `/proc/<pid>/status` shows `Uid=Gid=32768 (ntopo)`,
     `CapPrm=CapEff=CapAmb=0000000000002000` (`CAP_NET_RAW` only), `NoNewPrivs=1`,
-    and `/etc/config/*` absent from the jailed rootfs.
-  - OpenWrt's `procd-seccomp` (`ujail -S <json>`) works by injecting
-    `LD_PRELOAD=/lib/libpreload-seccomp.so` into dynamically linked binaries.
-    Because `network-topologyd` is a static musl binary (no dynamic linker,
-    avoiding `libubus`/`libubox` soname breakage per architecture), `LD_PRELOAD`
-    does not execute and `/proc/<pid>/status` reports `Seccomp: 0`. Therefore
-    the package does not ship a misleading no-op `procd-seccomp` JSON; native
-    in-process `seccomp(SECCOMP_SET_MODE_FILTER)` BPF can be evaluated as an
-    optional Stage 2 hardening enhancement if desired.
+    with only the three individual UCI files mounted for writing.
+  - The package ships no `procd-seccomp` policy. The original `Seccomp: 0`
+    measurement came from a static build that could not load
+    `libpreload-seccomp.so`. Since v0.2.0 the binary is dynamically linked.
 
 ## 7. `unsafe` Policy
 

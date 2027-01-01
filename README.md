@@ -1,102 +1,47 @@
 # network-topology
 
-Lightweight, privacy-preserving network topology discovery daemon (`network-topologyd`)
-and interactive LuCI web interface (`luci-app-network-topology`) for **OpenWrt 25.12.x**,
-with first-class **High Availability (`ha-cluster` / `owsync`)** and **`apcontroller`** integration.
+Open **Status → Network topology → Overview** in LuCI to see which devices
+are on your network, how they connect and which uplink is active. Select an
+access point to see its clients, or a switch to see the ports you've mapped.
 
-![Network topology diagram with HA, switches, active traffic flow, and Web UI links](docs/screenshots/diagram-switches-flow.png)
+One router running **OpenWrt 25.12.x** is enough. A Rust daemon,
+`network-topologyd`, collects the data locally. There's no cloud service or
+telemetry. **Active discovery is on by default.** [See what it sends](#what-the-router-sends)
+before you [install the packages](#installation).
 
-## What It Does
+![The active path through a pair of routers, switches and access points](docs/screenshots/diagram-switches-flow.png)
 
-`network-topologyd` is a single-threaded Rust daemon (`~1.3–1.9 MiB`,
-`~3 MiB` RSS at 500+ devices) that maps local networks on OpenWrt routers without
-spawning external commands or a shell:
+## Read the map
 
-- **Core passive & gentle active discovery**: Linux `NETLINK_ROUTE` (links,
-  bridges, VLANs, bonds, addresses, ARP/NDP neighbors, bridge FDB), `netifd`
-  (`network.interface`), firewall zones, DHCP leases & static reservations
-  (`dnsmasq`, `odhcpd`, Kea memfile CSV, secret-free projected Kea DHCPv4
-  reservations from `/etc/kea/kea-dhcp4.conf`, and UCI `/etc/config/dhcp` static
-  hosts with automatic prioritization of Kea when dnsmasq DHCPv4 is disabled),
-  plus a rate-limited IPv4 ARP prober (`AF_PACKET`, default 10 pps/interface,
-  hard cap 50 pps) and optional IPv6 link-local probe (`ff02::1`).
-- **High Availability (`ha-cluster` + `owsync`)**:
-  - Automatically detects `MASTER` / `BACKUP` roles, live cluster health
-    (`HEALTHY`), VRRP instances, VIPs, peer reachability, and per-uplink HA
-    state (`master` vs `vrrp` tracking) without probing from `BACKUP` or ever
-    probing VIPs or peer addresses.
-  - Visualizes the active HA traffic flow in a top-down topology tree
-    (`Internet -> WAN uplinks -> MASTER <-> BACKUP -> LAN & VPN -> AP & LLDP`),
-    automatically placing a dedicated HA peer-sync subnet directly above the
-    `HA VRRP · HEALTHY` connector between the two routers.
-  - Supports **bidirectional HA inventory and node/uplink synchronization via
-    `ha-cluster`/`owsync`** with strict single-writer-per-file ownership:
-    `/etc/config/network-topology` (settings/aliases/acknowledgements),
-    `/etc/config/network-topology_state` (written **only by `MASTER`**:
-    discovered LAN inventory, `first_seen` history, vendor/type hints, 24 h
-    fingerprints, plus `MASTER` router & WAN uplink status), and
-    `/etc/config/network-topology_peer` (written **only by `BACKUP`**: `BACKUP`
-    router & WAN uplink status). Both `MASTER` and `BACKUP` display full host
-    details, IPs, VIPs, VRRP states, and active `MASTER` WAN uplinks for both
-    nodes with zero split-brain conflicts and zero flash writes on steady
-    networks (default 30 min throttle, inactive on standalone routers).
-- **Remote Access Points (`apcontroller`) & Local Wi-Fi (`hostapd`)**:
-  - Polls `apcontroller` over `ubus` (at most once every 2 min; SSH credentials,
-    usernames, ports, and keyfile paths are strictly excluded) to display every
-    managed OpenWrt AP individually with model, firmware, uptime, 2.4 / 5 / 6 GHz
-    channels, and unique Wi-Fi client counts.
-  - Automatically reconciles OpenWrt `apcontroller-agent`'s factory label MAC
-    (`get_mac_label()`) with multi-port AP management bridge MACs from the same
-    globally administered factory OUI block (such as MediaTek Filogic / GL.iNet
-    boards) when the management IP also matches.
-  - Also supports local `hostapd.*` interfaces over `ubus` with real-time event
-    subscriptions.
-- **Additional optional passive integrations** (auto-enabled when installed,
-  individually toggleable in UCI/LuCI):
-  - Multi-WAN uplink state (`mwan3` over `ubus`, polled at most every 1 min)
-  - WireGuard interfaces, peer descriptions, and allowed IPs (never keys or endpoints)
-  - IEEE 802.1AB LLDP neighbors (passive read-only `AF_PACKET` `0x88cc` listener
-    plus optional `lldpd` `ubus` bridge)
-  - Hardware MAC vendor lookup (`/usr/share/arp-scan/ieee-oui.txt` from
-    `arp-scan-database` plus a compact 4,024-prefix built-in OUI fallback)
-  - Conservative zero-packet device type hints from `apcontroller`, LLDP,
-    fingerprint banners/titles, DHCP hostnames, and single-category OUI vendors
-- **Opt-in host identification & Web UI detection** (`fingerprint '0'` by default):
-  local PTR (`127.0.0.1:53`), SSH banner (port 22), HTTP port 80 (`http_ok`,
-  `<title>`, `Server`), and HTTPS port 443 (`https_ok`, TLS certificate Subject
-  CN) for alive LAN hosts (plus HTTP/HTTPS-only check on private RFC 1918 WAN
-  gateways such as an upstream modem/ISP router — never public IPs or CGNAT),
-  at most once per 24 h, max 2 concurrent connections, 1 s timeout, 4 KiB read
-  cap — surfacing clickable `HTTPS ↗` / `HTTP ↗` links directly on diagram cards
-  (WAN uplinks, routers, switches, APs) and on device tiles below.
-- **Interactive LuCI web UI** (`Status -> Network topology`): client-side SVG
-  top-down topology map with mouse & keyboard (`Enter`/`Space`/`Esc`) node
-  selection, permanent semantic path colors (solid blue = active HA route,
-  green = online links/LANs/APs, dashed = standby/offline/inferred), clickable
-  **`Internet`** pill that highlights and animates live downstream traffic flow
-  (`Internet -> active WANs -> active MASTER -> Switches -> active LANs -> online APs`),
-  manual **Switch** per-port wiring (`5/8/16/32/48` or custom port counts,
-  multiple devices or multi-port physical hosts/routers per port, explicit
-  **"Show only connected devices in diagram view"** per-port breakdown hiding
-  unassigned/free ports, and automatic subnet inference),
-  manual **Physical host** grouping (compact collapsible cards bundling router
-  ports, WAN nodes, VMs, containers, and multi-NIC interfaces under one
-  physical machine — synced across HA via `owsync`), detail inspector, collapsible IP-sorted device
-  groups (by segment, physical host, AP, type, or flat list), search & filters, device editor (`set_alias`), batch confirmation (`ack`),
-  discrepancy findings (explicit `Unexpected MAC` / `Unexpected IP` messages
-  with `Kea reservation` / `Static host` detail tooltips), Settings view, light
-  & dark LuCI themes, **responsive mobile SVG diagram (`>= 360 px`)** with
-  compact `3×2` KPIs, `−` / `Fit` / `+` zoom controls, two-finger pinch-to-zoom
-  & internal pan, a `Diagram` / `Cards` switcher, and full Russian localization.
+The six counters show devices, LAN segments, access points, Wi-Fi clients,
+new devices and findings. Follow the diagram from the internet through
+uplinks, routers and switches to LAN and VPN segments, access points and
+LLDP neighbors.
 
-## Installation from `.apk`
+Select **Internet** to highlight the active path. The animation does not
+measure traffic. Solid blue marks the active path in a
+[high availability (HA) pair](https://github.com/woffko/openwrt-ha-feed).
+Green marks online links. Dashed lines indicate standby, offline or inferred connections.
 
-OpenWrt 25.12 uses `apk`. Download the prebuilt packages from
-[GitHub Releases](https://github.com/woffko/network-topology/releases) (or
-build them with the SDK via [docs/BUILD.md](docs/BUILD.md)): pick the
-architecture-matching daemon package (`x86_64`, `aarch64_cortex-a53`, or
-`mipsel_24kc`) plus the architecture-independent (`noarch`) LuCI packages and
-copy them to `/tmp` on the router:
+Click a node or use Enter or Space to see its details and filter the list
+below. Press Esc to clear the selection. Zoom with **−**, **Fit** and **+**.
+On phones from 360 pixels wide, pinch to zoom, pan or switch between
+**Diagram** and **Cards**. The page supports light and dark themes, English
+and Russian. It also runs in [luci-rs](https://github.com/woffko/luci-rs),
+an alternative web interface for OpenWrt.
+
+## Installation
+
+The [v0.2.0 packages](https://github.com/woffko/network-topology/releases/tag/v0.2.0)
+were built for OpenWrt 25.12.6. The full VM tests ran on `x86_64`. The
+`aarch64_cortex-a53` and `mipsel_24kc` binaries passed self-tests under
+emulation. For other targets, [build with the SDK](docs/BUILD.md).
+
+Copy the daemon package for your architecture, `luci-app-network-topology`
+and the optional Russian translation to `/tmp` on the router. Both LuCI
+packages work on all architectures. This example includes Russian on
+`x86_64`. Check the downloads against `SHA256SUMS.txt` before using
+`--allow-untrusted`.
 
 ```sh
 # Install daemon + LuCI UI + optional Russian translation (example for x86_64)
@@ -107,26 +52,122 @@ apk add --allow-untrusted /tmp/network-topology-0.2.0-r1-x86_64.apk \
 # Optional: install full IEEE OUI vendor database for manufacturer lookup
 apk add arp-scan-database
 
-# Reload ubusd/rpcd ACLs and start the service
-killall -HUP ubusd
+# Reload rpcd ACLs and start the service
 /etc/init.d/rpcd restart
 /etc/init.d/network-topology enable
 /etc/init.d/network-topology start
 ```
 
-Verify from the router shell:
+Open **Status → Network topology → Overview** to see the map. You can also
+check the service and read the first page of devices from the router shell.
 
 ```sh
 ubus call network-topology status
 ubus call network-topology get '{"since":0}'
 ```
 
-## High Availability Setup (`ha-cluster` + `owsync`)
+### Upgrading
 
-When running on an OpenWrt `ha-cluster` pair, `network-topology` automatically
-enables HA inventory synchronization (`ha_state_sync '1'`, default interval
-`1800` s / 30 min). Add a single `sync_group` to `/etc/config/ha-cluster` on
-both routers so `owsync` replicates both configuration and discovered inventory:
+After upgrading to v0.2.0, run `/etc/init.d/network-topology restart`.
+The device history in `/tmp` survives a service restart. Automatic restart on
+package upgrades is on `main` and has not shipped in a release yet.
+
+## Find and label devices
+
+Start with **New**. Open a device, give it a name of up to 40 characters and
+select **This is mine**. **Confirm shown** accepts the visible devices together.
+Others stay marked as new until you confirm them. Read-only LuCI users can
+inspect the network without controls that change it.
+
+Search the list or filter by Online, Wi-Fi, Wired, New, Unnamed, DHCP issues,
+No ICMP reply or Other / link-local. The IP-sorted list can be flat or grouped
+by segment, physical host, access point or type. Expand a finding to check an
+unnamed or new device, a missing ping reply, or an **Unexpected MAC** or
+**Unexpected IP** against the static DHCP entry.
+
+The daemon can recognize 16 device types. It marks these guesses as automatic. You can choose
+among 19 types yourself. It cannot recognize a virtual machine automatically.
+Use **Physical hosts** to group a server with its virtual machines or a router
+with its ports. You can create up to 64 groups of up to 128 MAC addresses each.
+
+### Map switch ports
+
+ARP and bridge tables alone cannot tell you the wiring behind a switch.
+Set the device type to **Switch**, choose 5, 8, 16, 32 or 48 ports, or enter
+a custom count up to 256. Assign devices, physical hosts, router ports,
+access points or another switch. Several devices can share a port and one
+device can use several ports. The map works out which subnets a switch carries from the devices and access points you assign to it. Select **Show only
+connected devices in diagram view** to hide free ports.
+
+## What the router sends
+
+The daemon reads interfaces, bridges, VLANs, bonds, IPv4 and IPv6 neighbors
+and bridge forwarding tables without sending packets. It also reads DHCP
+leases and static entries from dnsmasq, odhcpd, [Kea](https://www.isc.org/kea/)
+and OpenWrt configuration.
+
+**For passive discovery, set `enabled '0'`.** This also turns off host identification.
+
+- Every 30 minutes by default, the daemon scans IPv4 LANs from `/22` through
+  `/30` by ARP. Larger subnets stay passive. The default rate is 10 packets
+  per second per interface and 20 total, with a hard ceiling of 50.
+- It sends at most one IPv4 ping per scan to each ARP responder or fresh
+  neighbor confirmed by the kernel. A device can answer ARP and still appear
+  under **No ICMP reply**. IPv6 discovery sends one echo to `ff02::1` per
+  eligible interface per cycle by default.
+- Scans skip interfaces without a firewall zone, zones with masquerading,
+  and zones or interfaces whose names start with `wan`. Exclude additional
+  zones, interfaces or networks in Settings. Scans wait under high load.
+  The daemon uses a verified primary address. It skips VRRP virtual addresses
+  and HA peer addresses.
+- **Refresh now** requests a scan at most once every five minutes. It rereads
+  DHCP leases and staged Kea reservations even during the cooldown.
+
+### Optional host identification
+
+**Off by default.** Select **Enable host fingerprinting (opt-in)** for reverse
+DNS names, SSH banners, HTTP titles and server headers, and names from TLS
+certificates. The daemon checks live LAN IPv4 hosts at most once every 24
+hours. The local resolver may forward reverse lookups outside the LAN.
+
+**This option also checks ports 80 and 443 on directly connected private
+(RFC 1918) WAN gateways**, such as a modem. It skips public and carrier-grade
+NAT gateways. Detected HTTP and HTTPS links appear on map cards and device
+tiles. A link does not certify the site's identity.
+
+## Works with
+
+Each optional source can be switched off. The map works without them.
+
+| Source | What you see |
+|---|---|
+| Local `hostapd` | The router's Wi-Fi clients, updated from local events. Clients behind unmanaged access points appear as bridge hosts. |
+| [mwan3](https://openwrt.org/docs/guide-user/network/wan/multiwan/mwan3) | Uplink status, polled at most once a minute. |
+| [WireGuard](https://www.wireguard.com/) | Interfaces, peer descriptions and allowed IPs. The packaged daemon lacks `CAP_NET_ADMIN` for handshake times and byte counts. It exposes no keys or peer endpoints. |
+| LLDP | Neighbors from the built-in passive listener or [lldpd](https://lldpd.github.io/). |
+| [arp-scan-database](https://github.com/royhills/arp-scan) | MAC vendors from the full list, with 4,024 built-in prefixes as a fallback. |
+
+### Two routers
+
+For a pair managed by [ha-cluster](https://github.com/woffko/openwrt-ha-feed),
+install [luci-app-ha-cluster](https://github.com/woffko/openwrt-ha-feed/blob/master/luci-app-ha-cluster/README.md)
+on both routers. It provides the `ubus` status call. [Keepalived](https://www.keepalived.org/)
+uses VRRP to move virtual addresses between the active router (MASTER)
+and its standby (BACKUP).
+
+The [original feed](https://github.com/pgaufillet/openwrt-ha-feed) provides
+roles, virtual addresses, peer reachability and health. Use woffko's fork
+for [per-uplink state](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#uplinks-interfaces-that-follow-the-role-advanced-multi-wan-management)
+and for received files to take effect immediately. The map has only been
+tested with the fork.
+
+Only MASTER scans and identifies hosts. BACKUP and routers with an unknown
+role stay passive. This includes missing status and a router that is MASTER
+in one VRRP instance and BACKUP in another.
+
+To copy settings, names, confirmations, switches, groups, device history and
+router status with [owsync](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#sync-groups-config-sync_group-name),
+add this group to `/etc/config/ha-cluster` on both routers.
 
 ```uci
 config sync_group 'network_topology'
@@ -136,64 +177,33 @@ config sync_group 'network_topology'
 	list config_files 'network-topology_peer'
 ```
 
-- `/etc/config/network-topology` carries settings, aliases, manual device types,
-  switch port assignments, physical host groups (`config group`), and confirmed
-  ownership (`known='1'`).
-- `/etc/config/network-topology_state` is a valid UCI file written **only by
-  `MASTER`** carrying discovered LAN inventory, 24 h fingerprints (including
-  HTTP/HTTPS Web UI flags), and `MASTER`'s router ports/WAN uplink snapshot;
-  `BACKUP` merges it automatically via `owsync-changed -> reload_config` for
-  instant failover and full visibility of active `MASTER`-only WAN uplinks.
-- `/etc/config/network-topology_peer` is a compact (~500 B) valid UCI file
-  written **only by `BACKUP`** carrying `BACKUP`'s router ports/WAN uplink
-  snapshot so `MASTER` shows full secondary hostname, IPs, ports, VIPs, VRRP
-  states, and WAN status — with strict single-writer-per-file ownership
-  eliminating sync loops.
-- Live neighbor states (`neigh_state`, `ping_ok`), WAN neighbors, and all
-  secrets are never synced and remain strictly local to each router.
-- Trigger an on-demand sync export/reload on either node anytime with:
+[How the two routers exchange data](docs/DESIGN.md#two-routers) covers
+file ownership, timing and manual sync.
 
-```sh
-ubus call network-topology sync_state '{}'
-```
+### Managed access points
 
-## `apcontroller` Integration
+Use [woffko's apcontroller fork](https://github.com/woffko/apcontroller) for
+online status. The [original](https://github.com/obsy/apcontroller) provides
+model, firmware, channels and clients but no status field, so the map shows
+its access points as offline. The map omits disabled devices.
 
-When `apcontroller` is installed on the router, `network-topologyd` polls
-`ubus call apcontroller status` (at most once per 120 s) with a strict field
-allowlist — never reading or storing SSH usernames, ports, or keyfile paths:
+The daemon asks the controller at most once every two minutes. Select an
+access point for its management IP, uptime, 2.4, 5 and 6 GHz channels, client count
+and uplink segment.
 
-- Every managed AP appears individually in the **AP and LLDP** tier with online
-  status, model, firmware, management IP, 2.4 / 5 / 6 GHz channels, and client
-  counts.
-- Clicking any AP card highlights its uplink segment, opens hardware/radio
-  details (including both factory label MAC and management bridge MAC when they
-  differ within the same hardware OUI block), and filters the device list below
-  to clients associated with that AP.
+### Kea reservations
 
-## Kea DHCPv4 Integration (`kea-dhcp4` & `luci-app-kea`)
+Kea DHCPv4 reservations work without a LuCI add-on. For automatic updates
+about a second after a change, use [luci-app-kea](https://github.com/woffko/luci-app-kea)
+0.11.0 or later. This includes changes from
+[kea-pair](https://github.com/woffko/luci-app-kea#one-configuration-for-two-routers),
+which keeps one configuration on two routers. After manual edits, run
+`/etc/init.d/network-topology stage_ro` to reread Kea, DHCP and firewall
+settings without restarting the daemon.
 
-When **ISC Kea DHCPv4** (`kea.dhcp4.disabled='0'`) is enabled on OpenWrt:
+## Settings
 
-- `/etc/init.d/network-topology` projects only non-secret subnet CIDRs and
-  static `reservations` (`hw-address`, `ip-address`, `hostname`) from
-  `/etc/kea/kea-dhcp4.conf` into `/tmp/network-topology-ro/kea-reservations`
-  (`0640 root:ntopo`). The daemon never mounts `/etc/kea` or reads API
-  passwords or hook credentials.
-- A `procd` trigger on `kea.service` (emitted by `luci-app-kea` and `kea-pair`
-  after saving/reloading Kea) runs `/etc/init.d/network-topology stage_ro`,
-  refreshing the projection in ~1 s and waking `network-topologyd` via
-  `inotify` **without restarting the daemon**.
-- For Kea-managed subnets and routers where dnsmasq DHCPv4 is disabled
-  (`dhcpv4='disabled'` or `ignore='1'`), static lease badges (`kea_static`) and
-  `Unexpected MAC` / `Unexpected IP` checks automatically use Kea reservations
-  instead of stale `/etc/config/dhcp` `config host` entries (while still
-  supporting hybrid setups where dnsmasq serves another subnet).
-
-## Configuration
-
-Settings live in `/etc/config/network-topology` (editable directly via UCI or in
-LuCI under **Status -> Network topology -> Settings**):
+Edit `/etc/config/network-topology` or open **Status → Network topology → Settings**.
 
 | Option | Default | Description |
 |---|---|---|
@@ -214,97 +224,35 @@ LuCI under **Status -> Network topology -> Settings**):
 | `source_lldp` | `1` | Enable passive 802.1AB LLDP / `lldpd` neighbor collection |
 | `source_oui` | `1` | Use external and built-in OUI data |
 
-## Privacy & Safety Guarantees
+## Storage and limits
 
-- **What is polled locally**: only local router kernel state (`netlink`), local
-  `ubus` daemons, local DHCP lease files, and gentle ARP/NDP probes on non-WAN
-  LAN subnets sourced strictly from the router's primary non-VIP address. When
-  opt-in `fingerprint '1'` is enabled, bounded probes (`<= 4 KiB`, `1 s`) go
-  only to alive LAN IPv4 hosts and `127.0.0.1:53`.
-- **What never leaves the router**: no cloud calls, telemetry, or external LuCI
-  resources. Opt-in PTR queries go to the local resolver; its forwarding policy
-  determines whether a lookup leaves the LAN.
-- **What is never stored or exposed**: WAN firewall zones and VRRP VIPs are
-  never probed; WireGuard private keys, preshared keys, and external peer
-  endpoints are never stored or returned; `apcontroller` SSH credentials and
-  keyfile paths and `ha-cluster` secrets are stripped or ignored; `network-topologyd`
-  runs inside `ujail` as unprivileged `ntopo:ntopo` with only `CAP_NET_RAW` and
-  `NoNewPrivs=1`, writing zero bytes to flash on steady networks.
+The daemon runs as `ntopo` inside `ujail` with `NoNewPrivs=1` and only
+`CAP_NET_RAW`. It sees filtered configuration data. It ignores access point
+credentials and key paths. LuCI loads no external resources.
 
-## Limitations
+Settings, names, types, switches and groups survive a reboot or sysupgrade
+with settings preserved. On a single router, rebooting clears the device list
+and first and last sightings in `/tmp`. A synchronized pair keeps an inventory
+copy in `/etc/config/network-topology_state`.
 
-- **Physical switch ports**: managed/unmanaged switch port mappings cannot be
-  inferred automatically from ARP/FDB alone without IEEE 802.1AB **LLDP** (or
-  `lldpd`), but can be configured manually per switch port in LuCI (with
-  multi-port assignments for any device, physical host, AP, or router port, and
-  automatic HA replication via `owsync`).
-- **WireGuard handshake timestamps**: Linux `WG_CMD_GET_DEVICE` requires
-  `CAP_NET_ADMIN`, which is intentionally not granted to `ntopo` under least
-  privilege. Without `CAP_NET_ADMIN`, `network-topologyd` degrades gracefully to
-  showing WireGuard interfaces, peer descriptions, and allowed IPs from
-  secret-stripped UCI without live handshake timestamps or byte counters.
-- **Third-party access points**: wireless clients behind external APs not
-  managed by local `hostapd` or `apcontroller` appear as normal bridge hosts.
-- **Large subnets**: subnets larger than `/22` (> 1022 hosts) are excluded from
-  active ARP sweeps and tracked passively.
+The daemon tracks up to 4,096 devices. It reads up to 64 managed access
+point records and 512 clients per band list, or 512 clients per local
+`hostapd` instance.
 
 ## Screenshots
 
-### Full LuCI Overview (Desktop, `1280 px` — Light & Dark Themes)
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <a href="docs/screenshots/overview-light.png">
-        <img src="docs/screenshots/overview-light.png" alt="LuCI Overview — Light theme (1280px)" width="100%" />
-      </a>
-      <br /><sub>Light theme (OpenWrt 25.12.6 LuCI)</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="docs/screenshots/overview-dark.png">
-        <img src="docs/screenshots/overview-dark.png" alt="LuCI Overview — Dark theme (1280px)" width="100%" />
-      </a>
-      <br /><sub>Dark theme (OpenWrt 25.12.6 LuCI)</sub>
-    </td>
-  </tr>
-</table>
-
-### Responsive Mobile View (`390 px` — Scaled SVG Diagram, Zoom/Pan, and Cards Mode)
-
-<table>
-  <tr>
-    <td align="center" width="33%">
-      <a href="docs/screenshots/mobile-diagram.png">
-        <img src="docs/screenshots/mobile-diagram.png" alt="Mobile view — Scaled SVG diagram (Fit)" width="100%" />
-      </a>
-      <br /><sub>Scaled SVG diagram (<code>Fit</code>)</sub>
-    </td>
-    <td align="center" width="33%">
-      <a href="docs/screenshots/mobile-zoom.png">
-        <img src="docs/screenshots/mobile-zoom.png" alt="Mobile view — Zoomed SVG diagram (100%)" width="100%" />
-      </a>
-      <br /><sub>Zoom &amp; pan (<code>100%</code> / pinch-zoom)</sub>
-    </td>
-    <td align="center" width="33%">
-      <a href="docs/screenshots/mobile-cards.png">
-        <img src="docs/screenshots/mobile-cards.png" alt="Mobile view — Cards mode" width="100%" />
-      </a>
-      <br /><sub>Compact <code>Cards</code> mode</sub>
-    </td>
-  </tr>
-</table>
-
-- Full-page OpenWrt 25.12.6 mobile capture (`400 px`): [overview-mobile-400px.png](docs/screenshots/overview-mobile-400px.png)
+[Light](docs/screenshots/overview-light.png) and [dark](docs/screenshots/overview-dark.png)
+desktop views (1280 px). On a phone, compare [Fit](docs/screenshots/mobile-diagram.png),
+[zoom](docs/screenshots/mobile-zoom.png) and [Cards](docs/screenshots/mobile-cards.png)
+at 390 px, or open the [full page at 400 px](docs/screenshots/overview-mobile-400px.png).
 
 ## Documentation
 
-- [docs/DESIGN.md](docs/DESIGN.md) — architecture, data model, resource budget, and threat model
-- [docs/API.md](docs/API.md) — `ubus` object API, JSON schemas, and UCI configuration
-- [docs/BUILD.md](docs/BUILD.md) — OpenWrt 25.12.6 SDK setup and three-architecture build guide
-- [docs/RESOURCES.md](docs/RESOURCES.md) — resource budget measurements across releases and architectures
-- [docs/SECURITY.md](docs/SECURITY.md) — security audit findings, fixes, and confinement matrix
-- [docs/TESTING.md](docs/TESTING.md) — host tests, QEMU functional lab, LuCI/XSS lab, and benchmarks
-- [CHANGELOG.md](CHANGELOG.md) — release history
+- [API and command line](docs/API.md) covers `status`, `get`, `refresh`, `set_alias`,
+  `ack`, `set_group` and `sync_state` on the `network-topology` object.
+- [Design](docs/DESIGN.md) and [security audit](docs/SECURITY.md)
+- [Build guide](docs/BUILD.md), [testing](docs/TESTING.md) and [resource measurements](docs/RESOURCES.md)
+- [Changelog](CHANGELOG.md)
 
 ## Licenses
 
