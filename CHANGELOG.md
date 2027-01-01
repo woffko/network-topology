@@ -2,7 +2,14 @@
 
 All notable changes to `network-topology` and `luci-app-network-topology` are documented in this file.
 
+## Unreleased
+
+After a package upgrade, procd now restarts the daemon when its binary or
+capabilities file changes. With v0.2.0, restart the service manually.
+
 ## [0.2.0] - 2026-12-28
+
+The packages now follow OpenWrt 25.12 build and versioning conventions without changing the map.
 
 ### OpenWrt Packaging Standards Alignment
 - **Public GitHub release tarball source (`openwrt/network-topology/Makefile`)**:
@@ -19,6 +26,8 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r14] (LuCI) - 2026-12-27
 
+On phones you can now pan and zoom the diagram or switch to cards.
+
 ### Responsive Mobile SVG Diagram, Zoom/Pan, and Mobile View Polish
 - **Scaled SVG topology diagram on mobile viewports (`graph.js`, `overview.js`, `topology.css`, `po/ru`)**:
   - Replaced the mobile-only fallback that hid the topology SVG below `750 px` with a compact responsive SVG layout (`640 px` coordinate width, bumped typography, 2-column uplinks/switches, side-by-side HA routers with centered sync subnet and `HA VRRP` badge, 3-column LAN/AP rows) scaled cleanly to fit container width (`Fit` mode) with zero horizontal page overflow.
@@ -28,10 +37,12 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r13] - 2026-12-23
 
+The map checks devices against [Kea](https://www.isc.org/kea/) reservations and explains which address differs.
+
 ### Kea DHCPv4 Static Reservations, Active DHCP Backend Selection, and Clearer Findings UI
 - **Secret-free Kea DHCPv4 reservations projection (`network-topology.init`, `tests/lab/projection.sh`)**:
   - Added read-only projection of `/etc/kea/kea-dhcp4.conf` (`Dhcp4.reservations[]`, `subnet4[]`, `shared-networks[].subnet4[]`, with comment-stripping fallback for hand-edited configs) into `/tmp/network-topology-ro/kea-reservations` (`0640 root:ntopo`) when Kea DHCPv4 is enabled, strictly allowlisting subnet CIDRs and `hw-address`/`ip-address`/`hostname` while never exposing `/etc/kea` or secrets.
-  - Added `dhcp/dhcp` pool flag projection (`interface`, `ignore`, `dhcpv4`, `dhcpv6`), an `extra_command` `stage_ro` init action, and a `procd_add_raw_trigger "kea.service"` hook (plus UCI `kea` reload trigger) so edits applied in `luci-app-kea` or synced by `kea-pair` refresh `/tmp/network-topology-ro/kea-reservations` in ~1 s and wake `network-topologyd` via `inotify` without restarting the daemon.
+  - Added `dhcp/dhcp` pool flag projection (`interface`, `ignore`, `dhcpv4`, `dhcpv6`), an `extra_command` `stage_ro` init action, and a `procd_add_raw_trigger "kea.service"` hook (plus UCI `kea` reload trigger) so edits applied in [luci-app-kea](https://github.com/woffko/luci-app-kea) or synced by [kea-pair](https://github.com/woffko/luci-app-kea#one-configuration-for-two-routers) refresh `/tmp/network-topology-ro/kea-reservations` in ~1 s and wake `network-topologyd` via `inotify` without restarting the daemon.
 - **Active DHCPv4 backend prioritization in daemon (`uci.rs`, `main.rs`, `daemon.rs`, `model.rs`)**:
   - Added `--kea-reservations <PATH>`, `parse_kea_reservations_uci`, and `resolve_active_static_hosts`: when Kea DHCPv4 is enabled, static reservations and mismatch checks use Kea for Kea-managed subnets and suppress stale `/etc/config/dhcp` `config host` entries on disabled dnsmasq pools (`dhcpv4='disabled'` / `ignore='1'`), while preserving hybrid routers where dnsmasq still serves another subnet.
   - Tagged Kea-backed static matches with `kea_static` in `devices[].sources` and `"Kea reservation ..."` in finding `detail`, and re-read staged DHCP/Kea projections on manual `refresh` even during active-scan cooldown.
@@ -40,14 +51,18 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r12] - 2026-12-21
 
+With identification enabled, you can open a modem or router at a private WAN gateway address from its map card.
+
 ### Private RFC 1918 WAN Gateway Web UI Detection & Links
 - **Local WAN gateway HTTP/HTTPS detection (`fingerprint.rs`, `daemon.rs`, `model.rs`, `ha_sync.rs`)**:
   - When opt-in `fingerprint '1'` is enabled on `MASTER`/standalone, checks active non-excluded WAN interfaces whose `gateway_v4` is a private RFC 1918 IPv4 address (`10/8`, `172.16/12`, `192.168/16` — e.g. upstream ISP router or LTE/ONT modem) strictly on HTTP port 80 and HTTPS port 443 (no PTR, no SSH, no WAN ARP/ICMP sweeps, and never on public IPs, CGNAT `100.64/10`, VIPs, or HA `BACKUP`).
-  - Exported `gateway_http_ok`, `gateway_https_ok`, `gateway_http_title`, and `gateway_https_cn` on `uplinks[]` and replicated them via HA `owsync` (`HaUplinkSnapshot`) so `BACKUP` displays the links symmetrically without sending probes.
+  - Exported `gateway_http_ok`, `gateway_https_ok`, `gateway_http_title`, and `gateway_https_cn` on `uplinks[]` and replicated them via HA [owsync](https://github.com/woffko/openwrt-ha-feed/blob/master/ha-cluster/README.md#sync-groups-config-sync_group-name) (`HaUplinkSnapshot`) so `BACKUP` displays the links symmetrically without sending probes.
 - **WAN uplink Web UI links in LuCI (`graph.js`, `details.js`)**:
   - Rendered clickable `HTTPS ↗` / `HTTP ↗` links directly on WAN uplink diagram cards (desktop SVG and mobile cards) and inside `#nt-details` for private RFC 1918 WAN gateways.
 
 ## [0.1.0-r11] - 2026-12-20
+
+Switches no longer turn gray on the map while they are online, and the map links to detected web interfaces.
 
 ### Reliable Switch Online State, HTTP/HTTPS Web UI Links, and Opaque SVG Cards
 - **Fixed intermittent gray/offline switch state (`netlink.rs`, `probe.rs`, `daemon.rs`)**:
@@ -61,11 +76,15 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r10] (LuCI) - 2026-12-20
 
+You can now assign any device to more than one switch port.
+
 - **Multi-port switch assignments for all device types (`overview.js`)**:
   - Enabled multi-port selection (`P2 ×`, `P4 ×`, `+ Port`) for every target category inside the switch editor (routers, physical hosts, router ports, access points, child switches, regular LAN/WAN devices, and offline saved targets), with matching `Ports: ...` badges on device cards and per-port listing under every assigned port.
   - Aligned the switch device card's linked-count badge with `Show only connected devices in diagram view` so unassigned-port entries are excluded from the count when enabled.
 
 ## [0.1.0-r9] - 2026-12-20
+
+You can group router ports and WAN devices under one physical host and hide unassigned ports.
 
 ### Router Ports & WAN Nodes in Physical Hosts, Switch Connected-Only Polish
 - **Router port inventory & bidirectional HA sync (`model.rs`, `ha_sync.rs`)**:
@@ -79,10 +98,14 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r8] (LuCI) - 2026-12-20
 
+Physical hosts and routers can now occupy several ports on a switch.
+
 - **Multi-port switch assignments for physical hosts and routers (`graph.js`, `overview.js`, `topology.css`, `po/ru`)**:
   - Added multi-port selection (`P2 ×`, `P4 ×`, `+ Port`) on **Physical hosts** and **Router / HA** rows inside the switch editor so a multi-NIC server, hypervisor, or router can be assigned to multiple ports of the same switch (`group:<id>@p2`, `group:<id>@p4`, ...), showing combined `Ports: 2, 4` badges and listing the host under every port it occupies.
 
 ## [0.1.0-r7] - 2026-12-20
+
+You can record which devices share a switch port and group several MAC addresses under one physical host.
 
 ### Per-Port Switch Assignments, Explicit Connected-Only Filter, and Physical Host Grouping
 - **Per-port switch assignments & explicit connected-only mode (`uci.rs`, `model.rs`, `daemon.rs`, `graph.js`, `details.js`, `overview.js`)**:
@@ -96,9 +119,13 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r6] (LuCI) - 2026-12-20
 
+Up to eight LAN and VPN cards now fit in a single row.
+
 - **Single-row `LAN & VPN` layout (`graph.js`)**: Dynamically fits up to 8 LAN & VPN tiles on a single horizontal row (down to `132 px` card width with compact `10 px` gaps and `9 px` inner text padding on narrow cards), eliminating unnecessary 2-row wrapping and crossed wires when 5–8 subnets/VPNs are present on desktop screens.
 
 ## [0.1.0-r5] - 2026-12-20
+
+Both routers show each other's uplinks, and you can draw switches and highlight the active path.
 
 ### Symmetric HA Peer Node/Uplink Visibility, Interactive Traffic Flow, and Manual Switch Topology
 - **Bidirectional single-writer-per-file HA node & uplink sync (`ha_sync.rs`, `model.rs`, `daemon.rs`, `network-topology.init`)**:
@@ -118,14 +145,16 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r4] - 2026-12-20
 
+Paired routers can now share their device inventory, and the map recognizes more access points by their MAC addresses.
+
 ### HA Inventory Synchronization (`owsync`), Same-Chassis AP MAC Matching, and Topology Map Polish
 - **HA state synchronization (`ha_sync.rs`, `uci.rs`, `model.rs`, `daemon.rs`, `network-topology.init`)**:
   - Migrated `/etc/config/network-topology` from a symlink to a regular UCI file (with seamless automatic migration from `<= 0.1.0-r3`, crash-recovery backup in `/etc/network-topology/config.bak`, and locked in-place writes inside `ujail`) so `ha-cluster` / `owsync` can replicate it natively.
   - Added `/etc/config/network-topology_state` (valid UCI payload with FNV-1a integrity verification and base64-chunked JSON) carrying strictly node-independent discovered LAN device inventory (`first_seen`, `last_seen`, `hostname`, non-WAN LAN IPs, `vendor`, `inferred_kind`, and 24 h `fingerprint` cache) while keeping node-local topology (`nodes`, `uplinks`, `segments`, live `neigh_state`/`ping_ok`, WAN neighbors, and secrets) strictly local.
-  - Exported exclusively by `MASTER` when `ha-cluster` is active (`ha_state_sync '1'`, default `ha_state_sync_interval '1800'` s = 30 min, configurable in LuCI Settings), gated by a semantic content digest for zero flash writes on unchanged networks, and merged cleanly on `BACKUP` (including `FingerprintEngine::seed_from_ha` and `ModelCache::merge_ha_history`) via `owsync-changed -> reload_config` for seamless failover.
+  - Exported exclusively by `MASTER` when [ha-cluster](https://github.com/woffko/openwrt-ha-feed) is active (`ha_state_sync '1'`, default `ha_state_sync_interval '1800'` s = 30 min, configurable in LuCI Settings), gated by a semantic content digest for zero flash writes on unchanged networks, and merged cleanly on `BACKUP` (including `FingerprintEngine::seed_from_ha` and `ModelCache::merge_ha_history`) via `owsync-changed -> reload_config`, so the standby already has the inventory when it takes over.
   - Added `ubus call network-topology sync_state '{}'` RPC method and HA sync diagnostics in `status`.
   - Extended `ha-cluster` UCI projection and parser to support `config global` and `config vip` (`address`, `address6`) alongside legacy `config ha-cluster` / `config vrrp` sections.
-- **Same-chassis `apcontroller` factory MAC block matching (`identify.rs`, `graph.js`, `details.js`)**:
+- **Same-chassis [`apcontroller`](https://github.com/woffko/apcontroller) factory MAC block matching (`identify.rs`, `graph.js`, `details.js`)**:
   - Reconciles OpenWrt `apcontroller-agent`'s factory label MAC (`get_mac_label()`) with adjacent multi-port AP management bridge MACs from the same globally administered 24-bit OUI block (offset `<= 15`) when the management IP also matches, linking the AP cleanly with a solid green edge and displaying `Management MAC` in the detail inspector while still flagging genuinely mismatched OUIs.
 - **LuCI topology map polish (`graph.js`, `settings.js`, `po/ru`)**:
   - Highlighted active (`oper_up`) LAN segments in green (`nt-tone-ok`) to match active WAN uplinks and online APs, while keeping configuration-only WireGuard neutral.
@@ -134,6 +163,8 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 
 ## [0.1.0-r3] - 2026-12-20
 
+The map follows the network from the internet down to each segment and shows the active router.
+
 ### Live HA Path Metadata & Top-Down Interactive Topology UI
 - Extended `ha-cluster` status parsing (`ha.rs`, `model.rs`) to expose optional live cluster health (`ha_state`), config sync timestamp (`config_last_sync`), per-instance VRRP states (`vrrp_instances`), and per-uplink HA tracking (`ha_mode`, `ha_role`, `ha_state`, `ha_vrrp_instance`), while inferring the peer's role (`MASTER`/`BACKUP`) only when a 2-node cluster is explicitly reported `HEALTHY` with the peer online.
 - Redesigned the desktop LuCI topology diagram (`graph.js`, `topology.css`) as a clean top-down HA architecture tree (`Internet -> WAN uplinks -> HA MASTER <-> BACKUP with live HA VRRP · HEALTHY sync pill -> LAN segments & WireGuard -> all APs & LLDP`). Permanent blue arrows indicate active HA traffic paths, green lines indicate online/standby-ready uplinks, and dashed lines indicate standby/offline/inferred paths; hovering or selecting a node preserves each edge's true semantic color while opening the detail inspector and filtering the device list.
@@ -141,6 +172,8 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 - Updated Russian translations (`po/ru`), refreshed light/dark/400px real OpenWrt LuCI screenshots, and verified all 3 SDK architectures (`x86_64`, `aarch64_cortex-a53`, `mipsel_24kc`) plus two-VM QEMU functional and LuCI/XSS/Chromium labs.
 
 ## [0.1.0-r2] - 2026-12-20
+
+You can select a node to narrow the device list and see suggested device types without sending extra packets.
 
 ### Daemon Hardening, Paged Snapshots, and Zero-Packet Device Classification
 - Hardened active probe & HA safety gating: fail-safe blocking on missing/unknown firewall zones, mixed or lost HA cluster responses, `enabled=0` with `fingerprint=1`, shared per-interface probe rate budget across multi-subnet bridges, `SO_BINDTOIFINDEX` binding for opt-in TCP fingerprinting, ARP/ICMP reply correlation (`sent_arp` + ICMP `seq`), and scoped probe aborts on relevant link changes.
@@ -156,6 +189,8 @@ All notable changes to `network-topology` and `luci-app-network-topology` are do
 - Verified across all 3 official OpenWrt 25.12.6 SDK targets (`x86_64`, `aarch64_cortex-a53`, `mipsel_24kc`), two-VM QEMU functional + `r1 -> r2` upgrade + 501-device KVM benchmark + real QEMU LuCI/XSS/Chromium labs.
 
 ## [0.1.0] - 2026-12-19
+
+The first version discovers devices and shows them in LuCI, with optional active scans and host identification.
 
 ### Stage 1 — Core Daemon, OpenWrt Packaging, and QEMU Verification
 - Added single-threaded static-musl Rust daemon (`network-topologyd`) with zero external command execution and zero dynamic `libubus`/`libubox` linkage.
