@@ -15,14 +15,14 @@ cargo test
 
 Coverage includes:
 
-- 57 unit tests across all daemon modules (`netlink`, `netifd`, `uci`, `leases`,
+- Unit tests across all daemon modules (`netlink`, `netifd`, `uci`, `leases`,
   `ha`, `probe`, `model`, `ubus`, `sources`, `wireguard`, `lldp`, `fingerprint`,
   `event`, `identify`, `daemon`).
 - `tests/security_audit.rs` — malformed/oversized JSON, secret non-disclosure
-  (`WireGuard`, `apcontroller`, `ha-cluster`), IEEE 802.1AB Chassis/Port subtype
+  (`WireGuard`, [apcontroller](https://github.com/woffko/apcontroller), [ha-cluster](https://github.com/woffko/openwrt-ha-feed)), IEEE 802.1AB Chassis/Port subtype
   separation, DNS/HTTP/TLS edge cases, lease/alias abuse rejection.
 - `tests/ubus_server.rs` — end-to-end mock `ubusd` server testing `status`,
-  paged `get`, `get {since}`, `set_alias`, and `ack` with atomic UCI persistence.
+  paged `get`, `get {since}`, `set_alias`, and `ack` with UCI persistence.
   It loads 500 generated leases and checks snapshot continuation and restart.
 
 ### Offline browser and init checks
@@ -48,18 +48,23 @@ views. Full LuCI permissions, form validation and procd still require the VM lab
 
 ## 2. Two-VM Functional Lab (`tests/lab/run_lab.py`)
 
-Prepares once (if `tests/lab/work/vm2-hosts-base.img` does not yet exist):
+Set `DAEMON_APK`, `LUCI_APK` and `I18N_APK` to the paths of the daemon,
+LuCI and Russian translation packages. Use matching LuCI builds. For the
+[release packages](https://github.com/woffko/network-topology/releases/tag/v0.2.0),
+choose `network-topology-0.2.0-r1-x86_64.apk` for this lab.
+
+Prepare the host image once (if `tests/lab/work/vm2-hosts-base.img` does not yet exist):
 
 ```sh
 python3 tests/lab/prepare_hosts_image.py
 ```
 
-Runs the full two-VM OpenWrt 25.12.6 functional verification (VM1 router + VM2
+Run the full two-VM OpenWrt 25.12.6 functional verification (VM1 router + VM2
 isolated `macvlan`/`netns` hosts + `tcpdump` on LAN and WAN):
 
 ```sh
 python3 tests/lab/run_lab.py \
-  --apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk \
+  --apk "$DAEMON_APK" \
   --report-json logs/lab-report.json
 ```
 
@@ -69,7 +74,7 @@ Checks performed:
 - Active discovery of all 6 virtual hosts, including 2 ICMP-silent (ARP-only) hosts.
 - Merging of a single MAC present across two subnets on `br-lan`.
 - Static DHCP mismatch, silent-ICMP, unnamed, and new-device findings.
-- Packet capture invariants: zero packets sourced from VRRP VIP, zero WAN probes, strict pps cap.
+- Packet capture invariants: zero packets sourced from VRRP VIP, zero WAN probes in this test configuration, packet rate cap.
 - `refresh` 300 s cooldown, `get {since}` returning `unchanged: true`, and `set_alias`/`ack` persistence across daemon restart.
 
 ## 3. LuCI, XSS, and Headless Chromium Lab (`tests/lab/run_luci_test.py`)
@@ -82,8 +87,9 @@ fingerprinting targets:
 
 ```sh
 python3 tests/lab/run_luci_test.py \
-  --daemon-apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk \
-  --luci-apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/luci-app-network-topology-0.1.0-r2.apk \
+  --daemon-apk "$DAEMON_APK" \
+  --luci-apk "$LUCI_APK" \
+  --i18n-apk "$I18N_APK" \
   --screenshots-dir docs/screenshots \
   --report logs/luci-test-report.json
 ```
@@ -109,22 +115,22 @@ Checks performed via headless Chromium CDP (`tests/lab/luci_browser_check.mjs`):
 Runs inside a 1 vCPU / 256 MiB OpenWrt 25.12.6 KVM VM with 500 generated devices:
 
 ```sh
-# Baseline (Stage 1 sources only, 1-hour idle window)
+# Baseline (core sources only, 1-hour idle window)
 python3 tests/lab/run_benchmark.py \
-  --apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk \
+  --apk "$DAEMON_APK" \
   --idle-seconds 3600 \
   --report-json logs/benchmark-1h.json
 
-# Goal 2: all optional sources + 36,000-entry OUI table (fingerprint off)
+# All optional sources + 36,000-entry OUI table (fingerprint off)
 python3 tests/lab/run_benchmark.py \
-  --apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk \
+  --apk "$DAEMON_APK" \
   --with-goal2-sources \
   --idle-seconds 300 \
   --report-json logs/benchmark-goal2-fp-off.json
 
-# Goal 2: all optional sources + fingerprinting enabled (fingerprint=1)
+# All optional sources + fingerprinting enabled (fingerprint=1)
 python3 tests/lab/run_benchmark.py \
-  --apk /home/w0w/build/network-topology-sdk/x86_64/sdk/bin/packages/x86_64/networktopology/network-topology-0.1.0-r2.apk \
+  --apk "$DAEMON_APK" \
   --with-goal2-sources \
   --fingerprint \
   --idle-seconds 300 \
@@ -133,13 +139,15 @@ python3 tests/lab/run_benchmark.py \
 
 ## 5. Multi-Architecture Binary Self-Test (`qemu-user`) & OpenWrt `test.sh`
 
+Put `qemu-aarch64-static` and `qemu-mipsel-static` on `PATH` for these examples.
+
 Every compiled Rust binary includes an embedded `--self-test` suite verifying
-all core and Goal 2 parsers directly on the target instruction set (passing the
+parsers for core and optional sources directly on the target instruction set (passing the
 SDK musl sysroot for OpenWrt's standard dynamically linked musl binaries), and
 `openwrt/network-topology/test.sh` exercises both `--version` and `--self-test`
 for OpenWrt CI:
 
 ```sh
-/home/w0w/build/qemu-user-static/qemu-aarch64-static -L /path/to/aarch64/root-mediatek /path/to/aarch64/network-topologyd --self-test
-/home/w0w/build/qemu-user-static/qemu-mipsel-static  -L /path/to/mipsel/root-ramips   /path/to/mipsel/network-topologyd  --self-test
+qemu-aarch64-static -L /path/to/aarch64/root-mediatek /path/to/aarch64/network-topologyd --self-test
+qemu-mipsel-static  -L /path/to/mipsel/root-ramips   /path/to/mipsel/network-topologyd  --self-test
 ```

@@ -16,19 +16,19 @@ with GPG against `sha256sums.asc`, and checked with `sha256sum -c`:
 
 ### Verified SDK & Lab Artifacts
 
-| Target / Subtarget | Package Arch | Local SDK Path | Artifact | SHA-256 |
-|---|---|---|---|---|
-| `x86/64` | `x86_64` | `/home/w0w/build/network-topology-sdk/x86_64/sdk` | `openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc` |
-| `mediatek/filogic` | `aarch64_cortex-a53` | `/home/w0w/build/network-topology-sdk/aarch64_cortex-a53/sdk` | `openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e` |
-| `ramips/mt7621` | `mipsel_24kc` | `/home/w0w/build/network-topology-sdk/mipsel_24kc/sdk` | `openwrt-sdk-25.12.6-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `e4e3f25962ddf3ed55207fed456ecd1d6e55f3482c976b3183a640df6ef0adf0` |
-| `x86/64` (QEMU lab) | `x86_64` | `/home/w0w/build/network-topology-sdk/x86_64/download` | `openwrt-25.12.6-x86-64-generic-squashfs-combined.img.gz` | `56cf27d6f76aa582eea4c5ea18bc5f76065df48e87bf3d84e1dec82ab7f7ead4` |
+| Target / Subtarget | Package Arch | Artifact | SHA-256 |
+|---|---|---|---|
+| `x86/64` | `x86_64` | `openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc` |
+| `mediatek/filogic` | `aarch64_cortex-a53` | `openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e` |
+| `ramips/mt7621` | `mipsel_24kc` | `openwrt-sdk-25.12.6-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst` | `e4e3f25962ddf3ed55207fed456ecd1d6e55f3482c976b3183a640df6ef0adf0` |
+| `x86/64` (QEMU lab) | `x86_64` | `openwrt-25.12.6-x86-64-generic-squashfs-combined.img.gz` | `56cf27d6f76aa582eea4c5ea18bc5f76065df48e87bf3d84e1dec82ab7f7ead4` |
 
 ### Pinned SDK Feeds (OpenWrt 25.12.6)
 
 - `base`: `https://git.openwrt.org/openwrt/openwrt.git^64900e756efa667774214f9c6b17c113222e01f7`
 - `packages`: `https://git.openwrt.org/feed/packages.git^093d551675b1119a06ef224d419905e8d6b2af1a`
 - `luci` (enabled in `x86_64` SDK for `luci.mk` / `po2lmo`): `https://git.openwrt.org/project/luci.git^75a306df84a020c57a631ef5b4c02ace56d93387`
-- Local package feed: `src-link networktopology /home/w0w/network-topology/openwrt`
+- Local package feed: `src-link networktopology <checkout>/openwrt`
 
 ### Rust Toolchain Versions
 
@@ -46,6 +46,14 @@ cargo test
 
 ## Building Packages in the OpenWrt SDK
 
+Replace `<checkout>` in the feed entry with the absolute path to this
+repository. Run the package commands from the target SDK directory.
+
+The [daemon Makefile](../openwrt/network-topology/Makefile) downloads the
+`v0.2.0` source archive from GitHub and checks `PKG_HASH`. Editing Rust files
+in the checkout does not change the compiled daemon. The package recipe and
+its `files/` directory, including the init script, still come from the local feed.
+
 On WSL2 hosts, sanitize `PATH` first so Windows entries containing spaces do
 not break OpenWrt's `find -execdir`:
 
@@ -62,6 +70,10 @@ umask 022
    ./scripts/feeds install -p networktopology network-topology
    make defconfig
    ```
+
+   For the LuCI packages, also update the `luci` feed and install the
+   `luci-app-network-topology` feed entry and its build dependencies before
+   configuring the SDK. Enable `CONFIG_LUCI_LANG_ru=y` for Russian.
 
 2. Build `rust/host` once per target SDK:
 
@@ -84,12 +96,9 @@ umask 022
    make package/luci-app-network-topology/{clean,compile} NO_DEPS=1 V=s
    ```
 
-## Built `.apk` Packages (Commit `cd21429` / LuCI `658edfa`)
+## Packages
 
-| Package | Arch | Binary Size | `.apk` Size | SHA-256 |
-|---|---|---:|---:|---|
-| `network-topology-0.1.0-r1.apk` | `x86_64` | `1,063,651 B` (`1.01 MiB`) | `525,127 B` | `a7a159647a307e3071d80a50b80f877f7c58f9f48fb467c37435f00dc72db265` |
-| `network-topology-0.1.0-r1.apk` | `aarch64_cortex-a53` | `920,275 B` (`0.88 MiB`) | `508,717 B` | `2f832d195e0e6313b0e63b84ae05cb9a10b846c10b3fc0a11fcb5bdafd2cdc71` |
-| `network-topology-0.1.0-r1.apk` | `mipsel_24kc` | `1,247,107 B` (`1.19 MiB`) | `575,528 B` | `0c9d9f9a0300f9251297622afc648237e8a83f3b8082d44cdd9fe2498e350a89` |
-| `luci-app-network-topology-0.1.0-r1.apk` | `noarch` | — | `12,807 B` | `4b5c94bd5af6d32a72a494c7aa48a16e862fde4078e494b6bd6703206b146a5a` |
-| `luci-i18n-network-topology-ru-26.353.40531~5ea6b74.apk` | `noarch` | — | `5,296 B` | `90e44095aa0e4424ba3944b4c6de57a875491c12b12866268591af9a9ca718fc` |
+See the [v0.2.0 release](https://github.com/woffko/network-topology/releases/tag/v0.2.0)
+for the three daemon packages, architecture-independent LuCI files and
+`SHA256SUMS.txt`. LuCI generates its version from Git, so its filenames
+can differ between builds.
